@@ -10,11 +10,11 @@
 //! | [`formats`] | model files read into one description: GGUF, safetensors, Hugging Face directories, SentencePiece models | tensformats |
 //! | [`canonical`], [`error`] | that description, and the error type every library shares | tensformats |
 //! | [`tokenizer`] | a model's tokenizer from its own files: text to token ids and back, and replies as they stream | tenstok |
+//! | [`chat`] | chat templates rendered for a model, and tool calls: the prompt, the grammar a reply follows, the reply read back | tenschat |
 //! | [`grammar`] | GBNF grammars and JSON schemas that hold a model's output to a form | tensgrammar |
 //! | [`dtype`], [`quant`] | the number formats of model weights, and the decoders of the block formats | tensmath |
 //!
-//! The chat layer (`chat`) and the inference engine (`session`, `model`, `sampling`) come in later versions, the
-//! first as soon as its crate is published.
+//! The inference engine (`session`, `model`, `sampling`) comes in a later version.
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +27,7 @@ pub use tensformats::error::{Error, Result};
 pub use tensformats::{canonical, error};
 pub use tensmath::{dtype, quant};
 
+pub use tenschat as chat;
 pub use tensformats as formats;
 pub use tensgrammar as grammar;
 pub use tenstok as tokenizer;

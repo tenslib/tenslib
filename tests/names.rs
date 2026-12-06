@@ -8,6 +8,9 @@ fn the_modules_are_the_libraries() {
     assert!(std::sync::Arc::new(grammar).check("a").is_ok());
     let decoder: tenstok::StreamDecoder = tenslib::tokenizer::StreamDecoder::new();
     drop(decoder);
+    let template: tenschat::ChatTemplate = tenslib::chat::ChatTemplate::new("{{ messages[0].content }}").unwrap();
+    let text = template.render(&[tenslib::chat::Message::new("user", "hi")], false, &Default::default()).unwrap();
+    assert_eq!(text, "hi");
     let id: tensmath::DTypeId = tenslib::dtype::DTypeId::Float32;
     assert_eq!(id, tensmath::DTypeId::Float32);
 }

@@ -13,15 +13,16 @@ when the rest arrives. Running a model is not in it yet.
 | `tenslib::formats` | model files read into one description: GGUF, safetensors, Hugging Face directories, SentencePiece models | [tensformats](https://github.com/tenslib/tensformats) |
 | `tenslib::canonical`, `tenslib::error` | that description, and the error type every library shares | tensformats |
 | `tenslib::tokenizer` | a model's tokenizer from its own files: text to token ids and back, and replies as they stream | [tenstok](https://github.com/tenslib/tenstok) |
+| `tenslib::chat` | chat templates rendered for a model, and tool calls: the prompt, the grammar a reply follows, the reply read back | [tenschat](https://github.com/tenslib/tenschat) |
 | `tenslib::grammar` | GBNF grammars and JSON schemas that hold a model's output to a form | [tensgrammar](https://github.com/tenslib/tensgrammar) |
 | `tenslib::dtype`, `tenslib::quant` | the number formats of model weights, and the decoders of the block formats | [tensmath](https://github.com/tensmath/tensmath) |
 
-Coming: `tenslib::chat` (tenschat) as soon as its crate is published, then the inference engine. For Python, the
-package [`tenslib`](https://github.com/tenslib/tenslib-python) has the tokenizers.
+Coming: the inference engine. For Python, the package [`tenslib`](https://github.com/tenslib/tenslib-python) has the
+tokenizers.
 
 ```toml
 [dependencies]
-tenslib = "0.0.2"
+tenslib = "0.0.3"
 serde_json = "1"         # for JSON schemas, as in the example
 ```
 

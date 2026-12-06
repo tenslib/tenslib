@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.3
+
+- `chat`: chat templates rendered for a model, and tool calls (tenschat 0.4).
+
 ## 0.0.2
 
 - `tokenizer`: a model's tokenizer from a GGUF file or a Hugging Face directory (tenstok 0.3).
