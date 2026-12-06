@@ -1,0 +1,3 @@
+# Formatting for this repository. Wider lines than rustfmt's default (100) suit long doc comments.
+max_width = 120
+use_small_heuristics = "Max"

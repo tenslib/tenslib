@@ -1,0 +1,28 @@
+[package]
+name = "tenslib"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.99"
+description = "Running language models in Rust. This early release gathers the tenslib libraries published so far under the names the full library gives them: model files, grammars and number formats; tokenizers, chat templates and the inference engine follow."
+license = "MIT OR Apache-2.0"
+authors = ["Nick Reynolds (goldnode)"]
+repository = "https://github.com/tenslib/tenslib"
+keywords = ["llm", "inference", "gguf", "safetensors", "grammar"]
+categories = ["science", "parser-implementations"]
+readme = "README.md"
+
+[dependencies]
+# Model files read into one description: GGUF, safetensors, Hugging Face directories, SentencePiece models.
+tensformats = "0.3.0"
+# Grammars (GBNF) and JSON schemas that hold a model's output to a form.
+tensgrammar = "0.2.1"
+# The number formats of model weights, and the decoders of the block formats.
+tensmath = "0.1.1"
+
+[dev-dependencies]
+# The JSON schema of the README's example.
+serde_json = "1"
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"

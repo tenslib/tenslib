@@ -1,0 +1,40 @@
+# The check for each push and each pull request: `make check` (formatting, the ASCII rule, clippy, the docs and the
+# tests) on Linux and on macOS.
+#
+# The compiler is the one rust-toolchain.toml names, installed by rustup, which the runners have.
+name: check
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: the toolchain of rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+      - name: make check
+        run: make check
+  rust-version:
+    # The oldest compiler Cargo.toml's rust-version promises: the tests must pass on it too.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: the rust-version of Cargo.toml
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" test
