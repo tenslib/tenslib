@@ -5,22 +5,23 @@ tokenizers, chat templates, sampling, grammars, embeddings and pictures.
 
 **This is an early release.** tenslib is built from libraries of its own, each a crate of its own in the
 [tenslib](https://github.com/tenslib) organisation. This crate gathers those published so far under the names the
-full library gives them, so that code written against `tenslib::formats` or `tenslib::grammar` now keeps working
+full library gives them, so that code written against `tenslib::tokenizer` or `tenslib::grammar` now keeps working
 when the rest arrives. Running a model is not in it yet.
 
 | module | what it is | crate |
 |---|---|---|
 | `tenslib::formats` | model files read into one description: GGUF, safetensors, Hugging Face directories, SentencePiece models | [tensformats](https://github.com/tenslib/tensformats) |
 | `tenslib::canonical`, `tenslib::error` | that description, and the error type every library shares | tensformats |
+| `tenslib::tokenizer` | a model's tokenizer from its own files: text to token ids and back, and replies as they stream | [tenstok](https://github.com/tenslib/tenstok) |
 | `tenslib::grammar` | GBNF grammars and JSON schemas that hold a model's output to a form | [tensgrammar](https://github.com/tenslib/tensgrammar) |
 | `tenslib::dtype`, `tenslib::quant` | the number formats of model weights, and the decoders of the block formats | [tensmath](https://github.com/tensmath/tensmath) |
 
-Coming: `tenslib::tokenizer` ([tenstok](https://github.com/tenslib/tenstok)) and `tenslib::chat` (tenschat) as soon
-as their crates are published, then the inference engine.
+Coming: `tenslib::chat` (tenschat) as soon as its crate is published, then the inference engine. For Python, the
+package [`tenslib`](https://github.com/tenslib/tenslib-python) has the tokenizers.
 
 ```toml
 [dependencies]
-tenslib = "0.0.1"
+tenslib = "0.0.2"
 serde_json = "1"         # for JSON schemas, as in the example
 ```
 

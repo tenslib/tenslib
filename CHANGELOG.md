@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.2
+
+- `tokenizer`: a model's tokenizer from a GGUF file or a Hugging Face directory (tenstok 0.3).
+
 ## 0.0.1
 
 The first public release: an early one, which gathers the tenslib libraries published so far under the names the

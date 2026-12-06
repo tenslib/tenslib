@@ -6,6 +6,8 @@ fn the_modules_are_the_libraries() {
     assert_eq!(from_formats, Some(tenslib::formats::Detected::Gguf));
     let grammar: tensgrammar::Grammar = tenslib::grammar::Grammar::parse(r#"root ::= "a""#, None).unwrap();
     assert!(std::sync::Arc::new(grammar).check("a").is_ok());
+    let decoder: tenstok::StreamDecoder = tenslib::tokenizer::StreamDecoder::new();
+    drop(decoder);
     let id: tensmath::DTypeId = tenslib::dtype::DTypeId::Float32;
     assert_eq!(id, tensmath::DTypeId::Float32);
 }
