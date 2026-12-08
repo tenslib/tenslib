@@ -4,7 +4,7 @@
 #   ascii    comments and Markdown hold ASCII characters only (COMMENTING.md)
 #   clippy   clippy and the crate's lints (see [lints] in Cargo.toml) pass
 #   doc      the API docs build, with no broken links and no missing docs
-#   test     the tests pass
+#   test     unit and doc tests pass
 
 .PHONY: check fmt ascii clippy doc test
 
@@ -20,11 +20,16 @@ ascii:
 	@! git ls-files '*.py' '*.sh' '*.yml' '*.toml' Makefile | LC_ALL=C xargs grep -n '#.*[^[:print:][:space:]]' /dev/null
 	@! git ls-files '*.md' | LC_ALL=C xargs grep -n '[^[:print:][:space:]]' /dev/null
 
+# clippy and test run twice: without the `cuda` feature (what a build without GPU support compiles)
+# and with it. The GPU tests skip themselves, with a note, on a machine that has no NVIDIA GPU; the
+# test that the compiled kernels match their source runs everywhere.
 clippy:
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 doc:
-	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 
 test:
-	cargo test
+	cargo test --workspace
+	cargo test --workspace --all-features

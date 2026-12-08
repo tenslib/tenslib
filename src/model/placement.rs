@@ -1,0 +1,729 @@
+//! Where a model's weights go: on the GPU, streamed to it, or left on the CPU, and the planning numbers that
+//! choose (`Model::place_on_gpu` and the methods around it).
+
+use super::*;
+
+impl Model {
+    /// Every matrix back on the CPU and the GPU's forward pass given up, and with them the GPU memory they held
+    /// once nothing else holds it: what a session does when the GPU runs out of memory part-way through a reply
+    /// (`crate::session::Session`). A cache made for the model afterwards is on the CPU.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn leave_gpu(&mut self) {
+        for matrix in self.matrices_mut() {
+            matrix.leave_gpu();
+        }
+        self.gpu_forward = None;
+    }
+
+    /// Every weight matrix that takes part in a product, in the order they are used.
+    pub(super) fn matrices_mut(&mut self) -> Vec<&mut Matrix> {
+        let (mut all, experts) = self.matrices_split_mut();
+        all.extend(experts.into_iter().flatten());
+        all
+    }
+
+    /// The weight matrices of [`Model::matrices_mut`] in two parts: all but the experts', in the order
+    /// they are used; and the experts' own gate, up and down tensors, one group per block that has them
+    /// (a router and qwen35moe's shared expert count among the first part).
+    pub(super) fn matrices_split_mut(&mut self) -> (Vec<&mut Matrix>, Vec<Vec<&mut Matrix>>) {
+        let mut all: Vec<&mut Matrix> = Vec::new();
+        let mut experts: Vec<Vec<&mut Matrix>> = Vec::new();
+        for block in &mut self.blocks {
+            match &mut block.mixer {
+                Mixer::Attention { qkv, attn_out, head_gate, .. } => {
+                    match qkv {
+                        Qkv::Separate { q, k, v } => {
+                            all.push(&mut q.w);
+                            all.extend(k.iter_mut().chain(v.iter_mut()).map(|l| &mut l.w));
+                        }
+                        Qkv::Fused(fused) => all.push(&mut fused.w),
+                    }
+                    all.extend(head_gate.iter_mut().map(|l| &mut l.w));
+                    all.push(&mut attn_out.w);
+                }
+                Mixer::Linear(la) => {
+                    all.extend([&mut la.qkv.w, &mut la.gate.w, &mut la.beta.w, &mut la.alpha.w, &mut la.out.w]);
+                }
+                Mixer::ShortConv(sc) => all.extend([&mut sc.in_proj.w, &mut sc.out_proj.w]),
+                Mixer::Mla(m) => {
+                    all.extend(m.q_a.iter_mut().map(|(a, _)| &mut a.w));
+                    all.extend([&mut m.q.w, &mut m.kv_a.w]);
+                    match &mut m.kv {
+                        MlaKv::Decompressed(kv_b) => all.push(&mut kv_b.w),
+                        MlaKv::Absorbed { k_b, v_b } => all.extend([k_b, v_b]),
+                    }
+                    all.extend(m.head_gate.iter_mut().map(|l| &mut l.w));
+                    all.push(&mut m.attn_out.w);
+                }
+                Mixer::Kda(kda) => all.extend([
+                    &mut kda.q.w,
+                    &mut kda.k.w,
+                    &mut kda.v.w,
+                    &mut kda.f_a.w,
+                    &mut kda.beta.w,
+                    &mut kda.g_a.w,
+                    &mut kda.out.w,
+                ]),
+            }
+            let mut group: Vec<&mut Matrix> = Vec::new();
+            match &mut block.ffn {
+                Ffn::Dense { gate, up, down } => all.extend([&mut gate.w, &mut up.w, &mut down.w]),
+                Ffn::Split { up, down } => all.extend([&mut up.w, &mut down.w]),
+                Ffn::Experts { router, gate, up, down, shared, .. } => {
+                    all.push(router);
+                    group.extend(gate.iter_mut().map(|gate| &mut gate.w));
+                    group.extend([&mut up.w, &mut down.w]);
+                    if let Some(shared) = shared {
+                        all.extend([&mut shared.gate.w, &mut shared.up.w, &mut shared.down.w]);
+                    }
+                }
+            }
+            if let Some(pl) = &mut block.per_layer {
+                all.extend([&mut pl.inp_gate.w, &mut pl.proj.w]);
+            }
+            if let Some(ex) = &mut block.experts {
+                all.push(&mut ex.router);
+                group.extend(ex.gate.iter_mut().map(|g| &mut g.w));
+                group.extend([&mut ex.up.w, &mut ex.down.w]);
+            }
+            if !group.is_empty() {
+                experts.push(group);
+            }
+        }
+        // qwen4exp's additions: their matrices beside the blocks' (a product of a mixer read from CPU memory cost more
+        // than its round trip to the GPU: 22.9 ms a token for 81 mixers of 4.5 MB in Q8_0).
+        if let Some(w) = &mut self.hyper {
+            all.extend(w.matrices_mut());
+        }
+        if let Some(w) = &mut self.inkling {
+            let (a, e) = w.matrices_split_mut();
+            all.extend(a);
+            experts.extend(e);
+        }
+        if let Some(w) = &mut self.deepseek4 {
+            let (a, e) = w.matrices_split_mut();
+            all.extend(a);
+            experts.extend(e);
+        }
+        if let Some(w) = &mut self.glm5 {
+            let (a, e) = w.matrices_split_mut();
+            all.extend(a);
+            experts.extend(e);
+        }
+        if let Some(w) = &mut self.nemotron {
+            let (a, e) = w.matrices_split_mut();
+            all.extend(a);
+            experts.extend(e);
+        }
+        if let Some(pli) = &mut self.per_layer_input {
+            // Used before the first block. The table itself is read a row at a time, not multiplied.
+            all.insert(0, &mut pli.model_proj.w);
+        }
+        all.push(&mut self.output.w);
+        (all, experts)
+    }
+
+    /// Whether this model's forward pass runs on the CPU whatever the device (a Hadamard-folded file, whose folded weights' inputs only the CPU pass transforms; deepseek4
+    /// and glm5-next, whose blocks are their own): only its matrix products can go to a GPU.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn pass_on_cpu_only(&self) -> bool {
+        self.config.deepseek4.is_some() || self.config.glm5.is_some() || self.hadamard_folded()
+    }
+
+    /// Whether some of a mixture's experts are in CPU memory (those that did not fit on the GPU beside the rest: the
+    /// whole pass still runs there, and these experts' products on the CPU for a few tokens).
+    pub(crate) fn experts_held_on_cpu(&mut self) -> bool {
+        let (_, experts) = self.matrices_split_mut();
+        experts.iter().flatten().any(|m| m.device() == tensmem::DeviceId::CPU)
+    }
+
+    /// Whether every block's feed-forward is the plain gate, up and down of `Ffn::Dense`, which the GPU pass
+    /// can take a part of a prompt's tokens at a time (`Model::gpu_prompt_plan`).
+    pub(crate) fn dense_feed_forwards(&self) -> bool {
+        self.blocks.iter().all(|b| matches!(b.ffn, Ffn::Dense { .. }) && b.experts.is_none())
+    }
+
+    /// How a prompt goes through the GPU pass, with `cached` tokens in the cache and `tokens` more to come: the
+    /// most tokens a call takes (1024, 768, 512 or 384; else `session::PROMPT_BATCH`), and of those how many the
+    /// dense feed-forwards take at a time, so that the call's working memory stays within
+    /// `session::PROMPT_WORKING_BYTES`: activations of every step for each token, the attention scores of each token
+    /// for every cached token it sees, and the feed-forward's intermediates (gate and up, and their products)
+    /// for the tokens it takes at once.
+    ///
+    /// A wide model's feed-forward is most of a token's working memory (Qwen2.5-32B: 0.66 of 0.89 MB), which
+    /// cut a prompt of 523 tokens into calls of 384 and 139; a model too large for the GPU copies its streamed
+    /// matrices in once a call (Qwen2.5-32B in tensrun: 4.3 GiB over the link, about 0.6 s). With the
+    /// feed-forward taken in equal parts of the call's tokens, each part under the weights copied in once, the
+    /// prompt is one call: Qwen2.5-32B's fast prompts 277 to 403 tokens/s, the
+    /// exact mode's 126 to 130 (its arithmetic, not the link, is what holds it). A token's products do not
+    /// depend on the others taken with it, in either mode: the exact mode's bits are the CPU's and the fast
+    /// mode's the same as without parts (checked with parts forced to 7 and 128 tokens on four models).
+    pub fn gpu_prompt_plan(&self, cached: usize, tokens: usize) -> (usize, usize) {
+        for batch in [crate::session::PROMPT_BATCH_GPU, 768, 512, 384] {
+            let n = batch.min(tokens.max(1));
+            if let Some(ffn) = self.ffn_tokens_within(n, cached + tokens) {
+                return (batch, ffn);
+            }
+        }
+        let n = crate::session::PROMPT_BATCH.min(tokens.max(1));
+        (crate::session::PROMPT_BATCH, self.ffn_tokens_within(n, cached + tokens).unwrap_or(n))
+    }
+
+    /// For a call of `n` tokens whose context will hold `context` tokens: the tokens the dense feed-forwards
+    /// take at a time within `session::PROMPT_WORKING_BYTES` (all `n`, or equal parts of at most 512, 256 or 128), or
+    /// None if not even that fits. Models whose feed-forwards are not all dense take all `n` at once.
+    pub(crate) fn ffn_tokens_within(&self, n: usize, context: usize) -> Option<usize> {
+        let c = &self.config;
+        let widest = |f: fn(&config::LayerShape) -> usize| c.layers.iter().map(f).max().unwrap_or(0);
+        let (qw, kvw, ff) = (widest(|s| s.q_width()), widest(|s| s.kv_width()), widest(|s| s.n_ff));
+        // The heads whose scores are written out: those of every layer but the ones whose fast-mode attention is
+        // flash attention, which keeps them in registers. Counting them anyway cut gpt-oss's 4,000-token prompts
+        // (64 heads: 1 MB of scores a token) into calls of 256 tokens, each reading all its experts' weights, at
+        // 3,300 tokens/s; DECISION: not counted, so that a call takes up to 1024 tokens (results below).
+        let heads = c.layers.iter().filter(|s| !self.flash_attention(s.d, n)).map(|s| s.n_head).max().unwrap_or(0);
+        // The buffers of `Model::forward_gpu`, in floats per token: x, h and the output; Q, the attention's
+        // output and a gate; K and V; the blocks of qwen35 and lfm2; a mixture's chosen experts; and the
+        // scores, a row per head as long as the context will be.
+        let ssm = c.ssm.map_or(0, |s| 2 * s.conv_width() + 3 * s.d_inner);
+        let conv = if c.l_cache > 0 { 4 * c.n_embd } else { 0 };
+        let experts = c.n_expert_used * (2 * c.n_ff_exp + 2 * c.n_embd) + c.n_expert;
+        // qwen4exp: the residual's streams, and the mixers' normed streams and gate, `streams * n_embd` each, and their
+        // low-rank values; its QSA gathers chosen keys and values into a fixed amount besides (`fixed`).
+        let (hyper, fixed) = match &c.hyper {
+            Some(h) => (3 * h.streams * c.n_embd + 2 * (h.low_rank + h.streams), super::hyper::QSA_GATHER_BYTES),
+            None => (0, 0),
+        };
+        let rest =
+            4 * c.n_embd + 3 * qw + 2 * kvw + ssm + conv + experts + c.n_embd_per_layer + hyper + heads * context;
+        // The feed-forward's two halves, its products by rows and the forms of an input the product kernels read.
+        let ffn = 6 * ff;
+        let bytes = |all: usize, part: usize| fixed + 4 * (all * rest + part * ffn);
+        if !self.dense_feed_forwards() {
+            return (bytes(n, n) <= crate::session::PROMPT_WORKING_BYTES).then_some(n);
+        }
+        [n, 512, 256, 128]
+            .into_iter()
+            .filter(|&p| p <= n)
+            .map(|p| n.div_ceil(n.div_ceil(p)))
+            .find(|&p| bytes(n, p) <= crate::session::PROMPT_WORKING_BYTES)
+    }
+
+    /// Whether a call of `n` tokens computes attention of heads of `d` values as flash attention (the fast mode
+    /// on a GPU that has its kernel, for at least `Gpu::FLASH_FROM` tokens, and not latent attention, whose
+    /// heads are computed otherwise), so that it writes out no scores.
+    pub(super) fn flash_attention(&self, d: usize, n: usize) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.precision == Precision::Fast
+            && self.config.mla.is_none()
+            && n >= kernels::cuda::FLASH_FROM
+            && self.gpu_forward.as_ref().is_some_and(|g| g.gpu().flash_takes(d));
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (d, n);
+            false
+        }
+    }
+
+    /// What placement planning needs to know of this model (`crate::plan::Shape`): its matrices but the experts'
+    /// in use order (the output layer last), each block's experts, the share of them a token reads, and the
+    /// cache's bytes for a context of `n_ctx`.
+    #[cfg(feature = "cuda")]
+    pub fn plan_shape(&mut self, n_ctx: usize) -> crate::plan::Shape {
+        let cache = self.kv_cache_bytes(n_ctx);
+        let (n_expert, used, blocks) = (self.config.n_expert, self.config.n_expert_used, self.config.n_layer);
+        let (core, experts) = self.matrices_split_mut();
+        crate::plan::Shape {
+            core: core.iter().map(|m| m.byte_len() as u64).collect(),
+            experts: experts.iter().map(|g| g.iter().map(|m| m.byte_len() as u64).sum()).collect(),
+            expert_share: if n_expert > 0 { used as f64 / n_expert as f64 } else { 0.0 },
+            blocks,
+            cache,
+            // The session fills in its own batch (`session::gpu_prompt_batch`); this is the most it takes.
+            prompt_batch: 1024,
+        }
+    }
+
+    /// The size of the weight matrices other than the experts' own gate, up and down tensors (a router
+    /// and a shared expert count), in bytes: what must be on the GPU for the whole pass to run there.
+    #[cfg(feature = "cuda")]
+    pub fn core_weight_bytes(&mut self) -> u64 {
+        self.matrices_split_mut().0.iter().map(|m| m.byte_len() as u64).sum()
+    }
+
+    /// The size of the model's weight matrices, the ones [`Model::place_on_gpu`] places, in bytes.
+    pub fn weight_bytes(&mut self) -> u64 {
+        self.matrices_mut().iter().map(|m| m.byte_len() as u64).sum()
+    }
+
+    /// Copies the model's weight matrices to `gpu`, in the format they have in the file, so that
+    /// their products are computed there. Results do not change: the GPU kernels return the bits of
+    /// the CPU code (`kernels::cuda`).
+    ///
+    /// Matrices are placed in the order the model uses them, the experts' last and a block's experts
+    /// together, until the GPU's room for weights is used up, or until the next one would take the
+    /// total past `max_bytes` if that is given; the rest stay on the CPU and the model still runs, more
+    /// slowly. The returned [`Placement`] says how many went where. Unless
+    /// [`Model::enable_gpu_forward`] is used, everything that is not a matrix product (attention,
+    /// normalisation, sampling) runs on the CPU.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Mem`] if the driver fails. Running out of room is not an error.
+    #[cfg(feature = "cuda")]
+    pub fn place_on_gpu(
+        &mut self,
+        gpu: &std::sync::Arc<kernels::cuda::Gpu>,
+        max_bytes: Option<u64>,
+    ) -> Result<Placement> {
+        self.place(gpu, max_bytes, false, &mut |_| {})
+    }
+
+    /// [`Model::place_on_gpu`] for a model that will stream what does not fit ([`Model::stream_rest_to`]):
+    /// the output layer first, then the rest in the order the model uses them. The output layer is used for
+    /// every token and is often by far the largest matrix (Qwen2.5-32B: 609 MiB, its blocks' largest 111);
+    /// streamed, the CPU would compute it for every generated token, and the GPU would need room to copy it
+    /// in (`Model::streaming_staging_bytes`).
+    ///
+    /// # Errors
+    ///
+    /// As for `place_on_gpu`.
+    #[cfg(feature = "cuda")]
+    pub fn place_for_streaming(
+        &mut self,
+        gpu: &std::sync::Arc<kernels::cuda::Gpu>,
+        max_bytes: Option<u64>,
+    ) -> Result<Placement> {
+        self.place(gpu, max_bytes, true, &mut |_| {})
+    }
+
+    /// The GPU working memory that streaming this model needs, placed by [`Model::place_for_streaming`]
+    /// with `room` bytes for weights, staging and the rest: room for three copies of the largest streamed
+    /// matrix in use at once (Q, K and V), each in its pool size class, and for the copies queued ahead of
+    /// them (`gpu::streaming_ahead`, a quarter more for the size classes). The largest streamed matrix is the
+    /// largest but the output layer when that fits beside the staging, as `place_for_streaming` puts it
+    /// first; otherwise the largest of all.
+    #[cfg(feature = "cuda")]
+    pub fn streaming_staging_bytes(&mut self, room: u64) -> u64 {
+        let staging = |largest: u64| {
+            3 * tensmath_cuda::pool::size_class(largest as usize) as u64 + gpu::streaming_ahead(largest) * 5 / 4
+        };
+        // The core matrices in use order end with the output layer (`matrices_split_mut`).
+        let sizes: Vec<u64> = self.matrices_split_mut().0.iter().map(|m| m.byte_len() as u64).collect();
+        let Some((&output, others)) = sizes.split_last() else { return 0 };
+        let largest_other = others.iter().copied().max().unwrap_or(0);
+        let with_output_resident = staging(largest_other);
+        if output + with_output_resident <= room { with_output_resident } else { staging(largest_other.max(output)) }
+    }
+
+    /// The GPU working memory that streaming a mixture's CPU-held experts needs ([`Model::stream_rest_to`]):
+    /// they are copied a slice at a time (`gpu::expert_slices`), and `model::gpu`'s expert path holds a gate and
+    /// an up slice at once: room for three slices, each in its pool size class, and for the copies queued
+    /// ahead (`gpu::streaming_ahead`, a quarter more for the size classes). 0 for a dense model.
+    #[cfg(feature = "cuda")]
+    pub fn expert_staging_bytes(&mut self) -> u64 {
+        let n_expert = self.config.n_expert;
+        let largest = self
+            .matrices_split_mut()
+            .1
+            .iter()
+            .flatten()
+            .map(|m| gpu::expert_slices(m, n_expert).2 as u64)
+            .max()
+            .unwrap_or(0);
+        if largest == 0 {
+            return 0;
+        }
+        3 * tensmath_cuda::pool::size_class(largest as usize) as u64 + gpu::streaming_ahead(largest) * 5 / 4
+    }
+
+    /// [`Model::place_on_gpu`] (`output_first` false) or [`Model::place_for_streaming`] (true), telling `placed`
+    /// the bytes of each matrix as it is copied to the GPU (a session's loading progress).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn place(
+        &mut self,
+        gpu: &std::sync::Arc<kernels::cuda::Gpu>,
+        max_bytes: Option<u64>,
+        output_first: bool,
+        placed: &mut dyn FnMut(u64),
+    ) -> Result<Placement> {
+        let mut placement = Placement {
+            device: crate::kernels::cuda::device_id(gpu.ordinal()),
+            on_gpu: 0,
+            gpu_bytes: 0,
+            on_cpu: 0,
+            cpu_bytes: 0,
+        };
+        // Whether the file's pages stay in the page cache once copied (a later load then reads memory): decided once
+        // for the model, by the memory there is for all of its weights (`kernels::file_stays_cached`).
+        let keep_cached = kernels::file_stays_cached(self.weight_bytes());
+        // The weights are read in from the file ahead of their copies, in the order of the loops below
+        // (`ReadAhead`); each loop says when it is done with a matrix, copied or not.
+        let ahead = {
+            let output = self.output.w.data();
+            let mut order = if output_first { vec![output.clone()] } else { Vec::new() };
+            let (core, experts) = self.matrices_split_mut();
+            let rest = core.into_iter().chain(experts.into_iter().flatten()).map(|m| m.data());
+            order.extend(rest.filter(|data| !(output_first && data.same_bytes(&output))));
+            ReadAhead::start(order)
+        };
+        if output_first {
+            let bytes = self.output.w.byte_len() as u64;
+            if max_bytes.is_none_or(|limit| bytes <= limit) && self.output.w.place_on_gpu_cached(gpu, keep_cached)? {
+                placement.on_gpu += 1;
+                placement.gpu_bytes += bytes;
+                placed(bytes);
+            }
+            ahead.done_with(bytes);
+        }
+        // The output layer when it was dealt with first: the read-ahead's order has it once, there.
+        let first = output_first.then(|| self.output.w.data());
+        // DECISION: a model whose pass runs on the CPU keeps its experts there. Its experts' products on the GPU are
+        // each a call of their own from the CPU's pass, a piece of 128 rows of one expert at a time, with the
+        // activations copied in and out; the CPU reads its experts faster. Moving the other matrices to the GPU
+        // still pays (generation nearly twice as fast), but moving the experts there as well, as far as they fit,
+        // makes generation slower than running everything on the CPU. The alternative, experts on the GPU
+        // whenever they fit, is rejected for that reason.
+        let experts_stay = self.pass_on_cpu_only();
+        let (core, experts) = self.matrices_split_mut();
+        for matrix in core {
+            if matrix.gpu_weights().is_some() {
+                // The output layer, placed first.
+                continue;
+            }
+            let counted = first.as_ref().is_some_and(|output| matrix.data().same_bytes(output));
+            let bytes = matrix.byte_len() as u64;
+            let within_limit = max_bytes.is_none_or(|limit| placement.gpu_bytes + bytes <= limit);
+            if within_limit && matrix.place_on_gpu_cached(gpu, keep_cached)? {
+                placement.on_gpu += 1;
+                placement.gpu_bytes += bytes;
+                placed(bytes);
+            } else {
+                placement.on_cpu += 1;
+                placement.cpu_bytes += bytes;
+            }
+            if !counted {
+                ahead.done_with(bytes);
+            }
+        }
+        // The experts last, a block's together: a block runs its experts where all of them are.
+        for group in experts {
+            let bytes: u64 = group.iter().map(|m| m.byte_len() as u64).sum();
+            let within_limit = !experts_stay && max_bytes.is_none_or(|limit| placement.gpu_bytes + bytes <= limit);
+            for matrix in group {
+                let bytes = matrix.byte_len() as u64;
+                if within_limit && matrix.place_on_gpu_cached(gpu, keep_cached)? {
+                    placement.on_gpu += 1;
+                    placement.gpu_bytes += bytes;
+                    placed(bytes);
+                } else {
+                    placement.on_cpu += 1;
+                    placement.cpu_bytes += bytes;
+                }
+                ahead.done_with(bytes);
+            }
+        }
+        drop(ahead);
+        // The weights left on the CPU are read from the first token on: start reading them in now.
+        if placement.on_gpu > 0 {
+            for matrix in self.matrices_mut() {
+                if matrix.gpu_weights().is_none() {
+                    matrix.prefetch();
+                }
+            }
+        }
+        Ok(placement)
+    }
+
+    /// Where this model's weights and a cache of `capacity` tokens are ([`crate::session::ModelMemory`]).
+    pub(crate) fn memory_use(&mut self, capacity: usize, cache_on_gpu: bool) -> crate::session::ModelMemory {
+        let mut m =
+            crate::session::ModelMemory { cache: self.kv_cache_bytes(capacity), cache_on_gpu, ..Default::default() };
+        for matrix in self.matrices_mut() {
+            let bytes = matrix.byte_len() as u64;
+            if !matrix.in_cpu_memory() {
+                m.weights_gpu += bytes;
+            } else {
+                m.weights_cpu += bytes;
+                if matrix.is_streamed() {
+                    m.weights_streamed += bytes;
+                }
+            }
+        }
+        m
+    }
+
+    /// Reads the weights held in CPU memory (all of them on the CPU; those a GPU placement left there) in from a
+    /// mapped file now, telling `read` the bytes of each step, so that a session's loading takes the time the
+    /// first reply would otherwise spend waiting on the disk, and can say how far it has got. Weights already in
+    /// memory cost a pass over their pages.
+    ///
+    /// DECISION: not when they are more than the memory available (`MemAvailable`, or within a container's
+    /// limit when that is less, as tensmem reports it): read in
+    /// order, the last would push out the first before a product reads them. They are then read as they are
+    /// used, as before, and counted at once. Reading in pays from a cold page cache: an 8B model's opening and
+    /// first reply take about a quarter less time, the prompt reading twice as fast instead of waiting on the
+    /// disk, though the opening itself takes longer. From a warm page cache it makes no difference.
+    pub(crate) fn read_in(&mut self, read: &mut dyn FnMut(u64)) {
+        use tensmem::backend::MemoryBackend;
+        // A step of reading, one thread's: a batch of steps (one a thread) between reports keeps the percentage
+        // smooth (about 2% of an 8 GB model a report on 8 threads).
+        const STEP: usize = 16 << 20;
+        let matrices: Vec<&Matrix> =
+            self.matrices_mut().into_iter().filter(|m| m.in_cpu_memory()).map(|m| &*m).collect();
+        let total: u64 = matrices.iter().map(|m| m.byte_len() as u64).sum();
+        let cpu = tensmem::backend::cpu::CpuBackend::new().info();
+        if let Some(free) = cpu.free_bytes
+            && total > free
+        {
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            let reason = format!(
+                "the {:.1} GiB of weights in CPU memory are more than the {:.1} GiB available",
+                gib(total),
+                gib(free)
+            );
+            match &cpu.limit {
+                // A container's limit is easily missed: the machine may have the memory. Said by default.
+                Some(limit) => log::warn!(
+                    "{reason} within {} of {:.1} GiB: they are read from the file as they are used, which slows \
+                     the replies",
+                    limit.what,
+                    gib(limit.bytes)
+                ),
+                None => log::info!("{reason}: they are read from the file as they are used"),
+            }
+            read(total);
+            return;
+        }
+        // The operating system reads ahead in large requests while the pages are touched in order.
+        for matrix in &matrices {
+            matrix.prefetch();
+        }
+        let mut steps: Vec<&[u8]> = Vec::new();
+        for matrix in matrices {
+            match matrix.bytes() {
+                Ok(bytes) => steps.extend(bytes.chunks(STEP)),
+                // Not in CPU memory as bytes: nothing to read in.
+                Err(_) => read(matrix.byte_len() as u64),
+            }
+        }
+        // DECISION: several threads, each touching a step's pages, as the forward pass would: one thread kept
+        // too few reads in flight and took a page fault at a time. Llama-3.1-8B Q4_K_M on the CPU, opening and a
+        // first reply of 36 tokens: one thread, cold 6.8 s against 6.1 s without reading in, warm 3.5 against
+        // 3.2; eight threads, the figures above.
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+        for batch in steps.chunks(threads) {
+            std::thread::scope(|scope| {
+                for &step in batch {
+                    scope.spawn(move || touch(step));
+                }
+            });
+            read(batch.iter().map(|step| step.len() as u64).sum());
+        }
+    }
+
+    /// Streams to `gpu` the matrices that [`Model::place_on_gpu`] left on the CPU: they stay in CPU memory,
+    /// and the GPU's forward pass ([`Model::enable_gpu_forward`]) copies them in for a prompt or has the CPU
+    /// compute them for a few tokens (`model::gpu`). For a mixture of experts, the experts left on the CPU
+    /// (whose blocks run them there for a few tokens, and on the GPU from copies for a long prompt); for a
+    /// dense model, its matrices. Returns how many were streamed, their bytes, and the largest (the GPU working
+    /// memory one copy needs).
+    #[cfg(feature = "cuda")]
+    pub fn stream_rest_to(&mut self, gpu: &std::sync::Arc<kernels::cuda::Gpu>) -> (usize, u64, u64) {
+        let (mut count, mut bytes, mut largest) = (0, 0, 0);
+        let (core, experts) = self.matrices_split_mut();
+        let matrices: Vec<&mut Matrix> =
+            if experts.is_empty() { core } else { experts.into_iter().flatten().collect() };
+        for matrix in matrices {
+            if matrix.gpu_weights().is_none() && matrix.stream_to(gpu) {
+                let b = matrix.byte_len() as u64;
+                count += 1;
+                bytes += b;
+                largest = largest.max(b);
+            }
+        }
+        (count, bytes, largest)
+    }
+
+    /// The streamed matrices ([`Model::stream_rest_to`]), in the order a forward pass uses them: the order of
+    /// [`Model::matrices_split_mut`], read-only, a block's streamed experts after its other matrices.
+    #[cfg(feature = "cuda")]
+    pub(super) fn streamed_in_order(&self) -> Vec<&Matrix> {
+        let mut all: Vec<&Matrix> = Vec::new();
+        if let Some(pli) = &self.per_layer_input {
+            all.push(&pli.model_proj.w);
+        }
+        for block in &self.blocks {
+            match &block.mixer {
+                Mixer::Attention { qkv, attn_out, head_gate, .. } => {
+                    match qkv {
+                        Qkv::Separate { q, k, v } => {
+                            all.push(&q.w);
+                            all.extend(k.iter().chain(v.iter()).map(|l| &l.w));
+                        }
+                        Qkv::Fused(fused) => all.push(&fused.w),
+                    }
+                    all.extend(head_gate.iter().map(|l| &l.w));
+                    all.push(&attn_out.w);
+                }
+                Mixer::Linear(la) => all.extend([&la.qkv.w, &la.gate.w, &la.beta.w, &la.alpha.w, &la.out.w]),
+                Mixer::ShortConv(sc) => all.extend([&sc.in_proj.w, &sc.out_proj.w]),
+                Mixer::Mla(m) => {
+                    all.extend(m.q_a.iter().map(|(a, _)| &a.w));
+                    all.extend([&m.q.w, &m.kv_a.w]);
+                    match &m.kv {
+                        MlaKv::Decompressed(kv_b) => all.push(&kv_b.w),
+                        MlaKv::Absorbed { k_b, v_b } => all.extend([k_b, v_b]),
+                    }
+                    all.extend(m.head_gate.iter().map(|l| &l.w));
+                    all.push(&m.attn_out.w);
+                }
+                Mixer::Kda(kda) => {
+                    all.extend([&kda.q.w, &kda.k.w, &kda.v.w, &kda.f_a.w, &kda.beta.w, &kda.g_a.w, &kda.out.w]);
+                }
+            }
+            match &block.ffn {
+                Ffn::Dense { gate, up, down } => all.extend([&gate.w, &up.w, &down.w]),
+                Ffn::Split { up, down } => all.extend([&up.w, &down.w]),
+                // A mixture's experts are streamed when the session asks (`Model::stream_rest_to`): gate and
+                // up, then down, as `model::gpu` takes them.
+                Ffn::Experts { gate, up, down, .. } => {
+                    all.extend(gate.iter().map(|l| &l.w));
+                    all.extend([&up.w, &down.w]);
+                }
+            }
+            if let Some(pl) = &block.per_layer {
+                all.extend([&pl.inp_gate.w, &pl.proj.w]);
+            }
+        }
+        all.push(&self.output.w);
+        all.retain(|m| m.streamed_to().is_some());
+        all
+    }
+}
+
+/// Brings the pages of `bytes` into memory, where they lie in a mapped file: one byte read of each.
+fn touch(bytes: &[u8]) {
+    // 4 KiB is the smallest page size of the systems supported.
+    const PAGE: usize = 4096;
+    std::hint::black_box(bytes.iter().step_by(PAGE).fold(0u8, |a, &b| a ^ b));
+}
+
+/// Reads a model's weights in from its mapped file ahead of their copies to the GPU, on several threads, while
+/// `Model::place` copies them: the copy of a matrix whose pages are not in memory takes a page fault at a time on
+/// its one thread, and waits on the disk for each.
+///
+/// The matrices are read in the order they will be copied, a step of 16 MiB a thread, and no further ahead than
+/// [`ReadAhead::WINDOW`] of what the copying is done with, so that the memory the read-ahead needs does not grow
+/// with the model where a copied matrix's pages are dropped again (`Matrix::place_on_gpu_cached`; they stay where
+/// there is memory for the whole model, `kernels::file_stays_cached`).
+///
+/// DECISION: on, where the system has twice the window available. From a cold page cache on an NVMe disk, it
+/// cuts the time a session takes to load its weights by a third to more than half, for models from under 1 GiB
+/// to tens of GiB, whether all on the GPU or split with CPU memory. Where memory allows, the pages of copied
+/// weights stay in the page cache, and a second load reads them from there. The alternative, reading the whole
+/// model in before any copy, is slower and needs memory for all of it. The results are unchanged: only the order
+/// of reading differs.
+#[cfg(feature = "cuda")]
+struct ReadAhead {
+    shared: std::sync::Arc<AheadShared>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "cuda")]
+struct AheadShared {
+    /// Each step to read: the matrix's bytes, the step's range in them, and where the step starts in the whole
+    /// order of bytes.
+    steps: Vec<(crate::canonical::TensorData, std::ops::Range<usize>, u64)>,
+    /// The next step to take.
+    next: std::sync::atomic::AtomicUsize,
+    /// How many bytes of the order the copying is done with, and whether it has ended.
+    done: std::sync::Mutex<(u64, bool)>,
+    moved: std::sync::Condvar,
+}
+
+#[cfg(feature = "cuda")]
+impl ReadAhead {
+    /// How far ahead of the copying the reading goes, in bytes.
+    const WINDOW: u64 = 1 << 30;
+    /// A step of reading, one thread's.
+    const STEP: usize = 16 << 20;
+
+    /// Starts reading `order` (the matrices as they will be copied) ahead. Nothing is started for a model
+    /// smaller than the window's tenth (it is read as fast by its copies), or where memory is short.
+    fn start(order: Vec<crate::canonical::TensorData>) -> Self {
+        use tensmem::backend::MemoryBackend;
+        let total: u64 = order.iter().map(|data| data.len() as u64).sum();
+        let available = tensmem::backend::cpu::CpuBackend::new().info().free_bytes;
+        let mut steps = Vec::new();
+        if total >= Self::WINDOW / 10 && available.is_none_or(|free| free >= 2 * Self::WINDOW) {
+            let mut at = 0u64;
+            for data in order {
+                for start in (0..data.len()).step_by(Self::STEP) {
+                    let end = (start + Self::STEP).min(data.len());
+                    steps.push((data.clone(), start..end, at + start as u64));
+                }
+                at += data.len() as u64;
+            }
+        }
+        let shared = std::sync::Arc::new(AheadShared {
+            steps,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            done: std::sync::Mutex::new((0, false)),
+            moved: std::sync::Condvar::new(),
+        });
+        let count = if shared.steps.is_empty() {
+            0
+        } else {
+            std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
+        };
+        let threads = (0..count)
+            .map(|_| {
+                let shared = std::sync::Arc::clone(&shared);
+                std::thread::spawn(move || shared.read())
+            })
+            .collect();
+        ReadAhead { shared, threads }
+    }
+
+    /// The copying is done with `bytes` more of the order (a matrix copied, or left where it is).
+    fn done_with(&self, bytes: u64) {
+        self.shared.done.lock().unwrap_or_else(|e| e.into_inner()).0 += bytes;
+        self.shared.moved.notify_all();
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl AheadShared {
+    /// One thread's reading: the next step, once the copying is within the window of it, until none is left or
+    /// the copying has ended.
+    fn read(&self) {
+        loop {
+            let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((data, range, starts)) = self.steps.get(i) else { return };
+            {
+                let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+                while !done.1 && *starts > done.0 + ReadAhead::WINDOW {
+                    done = self.moved.wait(done).unwrap_or_else(|e| e.into_inner());
+                }
+                if done.1 {
+                    return;
+                }
+            }
+            if let Ok(bytes) = data.bytes() {
+                touch(&bytes[range.clone()]);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for ReadAhead {
+    /// The copying has ended (or failed): the readers stop where they are.
+    fn drop(&mut self) {
+        self.shared.done.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.shared.moved.notify_all();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
