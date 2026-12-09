@@ -1,6 +1,6 @@
 [package]
 name = "tenslib"
-version = "0.138.0"
+version = "0.1.0-dev"
 edition = "2024"
 rust-version = "1.99"
 description = "Run large language models locally on the CPU or an NVIDIA GPU: GGUF and Hugging Face models, chat, tool calls, pictures and embeddings."
@@ -26,9 +26,9 @@ tensformats = { version = "0.3.2" }
 tensmath = { version = "0.1.1" }
 # tensmath on NVIDIA GPUs (the GPU, the products, the operations on rows), which `kernels::cuda` is built on: only
 # with the feature `cuda`.
-tensmath-cuda = { version = "0.2.2", optional = true }
+tensmath-cuda = { version = "0.2.3", optional = true }
 # GBNF grammars and the JSON-schema converter, re-exported as `grammar`.
-tensgrammar = { version = "0.2.3" }
+tensgrammar = { version = "0.2.5" }
 # The tokenizers, re-exported as `tokenizer`.
 tenstok = { version = "0.3.2" }
 # Chat templates and tool calling, re-exported as `chat`.
@@ -49,13 +49,13 @@ log = "0.4"
 # llama.cpp's server matches them.
 fancy-regex = "0.14"
 
+# SHA-256: a draft table's tokenizer fingerprint (src/draft_table.rs), and tests that compare a large result (a
+# resized picture, a kernel's output) with a recorded hash.
+sha2 = "0.10"
+
 # Image input: decoding the pictures a vision model is shown (src/vision/image.rs). PNG and JPEG only.
 png = "0.18"
 zune-jpeg = "0.5"
-
-[dev-dependencies]
-# SHA-256, for tests that compare a large result (a resized picture, a kernel's output) with a recorded hash.
-sha2 = "0.10"
 
 [lints.rust]
 missing_docs = "deny"

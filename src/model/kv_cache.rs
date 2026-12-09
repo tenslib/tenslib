@@ -109,7 +109,6 @@ impl CacheType {
     }
 
     /// The GPU kernels' code for the type (forward.cu: 1 Q8_0, 2 Q4_0; 0 F16).
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) fn code(self) -> u32 {
         match self {
             CacheType::F16 => 0,
@@ -156,6 +155,40 @@ pub(crate) struct Recurrent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cache's first tokens saved and put back: the same keys, values and positions, and nothing after them; a
+    /// cache with a recurrent state, or of other layers, is not saved or not taken.
+    #[test]
+    fn a_saved_prefix_comes_back_whole() {
+        let mut cache = KvCache::new(vec![0, 2], 10);
+        cache.push_positions(&[0, 1, 2]);
+        cache.append(1, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[-1.0, -2.0, -3.0, -4.0, -5.0, -6.0]);
+        assert!(cache.can_save_prefix());
+        let saved = cache.save_prefix(2).unwrap().unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(cache.save_prefix(4).unwrap().is_none(), "more than the cache holds");
+        let mut other = KvCache::new(vec![0, 2], 10);
+        other.push_positions(&[0, 1, 2, 3]);
+        other.append(1, &[9.0; 8], &[9.0; 8]);
+        assert!(other.load_prefix(&saved).unwrap());
+        assert_eq!(other.len(), 2);
+        let (k, v, positions) = other.layer(1);
+        assert_eq!(k.iter().map(|h| h.to_f32()).collect::<Vec<_>>(), [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(v.iter().map(|h| h.to_f32()).collect::<Vec<_>>(), [-1.0, -2.0, -3.0, -4.0]);
+        assert_eq!(positions, [0, 1]);
+        assert_eq!(other.rope_next(), 2);
+        // Another model's layers: not taken, the cache unchanged.
+        let mut different = KvCache::new(vec![2, 2], 10);
+        assert!(!different.load_prefix(&saved).unwrap());
+        assert!(different.is_empty());
+        // A recurrent state is not saved.
+        let sizes = RecurrentSizes { conv: 3, matrices: 4 };
+        let mut recurrent = KvCache::new(vec![0, 2], 10).with_recurrent(&[true, false], sizes);
+        recurrent.push_positions(&[0]);
+        recurrent.append(1, &[1.0; 2], &[1.0; 2]);
+        assert!(!recurrent.can_save_prefix());
+        assert!(recurrent.save_prefix(1).unwrap().is_none());
+    }
 
     #[test]
     fn a_checkpoint_brings_the_recurrent_state_back() {
@@ -377,6 +410,129 @@ impl Checkpoint {
     }
 }
 
+/// The first tokens of a cache, copied to CPU memory ([`KvCache::save_prefix`]) to put back later
+/// ([`KvCache::load_prefix`]): an entry of a prompt cache. Only a cache of keys and values is copied: one with a
+/// recurrent state or a model's own state beside them is not ([`KvCache::can_save_prefix`]).
+#[derive(Debug)]
+pub struct SavedPrefix {
+    widths: Vec<usize>,
+    /// The types of the GPU's rows; F16 for a cache in CPU memory.
+    types: (CacheType, CacheType),
+    on_gpu: bool,
+    /// Per layer: the keys' and the values' rows as stored, for the saved tokens.
+    k: Vec<Vec<u8>>,
+    v: Vec<Vec<u8>>,
+    positions: Vec<usize>,
+    rope_after: Vec<usize>,
+}
+
+impl SavedPrefix {
+    /// The tokens saved.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Whether no token is saved.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    /// The bytes it takes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.k.iter().chain(&self.v).map(Vec::len).sum::<usize>() + 16 * self.positions.len()
+    }
+
+    /// Writes it to `out`, as [`SavedPrefix::read`] reads it back: little-endian, the layers' widths and the types
+    /// first, then the positions, then each layer's keys and values as stored.
+    ///
+    /// # Errors
+    ///
+    /// `out`'s.
+    pub fn write(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        out.write_all(SAVED_MAGIC)?;
+        put(out, self.widths.len() as u64)?;
+        for &w in &self.widths {
+            put(out, w as u64)?;
+        }
+        put(out, u64::from(self.types.0.code()))?;
+        put(out, u64::from(self.types.1.code()))?;
+        put(out, u64::from(self.on_gpu))?;
+        put(out, self.positions.len() as u64)?;
+        for &p in self.positions.iter().chain(&self.rope_after) {
+            put(out, p as u64)?;
+        }
+        for bytes in self.k.iter().zip(&self.v).flat_map(|(k, v)| [k, v]) {
+            put(out, bytes.len() as u64)?;
+            out.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    /// What [`SavedPrefix::write`] wrote, read back from `input`.
+    ///
+    /// # Errors
+    ///
+    /// `input`'s, and [`std::io::ErrorKind::InvalidData`] for bytes it did not write.
+    pub fn read(input: &mut impl std::io::Read) -> std::io::Result<SavedPrefix> {
+        let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_string());
+        let mut magic = [0u8; 8];
+        input.read_exact(&mut magic)?;
+        if &magic != SAVED_MAGIC {
+            return Err(bad("not a saved prefix"));
+        }
+        let layers = take(input)? as usize;
+        if layers > 4096 {
+            return Err(bad("too many layers"));
+        }
+        let widths = (0..layers).map(|_| take(input).map(|w| w as usize)).collect::<std::io::Result<Vec<_>>>()?;
+        let of_code = |code: u64| match code {
+            0 => Ok(CacheType::F16),
+            1 => Ok(CacheType::Q8_0),
+            2 => Ok(CacheType::Q4_0),
+            _ => Err(bad("cache type")),
+        };
+        let types = (of_code(take(input)?)?, of_code(take(input)?)?);
+        let on_gpu = take(input)? != 0;
+        let n = take(input)? as usize;
+        if n > 1 << 24 {
+            return Err(bad("too many tokens"));
+        }
+        let mut positions = (0..2 * n).map(|_| take(input).map(|p| p as usize)).collect::<std::io::Result<Vec<_>>>()?;
+        let rope_after = positions.split_off(n);
+        let (mut k, mut v) = (Vec::with_capacity(layers), Vec::with_capacity(layers));
+        for _ in 0..layers {
+            for side in [&mut k, &mut v] {
+                let len = take(input)? as usize;
+                if len > 1 << 34 {
+                    return Err(bad("layer too large"));
+                }
+                let mut bytes = vec![0u8; len];
+                input.read_exact(&mut bytes)?;
+                side.push(bytes);
+            }
+        }
+        Ok(SavedPrefix { widths, types, on_gpu, k, v, positions, rope_after })
+    }
+}
+
+/// Writes `value` as 8 little-endian bytes.
+fn put(out: &mut impl std::io::Write, value: u64) -> std::io::Result<()> {
+    out.write_all(&value.to_le_bytes())
+}
+
+/// Reads 8 little-endian bytes as a number.
+fn take(input: &mut impl std::io::Read) -> std::io::Result<u64> {
+    let mut b = [0u8; 8];
+    input.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+/// The first bytes of what [`SavedPrefix::write`] writes: the format's name and its version.
+const SAVED_MAGIC: &[u8; 8] = b"TLKVPF01";
+
 /// The cached keys and values of one sequence.
 #[derive(Debug, Clone)]
 pub struct KvCache {
@@ -434,6 +590,106 @@ pub(crate) struct FeatureTaps {
 }
 
 impl KvCache {
+    /// Whether [`KvCache::save_prefix`] can copy this cache: keys and values only, with no recurrent state, no
+    /// model's own state beside them (qwen4exp's, deepseek4's) and no drafter's features asked for.
+    #[must_use]
+    pub fn can_save_prefix(&self) -> bool {
+        self.recurrent_sizes.is_none()
+            && self.recurrent.iter().all(Option::is_none)
+            && self.hyper.is_none()
+            && self.ds4.is_empty()
+            && self.features.is_none()
+    }
+
+    /// The first `n` tokens' keys and values copied to CPU memory (from GPU memory where they are there), with their
+    /// positions. `None` where [`KvCache::can_save_prefix`] is false or the cache holds fewer than `n` tokens.
+    ///
+    /// # Errors
+    ///
+    /// The GPU's errors copying.
+    pub fn save_prefix(&self, n: usize) -> crate::error::Result<Option<SavedPrefix>> {
+        if !self.can_save_prefix() || n == 0 || n > self.len() {
+            return Ok(None);
+        }
+        let (mut k, mut v) = (Vec::new(), Vec::new());
+        #[cfg(feature = "cuda")]
+        if let Some(kv) = self.gpu_kv() {
+            for (layer, &width) in self.widths.iter().enumerate() {
+                k.push(kv.download_rows(layer, true, if width > 0 { n } else { 0 }, kv.types.0.row_bytes(width))?);
+                v.push(kv.download_rows(layer, false, if width > 0 { n } else { 0 }, kv.types.1.row_bytes(width))?);
+            }
+            return Ok(Some(SavedPrefix {
+                widths: self.widths.clone(),
+                types: kv.types,
+                on_gpu: true,
+                k,
+                v,
+                positions: self.positions[..n].to_vec(),
+                rope_after: self.rope_after[..n].to_vec(),
+            }));
+        }
+        let bytes = |values: &[f16]| values.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>();
+        for ((layer_k, layer_v), &width) in self.k.iter().zip(&self.v).zip(&self.widths) {
+            k.push(bytes(&layer_k[..n * width]));
+            v.push(bytes(&layer_v[..n * width]));
+        }
+        Ok(Some(SavedPrefix {
+            widths: self.widths.clone(),
+            types: Default::default(),
+            on_gpu: false,
+            k,
+            v,
+            positions: self.positions[..n].to_vec(),
+            rope_after: self.rope_after[..n].to_vec(),
+        }))
+    }
+
+    /// Puts back what [`KvCache::save_prefix`] saved of a cache of the same model, kept as this one is (the same
+    /// layers, device and types): the cache then holds those tokens and nothing after them. False, and the cache
+    /// unchanged, where it does not fit this cache.
+    ///
+    /// # Errors
+    ///
+    /// The GPU's errors copying; the cache is then empty.
+    pub fn load_prefix(&mut self, saved: &SavedPrefix) -> crate::error::Result<bool> {
+        let fits = self.can_save_prefix()
+            && saved.widths == self.widths
+            && saved.on_gpu == self.is_on_gpu()
+            && saved.len() <= self.capacity;
+        if !fits {
+            return Ok(false);
+        }
+        #[cfg(feature = "cuda")]
+        if saved.on_gpu {
+            let types_match = self.gpu_kv().is_some_and(|kv| kv.types == saved.types);
+            if !types_match {
+                return Ok(false);
+            }
+            self.truncate(0);
+            if let Some(mut kv) = self.gpu_kv() {
+                for (layer, (k, v)) in saved.k.iter().zip(&saved.v).enumerate() {
+                    kv.upload_rows(layer, true, k)?;
+                    kv.upload_rows(layer, false, v)?;
+                }
+            }
+            self.positions = saved.positions.clone();
+            self.rope_after = saved.rope_after.clone();
+            return Ok(true);
+        }
+        if saved.on_gpu {
+            return Ok(false);
+        }
+        let values =
+            |bytes: &[u8]| bytes.as_chunks::<2>().0.iter().map(|b| f16::from_le_bytes(*b)).collect::<Vec<f16>>();
+        for (layer, (k, v)) in saved.k.iter().zip(&saved.v).enumerate() {
+            self.k[layer] = values(k);
+            self.v[layer] = values(v);
+        }
+        self.positions = saved.positions.clone();
+        self.rope_after = saved.rope_after.clone();
+        Ok(true)
+    }
+
     /// Asks the forward passes to keep, for every row they compute, the stream as it enters each of `layers` (a
     /// layer visit; `n_layer` itself for the final norm's output, which must be last): what [`KvCache::take_features`]
     /// returns. A pass that cannot give them leaves it empty.

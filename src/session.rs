@@ -55,6 +55,7 @@ fn grammar_error(e: crate::grammar::Error) -> Error {
 }
 
 mod pictures;
+pub(crate) mod prompt_store;
 
 /// How many prompt tokens are run through the model at once on the CPU, and at least on a GPU.
 ///
@@ -134,6 +135,45 @@ pub struct SessionOptions {
     /// on the GPU, heads that are a multiple of 32 values and no latent attention; elsewhere the cache is F16, with a
     /// warning.
     pub cache_types: (crate::model::kv_cache::CacheType, crate::model::kv_cache::CacheType),
+    /// Whether [`SessionOptions::cache_types`] is a preference rather than a request: where the types cannot be taken
+    /// (the exact mode, a model that does not run wholly on the GPU, ...) the cache is F16 without a warning. For a
+    /// program whose default is a quantised cache; false by default.
+    pub cache_types_preferred: bool,
+    /// Whether a reply held to a grammar (a tool call, a JSON schema, a GBNF grammar) has the text its grammar leaves
+    /// little choice about proposed for the model to check, as a draft's tokens are checked: keys, punctuation, a
+    /// tool's name once its first letters are written. The reply is the model's own either way. Taken where
+    /// proposals are checked at all (a draft model, an MTP head or prompt lookup); true by default.
+    pub grammar_drafts: bool,
+    /// Whether a draft table ([`crate::draft_table`]) proposes where prompt lookup has nothing to propose: the model
+    /// file's own, or a `.tdt` file beside it or named in [`SessionOptions::draft_table`]. The reply is the model's
+    /// own either way. Taken in the fast mode where prompt lookup is (not in the exact mode); true by default.
+    pub draft_tables: bool,
+    /// A draft table file (`.tdt`) to use before the model's own; one for another model is passed over.
+    pub draft_table: Option<std::path::PathBuf>,
+    /// A draft table learnt from use: the `.tdt` file the model's replies are added to as they are written (read at
+    /// the start where it is there, written in the background as it grows and when the session ends, readable by the
+    /// user alone). It proposes as [`SessionOptions::draft_tables`] says, before the model's own table, from contexts
+    /// seen at least twice. It holds a summary of the replies (which token followed which few tokens, and how often),
+    /// so it says something of what was written: off (`None`) by default.
+    pub learn_drafts: Option<std::path::PathBuf>,
+    /// The most bytes of CPU memory kept for conversations the cache has moved on from (a prompt cache): when a
+    /// request leaves a long part of the cached conversation behind, that conversation's keys and values are kept,
+    /// and a later request that begins as it does starts from them instead of reading its prompt again. For a
+    /// server that alternates between conversations (an agent's sessions, its tasks). 0, the default, keeps none.
+    /// Taken for models whose cache holds keys and values only, without pictures and without an MTP head.
+    pub prompt_cache_bytes: usize,
+    /// A directory for the prompt cache's copy on disk (a module of its own, `prompt_store`): a prompt's beginning
+    /// seen a second time is written there, in the background, and a later session's prompt that begins with it
+    /// starts from it. `None`, the default, keeps nothing on disk. Taken where the prompt cache is (above), with or
+    /// without its memory budget.
+    pub prompt_cache_dir: Option<std::path::PathBuf>,
+    /// The most bytes the files under [`SessionOptions::prompt_cache_dir`] take, every model's together; beyond it the
+    /// least recently used go.
+    pub prompt_cache_disk_bytes: u64,
+    /// What the files on disk are kept for: the caller's description of the model (its file, its version), to which
+    /// the session adds how it runs (its mode, cache types, device, context). Two sessions with the same description
+    /// share their files; the description must change wherever the model's keys and values would.
+    pub prompt_cache_identity: String,
     /// Told how far loading has got while [`Session::open`] loads the model's weights (and the draft's), for a
     /// progress display; `None` tells nothing.
     pub progress: Option<Progress>,
@@ -158,6 +198,15 @@ impl Default for SessionOptions {
             lookup: Default::default(),
             mtp: Default::default(),
             cache_types: Default::default(),
+            cache_types_preferred: false,
+            grammar_drafts: true,
+            draft_tables: true,
+            draft_table: None,
+            learn_drafts: None,
+            prompt_cache_bytes: 0,
+            prompt_cache_dir: None,
+            prompt_cache_disk_bytes: 0,
+            prompt_cache_identity: String::new(),
             progress: Default::default(),
         }
     }
@@ -316,8 +365,107 @@ pub struct DraftOptions {
 /// The default of [`DraftOptions::max_tokens`].
 pub const DRAFT_TOKENS: usize = 3;
 
+/// A prompt cache's conversations: keys and values of conversations the session's cache moved on from, in CPU
+/// memory, within a budget, the least recently used dropped first ([`SessionOptions::prompt_cache_bytes`]).
+#[derive(Debug, Default)]
+struct PromptCache {
+    budget: usize,
+    entries: Vec<PromptEntry>,
+    clock: u64,
+}
+
+#[derive(Debug)]
+struct PromptEntry {
+    tokens: Vec<u32>,
+    saved: crate::model::kv_cache::SavedPrefix,
+    used: u64,
+}
+
+impl PromptCache {
+    fn new(budget: usize) -> Self {
+        PromptCache { budget, ..PromptCache::default() }
+    }
+
+    /// Whether an entry holds `tokens` (or more after them) already.
+    fn holds(&self, tokens: &[u32]) -> bool {
+        self.entries.iter().any(|e| e.tokens.len() >= tokens.len() && e.tokens[..tokens.len()] == *tokens)
+    }
+
+    /// The entry that shares the longest start with `prompt`, and how long that start is (at most the prompt
+    /// less one token, which must be run for its logits).
+    fn best(&self, prompt: &[u32]) -> Option<(usize, usize)> {
+        let limit = prompt.len().saturating_sub(1);
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (i, e.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count().min(limit)))
+            .max_by_key(|&(_, n)| n)
+    }
+
+    fn add(&mut self, tokens: Vec<u32>, saved: crate::model::kv_cache::SavedPrefix) {
+        if saved.bytes() > self.budget {
+            return;
+        }
+        // An entry this one begins with adds nothing beside it.
+        self.entries.retain(|e| !(e.tokens.len() <= tokens.len() && tokens[..e.tokens.len()] == *e.tokens));
+        self.clock += 1;
+        self.entries.push(PromptEntry { tokens, saved, used: self.clock });
+        while self.entries.iter().map(|e| e.saved.bytes()).sum::<usize>() > self.budget {
+            let oldest = self.entries.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i);
+            match oldest {
+                Some(i) => drop(self.entries.swap_remove(i)),
+                None => break,
+            }
+        }
+    }
+
+    fn take(&mut self, index: usize) -> PromptEntry {
+        self.entries.swap_remove(index)
+    }
+
+    /// An entry taken with [`PromptCache::take`], back, as just used.
+    fn put_back(&mut self, mut entry: PromptEntry) {
+        self.clock += 1;
+        entry.used = self.clock;
+        self.entries.push(entry);
+    }
+}
+
+/// The least a cached conversation must leave behind to be kept, and the least more of a prompt a kept one must hold
+/// than the cache does to be put back: below these, reading the tokens costs about what keeping or copying them
+/// would.
+const PROMPT_CACHE_LEAST: usize = 1024;
+const PROMPT_CACHE_GAIN: usize = 512;
+
+/// The most tokens a grammar proposes at a time (`Session::grammar_proposals`), the characters it walks for them,
+/// and the tokens before them read for the model's own choices among a few characters.
+const GRAMMAR_DRAFT_MOST: usize = DRAFT_MOST;
+const GRAMMAR_DRAFT_CHARS: usize = 96;
+const GRAMMAR_DRAFT_CONTEXT: usize = 512;
+
 /// The most tokens prompt lookup proposes at a time by default ([`SessionOptions::lookup`]): [`DRAFT_MOST`].
 pub const LOOKUP_TOKENS: usize = DRAFT_MOST;
+
+/// The most tokens a draft table proposes at a time ([`SessionOptions::draft_tables`]).
+pub const DRAFT_TABLE_MOST: usize = 2;
+/// The least share of a context's sightings its token must have had for a draft table to propose it.
+pub const DRAFT_TABLE_SHARE: f64 = 0.3;
+
+/// The draft table's settings: [`DRAFT_TABLE_MOST`] and [`DRAFT_TABLE_SHARE`], or `TENSLIB_DRAFT_TABLE_MOST` and
+/// `TENSLIB_DRAFT_TABLE_SHARE` where they are set (for measuring others).
+fn draft_table_settings() -> (usize, f64) {
+    static SETTINGS: std::sync::OnceLock<(usize, f64)> = std::sync::OnceLock::new();
+    *SETTINGS.get_or_init(|| {
+        let most = std::env::var("TENSLIB_DRAFT_TABLE_MOST").ok().and_then(|v| v.parse().ok());
+        let share = std::env::var("TENSLIB_DRAFT_TABLE_SHARE").ok().and_then(|v| v.parse().ok());
+        (most.unwrap_or(DRAFT_TABLE_MOST), share.unwrap_or(DRAFT_TABLE_SHARE))
+    })
+}
+
+/// Whether `TENSLIB_DRAFT_TABLES=0` turns draft tables off (for measuring with and without one).
+fn draft_tables_off() -> bool {
+    std::env::var("TENSLIB_DRAFT_TABLES").is_ok_and(|v| v == "0")
+}
 
 /// Prompt lookup's n-grams: the longest run of the conversation's last tokens looked for first, down to the shortest.
 ///
@@ -954,6 +1102,19 @@ pub struct Session {
     lookup: usize,
     /// How many it proposes now: doubled after a check that kept them all, back to the start after one that did not.
     lookup_run: usize,
+    /// [`SessionOptions::grammar_drafts`].
+    grammar_drafts: bool,
+    /// The draft table, where one is used ([`SessionOptions::draft_tables`]).
+    draft_table: Option<crate::draft_table::DraftTable>,
+    /// The table learnt from use ([`SessionOptions::learn_drafts`]), and whether it proposes.
+    learner: Option<crate::draft_table::Learner>,
+    learner_proposes: bool,
+    /// The conversations kept ([`SessionOptions::prompt_cache_bytes`]).
+    prompt_cache: PromptCache,
+    /// The prompt cache's copy on disk ([`SessionOptions::prompt_cache_dir`]).
+    prompt_disk: Option<prompt_store::DiskStore>,
+    /// A beginning of the prompt being run to write to disk once it has run: its length and hash.
+    prompt_disk_pending: Option<(usize, u64)>,
     /// The device and the limit for weights the session was opened with, to place the model by again when it comes
     /// back to the GPU ([`Session::return_to_gpu`]).
     placed_by: (DeviceChoice, Option<u64>),
@@ -1582,6 +1743,7 @@ impl Session {
             &options,
         )?;
         session.tool_template = tool_template;
+        session.find_draft_table(&options, path, Some(&file), &|| crate::draft_table::gguf_tokens(&file.metadata));
         Ok(session)
     }
 
@@ -1660,6 +1822,16 @@ impl Session {
             &options,
         )?;
         session.tool_template = tool_template;
+        let round_trip = |text: &str| -> Option<String> {
+            let Tokenizer::Hf(hf) = &session.tokenizer else { return None };
+            String::from_utf8(hf.decode(&hf.encode(text, false, true).ok()?, false, true)).ok()
+        };
+        // The directory's vocabulary as a conversion would hold it is built only where there is a table to compare it with.
+        let wanted = options.draft_table.is_some()
+            || options.learn_drafts.is_some()
+            || path.join(crate::draft_table::DIRECTORY_FILE).is_file();
+        let tokens = if wanted { crate::draft_table::directory_tokens(&dir, &round_trip) } else { None };
+        session.find_draft_table(&options, path, None, &|| tokens.clone());
         Ok(session)
     }
 
@@ -1722,6 +1894,7 @@ impl Session {
             &options,
         )?;
         session.tool_template = tool_template;
+        session.find_draft_table(&options, path, None, &|| crate::draft_table::gguf_tokens(&keys));
         Ok(session)
     }
 
@@ -1840,7 +2013,8 @@ impl Session {
                 None
             };
             match why {
-                Some(why) => warnings.push(format!("the KV cache is F16: {why}")),
+                Some(why) if !options.cache_types_preferred => warnings.push(format!("the KV cache is F16: {why}")),
+                Some(_) => {}
                 None => model.set_cache_types(kt, vt),
             }
         }
@@ -1904,10 +2078,13 @@ impl Session {
         // A quantised cache is kept in GPU memory only, where the whole forward pass runs.
         let (kt, vt) = model.cache_types();
         if (kt.is_quantised() || vt.is_quantised()) && !model.gpu_forward_enabled() {
-            warnings.push(
-                "the KV cache is F16: a quantised cache is kept in GPU memory, and this model does not run wholly there"
-                    .into(),
-            );
+            if !options.cache_types_preferred {
+                warnings.push(
+                    "the KV cache is F16: a quantised cache is kept in GPU memory, and this model does not run wholly \
+                     there"
+                        .into(),
+                );
+            }
             model.set_cache_types(Default::default(), Default::default());
         }
         let mut cache = model.new_cache(n_ctx)?;
@@ -2074,6 +2251,23 @@ impl Session {
         }
         let release = GpuRelease::for_session(options.device, &device);
         release.hold_working_memory();
+        let prompt_disk = match &options.prompt_cache_dir {
+            Some(dir) if options.prompt_cache_disk_bytes > 0 => {
+                let (kt, vt) = model.cache_types();
+                let identity = format!(
+                    "{} | {:?} | cache {} {} | gpu {} | context {} | tenslib {}",
+                    options.prompt_cache_identity,
+                    options.precision,
+                    kt.name(),
+                    vt.name(),
+                    cache.is_on_gpu(),
+                    n_ctx,
+                    env!("CARGO_PKG_VERSION")
+                );
+                prompt_store::DiskStore::open(dir, &identity, options.prompt_cache_disk_bytes)
+            }
+            _ => None,
+        };
         Ok(Session {
             model,
             tokenizer,
@@ -2106,6 +2300,15 @@ impl Session {
             mtp,
             lookup,
             lookup_run: 0,
+            // TENSLIB_GRAMMAR_DRAFTS=0 turns them off whatever the options say, to compare.
+            draft_table: None,
+            learner: None,
+            learner_proposes: false,
+            grammar_drafts: options.grammar_drafts
+                && std::env::var_os("TENSLIB_GRAMMAR_DRAFTS").is_none_or(|v| v != "0"),
+            prompt_cache: PromptCache::new(options.prompt_cache_bytes),
+            prompt_disk,
+            prompt_disk_pending: None,
             release,
             placed_by: (options.device, options.gpu_weight_bytes),
             gpu_return: None,
@@ -2392,9 +2595,18 @@ impl Session {
             // proposals and one more token, so a longer draft could not all be used.
             // UPSTREAM llama.cpp f6d944f6d5d3 tools/server/server-context.cpp server_slot::get_n_draft_max
             let propose_started = std::time::Instant::now();
-            let proposed = self.propose(token, max_draft.min(left.saturating_sub(1)).min(room.saturating_sub(2)))?;
+            let most = left.saturating_sub(1).min(room.saturating_sub(2));
+            // Where a grammar decides what comes next, its text is proposed instead of the drafter's (it costs no
+            // model call and is right where the model follows the grammar's one choice); else the drafter's.
+            let ruled = if self.grammar_drafts {
+                self.grammar_proposals(token, most.min(GRAMMAR_DRAFT_MOST))?
+            } else {
+                Vec::new()
+            };
+            let from_grammar = !ruled.is_empty();
+            let proposed = if from_grammar { ruled } else { self.propose(token, max_draft.min(most))? };
             let propose_ms = propose_started.elapsed().as_secs_f64() * 1e3;
-            let looked_up = self.draft.is_none() && self.mtp.is_none() && !proposed.is_empty();
+            let looked_up = self.draft.is_none() && self.mtp.is_none() && !proposed.is_empty() && !from_grammar;
             // Prompt lookup (or an MTP head that could not catch up) has nothing to propose: the token alone, as without
             // it (no state kept to go back to).
             if self.draft.is_none() && proposed.is_empty() {
@@ -2793,6 +3005,111 @@ impl Session {
         Ok(proposed)
     }
 
+    /// The tokens a grammar at work makes likely after `last` (which it has taken; the model has not run it): its
+    /// text walked from where the
+    /// reply is, a character the readings all take as it comes, and of a few single characters the one that followed
+    /// the same character last in the conversation (the model's own way with white space and punctuation), up to a
+    /// character the grammar leaves free; then that text's tokens, while the grammar allows them, without the last
+    /// (which the text after it may join). At most `most`. Empty where no grammar is at work, a lazy one has not
+    /// woken, or nothing is fixed.
+    fn grammar_proposals(&mut self, last: u32, most: usize) -> Result<Vec<u32>> {
+        let Some(constraint) = &self.constraint else { return Ok(Vec::new()) };
+        if constraint.waiting.is_some() || most == 0 {
+            return Ok(Vec::new());
+        }
+        // The grammar has taken `last` already (the loop gives it each token it keeps before asking for proposals);
+        // the model has not run it yet.
+        let mut walk = constraint.matcher.clone();
+        let base = walk.clone();
+        // The recent text, for the model's own choices among a few characters.
+        let tail: Vec<u32> =
+            self.cached.iter().rev().take(GRAMMAR_DRAFT_CONTEXT).rev().copied().chain([last]).collect();
+        let mut seen: Vec<char> =
+            String::from_utf8_lossy(&self.tokenizer.decode(&tail, false, false)).chars().collect();
+        let start = seen.len();
+        while seen.len() - start < GRAMMAR_DRAFT_CHARS {
+            let Some(options) = walk.next_chars() else { break };
+            let next = match options.as_slice() {
+                [c] => *c,
+                _ => {
+                    // What followed the last character the last time it was written, if it is one of the options.
+                    let Some(&before) = seen.last() else { break };
+                    let followed = (0..seen.len() - 1).rev().find(|&i| seen[i] == before).map(|i| seen[i + 1]);
+                    match followed {
+                        Some(c) if options.contains(&c) => c,
+                        _ => break,
+                    }
+                }
+            };
+            walk.accept_code_point(next as u32);
+            seen.push(next);
+        }
+        let text: String = seen[start..].iter().collect();
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = self.tokenizer.encode(&text, false, false)?;
+        let mut check = base;
+        let mut out = Vec::new();
+        for id in ids {
+            if out.len() == most || !check.allows(&constraint.vocabulary, id) {
+                break;
+            }
+            check.accept(&constraint.vocabulary, id).map_err(grammar_error)?;
+            out.push(id);
+        }
+        out.pop();
+        Ok(out)
+    }
+
+    /// Finds the draft table to propose from ([`SessionOptions::draft_tables`]), where prompt lookup is used.
+    fn find_draft_table(
+        &mut self,
+        options: &SessionOptions,
+        path: &Path,
+        file: Option<&crate::canonical::CanonicalFile>,
+        tokens: &dyn Fn() -> Option<Vec<String>>,
+    ) {
+        // DECISION: not in the exact mode, where a check of 2 or 3 tokens costs nearly what the tokens cost one at a
+        // time: a table gained 2% there and lost 6% on writing (Llama-3.1-8B and 3.2-1B on an RTX 50 series card),
+        // against 19% in the fast mode.
+        let exact = options.precision == crate::model::Precision::Exact;
+        let proposes = options.draft_tables
+            && !exact
+            && !draft_tables_off()
+            && self.lookup > 0
+            && self.draft.is_none()
+            && self.mtp.is_none();
+        // A table learnt from use learns in every mode (a later session may propose from it), and proposes where a
+        // table may.
+        if let Some(file) = &options.learn_drafts {
+            match tokens() {
+                Some(t) => {
+                    let print = crate::draft_table::fingerprint(t.iter().map(|t| t.as_bytes()));
+                    let model = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let learner = crate::draft_table::Learner::open(file, t.len(), print, &model);
+                    log::info!("learnt draft table: {} contexts in {}", learner.len(), file.display());
+                    self.learner = Some(learner);
+                    self.learner_proposes = proposes;
+                }
+                None => log::info!("no draft table is learnt: this model's kind of tokenizer cannot be compared"),
+            }
+        }
+        if !proposes {
+            return;
+        }
+        self.draft_table = crate::draft_table::for_model(options.draft_table.as_deref(), path, file, tokens);
+        if let Some(table) = &self.draft_table {
+            log::info!(
+                "draft table: {} contexts ({:.1} MB) from {}{}",
+                table.len(),
+                table.bytes() as f64 / 1e6,
+                table.source,
+                if table.corpus.is_empty() { String::new() } else { format!(", built from {}", table.corpus) }
+            );
+        }
+    }
+
     fn propose(&mut self, last: u32, count: usize) -> Result<Vec<u32>> {
         if self.draft.is_none() && self.mtp.is_some() {
             return self.propose_mtp(last, count);
@@ -2800,7 +3117,23 @@ impl Session {
         let n_vocab = self.model.config().n_vocab;
         let Some(draft) = self.draft.as_mut() else {
             let context: Vec<u32> = self.cached.iter().copied().chain([last]).collect();
-            return Ok(lookup_proposals(&context, count.min(self.lookup_run)));
+            let found = lookup_proposals(&context, count.min(self.lookup_run));
+            if !found.is_empty() {
+                return Ok(found);
+            }
+            let (most, share) = draft_table_settings();
+            if self.learner_proposes
+                && let Some(learner) = &self.learner
+            {
+                let learnt = learner.propose(&context, count.min(most), share);
+                if !learnt.is_empty() {
+                    return Ok(learnt);
+                }
+            }
+            if let Some(table) = &self.draft_table {
+                return Ok(table.propose(&context, count.min(most), share));
+            }
+            return Ok(found);
         };
         let d = &mut *draft.session;
         let context: Vec<u32> = self.cached.iter().copied().chain([last]).collect();
@@ -3337,6 +3670,88 @@ impl Session {
         Ok(crate::embedding::Reranked { scores, tokens: evaluated })
     }
 
+    /// Before a prompt is run: keeps the cached conversation where `prompt` leaves a long part of it behind, and
+    /// puts back a kept one that shares more of `prompt` than the cache does ([`PromptCache`]).
+    fn use_prompt_cache(&mut self, prompt: &[u32]) -> Result<()> {
+        self.prompt_disk_pending = None;
+        if (self.prompt_cache.budget == 0 && self.prompt_disk.is_none())
+            || self.mtp.is_some()
+            || !self.cache.can_save_prefix()
+            || prompt.iter().any(|&t| t >= pictures::FIRST)
+        {
+            return Ok(());
+        }
+        let common = |a: &[u32]| a.iter().zip(prompt).take_while(|(x, y)| x == y).count();
+        let held = self.cached.len().min(self.cache.len());
+        let mut shared = common(&self.cached[..held]);
+        if self.prompt_cache.budget > 0
+            && held >= shared + PROMPT_CACHE_LEAST
+            && !self.cached[..held].iter().any(|&t| t >= pictures::FIRST)
+            && !self.prompt_cache.holds(&self.cached[..held])
+            && let Some(saved) = self.cache.save_prefix(held)?
+        {
+            log::debug!("prompt cache: kept a conversation of {held} tokens ({} MiB)", saved.bytes() >> 20);
+            self.prompt_cache.add(self.cached[..held].to_vec(), saved);
+        }
+        if let Some((index, length)) = self.prompt_cache.best(prompt)
+            && length >= shared + PROMPT_CACHE_GAIN
+        {
+            let started = std::time::Instant::now();
+            let entry = self.prompt_cache.take(index);
+            if self.cache.load_prefix(&entry.saved)? {
+                self.cached = entry.tokens.clone();
+                self.checkpoint = None;
+                // The sampler's history is the conversation's: given it again from its start.
+                self.sampler.reset();
+                self.sampler_seen = 0;
+                shared = length;
+                log::debug!(
+                    "prompt cache: {length} tokens of the prompt from a kept conversation of {} in {:.1} ms",
+                    entry.tokens.len(),
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            self.prompt_cache.put_back(entry);
+        }
+        // The copy on disk: a longer beginning read from it, and a beginning seen before written once it has run.
+        let Some(disk) = self.prompt_disk.as_mut() else { return Ok(()) };
+        let beginnings = prompt_store::DiskStore::beginnings(prompt);
+        if let Some((length, hash)) = disk.longest_saved(&beginnings)
+            && length >= PROMPT_CACHE_LEAST.max(shared + PROMPT_CACHE_GAIN)
+        {
+            let started = std::time::Instant::now();
+            if let Some(saved) = disk.read(hash, &prompt[..length])
+                && self.cache.load_prefix(&saved)?
+            {
+                self.cached = prompt[..length].to_vec();
+                self.checkpoint = None;
+                self.sampler.reset();
+                self.sampler_seen = 0;
+                log::debug!(
+                    "prompt cache: {length} tokens of the prompt from disk in {:.1} ms",
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        }
+        let seen = disk.longest_seen(&beginnings);
+        disk.record(&beginnings);
+        self.prompt_disk_pending = seen.filter(|&(length, hash)| length >= PROMPT_CACHE_LEAST && !disk.has(hash));
+        Ok(())
+    }
+
+    /// After a prompt has run: writes to disk the beginning of it seen before ([`Session::use_prompt_cache`]).
+    fn keep_prompt_on_disk(&mut self, prompt: &[u32]) -> Result<()> {
+        let Some((length, hash)) = self.prompt_disk_pending.take() else { return Ok(()) };
+        let Some(disk) = self.prompt_disk.as_mut() else { return Ok(()) };
+        if self.cache.len() < length || self.cached.len() < length || self.cached[..length] != prompt[..length] {
+            return Ok(());
+        }
+        if let Some(saved) = self.cache.save_prefix(length)? {
+            disk.write(hash, prompt[..length].to_vec(), saved);
+        }
+        Ok(())
+    }
+
     /// Starts a new conversation, keeping the system prompt if there is one.
     pub fn reset(&mut self) {
         self.messages.retain(|m| m.role == "system");
@@ -3718,6 +4133,8 @@ impl Session {
             });
         }
 
+        // A kept conversation that shares more of this prompt than the cache does ([`PromptCache`]).
+        self.use_prompt_cache(&prompt)?;
         // Reuse the cached prefix.
         let shared = self.cached.iter().zip(&prompt).take_while(|(a, b)| a == b).count();
         // At least one token must be run to get logits.
@@ -3815,6 +4232,9 @@ impl Session {
         }
         stats.prompt_tokens = prompt.len() - shared;
         stats.prompt_seconds = started.elapsed().as_secs_f64();
+        if !cancel.load(Ordering::Relaxed) {
+            self.keep_prompt_on_disk(&prompt)?;
+        }
 
         let started = std::time::Instant::now();
         let mut out = Output::new(&request.stop, on_text);
@@ -3871,6 +4291,11 @@ impl Session {
         }
         stats.generated_tokens = out.generated.len();
         stats.generate_seconds = started.elapsed().as_secs_f64();
+        if let Some(learner) = &mut self.learner
+            && !pictured
+        {
+            learner.learn(&prompt, &out.generated);
+        }
         let finish = match out.stopped {
             Some(stop) => Finish::StopText(stop),
             None if ended => Finish::Stop,
@@ -3950,6 +4375,40 @@ fn fill_rerank_template(template: &str, query: &str, document: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The prompt cache keeps conversations within its budget, the least recently used dropped first, and finds the
+    /// one that shares the longest start with a prompt.
+    #[test]
+    fn the_prompt_cache_keeps_what_fits_and_finds_the_longest_start() {
+        let saved = |tokens: usize| {
+            let mut cache = crate::model::kv_cache::KvCache::new(vec![4], 1000);
+            cache.push_positions(&(0..tokens).collect::<Vec<_>>());
+            cache.append(0, &vec![1.0; 4 * tokens], &vec![1.0; 4 * tokens]);
+            cache.save_prefix(tokens).unwrap().unwrap()
+        };
+        let one = saved(100).bytes();
+        let mut cache = PromptCache::new(2 * one + one / 2);
+        let a: Vec<u32> = (0..100).collect();
+        let b: Vec<u32> = (0..50).chain(500..550).collect();
+        let c: Vec<u32> = (900..1000).collect();
+        cache.add(a.clone(), saved(100));
+        cache.add(b.clone(), saved(100));
+        assert!(cache.holds(&a[..60]) && cache.holds(&b));
+        let prompt: Vec<u32> = (0..80).chain([7]).collect();
+        assert_eq!(cache.best(&prompt).map(|(i, n)| (cache.entries[i].tokens[0], n)), Some((0, 80)));
+        // A is used; C then leaves no room for three, and B, the least recently used, goes.
+        let (i, _) = cache.best(&prompt).unwrap();
+        let entry = cache.take(i);
+        cache.put_back(entry);
+        cache.add(c.clone(), saved(100));
+        assert!(cache.holds(&a) && cache.holds(&c) && !cache.holds(&b));
+        // An entry that a new one begins with is replaced by it.
+        let longer: Vec<u32> = (900..1000).chain(2000..2010).collect();
+        cache.add(longer.clone(), saved(110));
+        assert_eq!(cache.entries.iter().filter(|e| e.tokens[0] == 900).count(), 1);
+        // A prompt cannot take its last token from the cache: it must be run for its logits.
+        assert_eq!(cache.best(&c).map(|(_, n)| n), Some(99));
+    }
 
     /// The latest earlier occurrence of the longest tail that occurred, its followers up to `count`; none without one.
     #[test]

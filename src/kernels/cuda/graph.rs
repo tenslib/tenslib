@@ -166,6 +166,27 @@ impl Drop for SavedRecurrent {
 }
 
 impl GpuKv {
+    /// The first `rows` rows of layer `layer`'s keys (`key`) or values, rows of `row_bytes` bytes, copied to host
+    /// memory: a prompt cache's copy ([`crate::model::kv_cache::KvCache::save_prefix`]).
+    pub(crate) fn download_rows(&self, layer: usize, key: bool, rows: usize, row_bytes: usize) -> Result<Vec<u8>> {
+        let buffer = if key { &self.k[layer] } else { &self.v[layer] };
+        let mut bytes = vec![0u8; rows * row_bytes];
+        if !bytes.is_empty() {
+            self.backend.download(buffer, 0, &mut bytes)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Writes `bytes` (whole rows) over the first rows of layer `layer`'s keys (`key`) or values: what
+    /// [`GpuKv::download_rows`] copied.
+    pub(crate) fn upload_rows(&mut self, layer: usize, key: bool, bytes: &[u8]) -> Result<()> {
+        let buffer = if key { &mut self.k[layer] } else { &mut self.v[layer] };
+        if !bytes.is_empty() {
+            self.backend.upload(bytes, buffer, 0)?;
+        }
+        Ok(())
+    }
+
     /// A copy of every recurrent state (`conv`, then `matrices`), for `KvCache::checkpoint`: in GPU memory
     /// where the budget has room, a copy there taking a fraction of a millisecond; else in host memory, which
     /// waited for the copies over the bus (Qwen3.5-0.8B's 19 MB: 7.9 ms of a 506-token prompt's 36).
@@ -426,6 +447,8 @@ pub(crate) struct GraphKernels {
     /// `Gpu::fwht`).
     pub(crate) kv_store_quant: Function,
     pub(crate) kv_dequant_half: Function,
+    /// Q, K and V rotated and K and V stored in one launch (`Gpu::kv_rotate_store`).
+    pub(crate) kv_rotate_store: Function,
     pub(crate) attention_scores: Function,
     pub(crate) attention_scores_tiled: Function,
     pub(crate) attention_softmax: Function,
@@ -443,6 +466,9 @@ pub(crate) struct GraphKernels {
     pub(crate) attention_decode_combine: Function,
     /// `attention_decode_group_d<d>` for heads of 64 and 128 values, per cache type as `attention_decode_part`.
     pub(crate) attention_decode_group: [[Function; 2]; 3],
+    /// `attention_decode_group4_d<d>`: the same for groups of exactly 4 query heads, the group's size known when
+    /// compiled.
+    pub(crate) attention_decode_group4: [[Function; 2]; 3],
     pub(crate) attention_lanes_queries: Function,
     pub(crate) attention_lanes_keys: Function,
     pub(crate) head_gate: Function,
@@ -525,6 +551,7 @@ impl GraphKernels {
             top_select: f("top_select")?,
             top_collect: f("top_collect")?,
             kv_store_quant: f("kv_store_quant")?,
+            kv_rotate_store: f("kv_rotate_store")?,
             kv_dequant_half: f("kv_dequant_half")?,
             attention_scores: f("attention_scores")?,
             attention_scores_tiled: f("attention_scores_tiled")?,
@@ -552,6 +579,11 @@ impl GraphKernels {
                 ],
             ],
             attention_decode_combine: f("attention_decode_combine")?,
+            attention_decode_group4: [
+                [f("attention_decode_group4_d64")?, f("attention_decode_group4_d128")?],
+                [f("attention_decode_group4_d64_q8_0")?, f("attention_decode_group4_d128_q8_0")?],
+                [f("attention_decode_group4_d64_q4_0")?, f("attention_decode_group4_d128_q4_0")?],
+            ],
             attention_decode_group: [
                 [f("attention_decode_group_d64")?, f("attention_decode_group_d128")?],
                 [f("attention_decode_group_d64_q8_0")?, f("attention_decode_group_d128_q8_0")?],
@@ -644,6 +676,32 @@ pub(crate) trait GraphGpu {
         rows: usize,
         width: usize,
         ty: crate::model::kv_cache::CacheType,
+    ) -> Result<()>;
+
+    /// A quantised cache's rotation and store in one launch, as [`Gpu::fwht`] of `q` (rows of `qw`, in place) and of
+    /// `k` in chunks of `rot_k`, of `v` in chunks of `rot_v`, then [`GraphGpu::kv_store_quant`] of `k` and `v` (rows of
+    /// `kvw`) as `types` into `kd` and `vd` from row `dst_row`: the same bits. `k` and `v` are left as they were.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Gpu::rms_norm`].
+    ///
+    /// # Panics
+    ///
+    /// For arguments that are not as described (a caller's error): chunks of a power of two from 32 to 1,024 that
+    /// divide the rows, `rot_v <= rot_k`.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_rotate_store(
+        &self,
+        q: &mut GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        stores: (&mut GpuBuffer, &mut GpuBuffer),
+        dst_row: usize,
+        rows: usize,
+        widths: (usize, usize),
+        rotations: (usize, usize),
+        types: (crate::model::kv_cache::CacheType, crate::model::kv_cache::CacheType),
     ) -> Result<()>;
 
     /// The first `rows` rows of `width` values of `src` (a quantised cache of type `ty`) as half precision, in a new
@@ -1192,6 +1250,61 @@ impl GraphGpu for Gpu {
         // of 32 values: it reads rows * width floats of src and writes rows rows of kv_row_bytes(width, type) bytes of dst
         // (CacheType::row_bytes, the same size; inside, checked above).
         unsafe { kernels_of(self)?.kv_store_quant.launch(grid(rows * width / 32)?, [BLOCK, 1, 1], &mut arguments) }?;
+        Ok(())
+    }
+
+    fn kv_rotate_store(
+        &self,
+        q: &mut GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        stores: (&mut GpuBuffer, &mut GpuBuffer),
+        dst_row: usize,
+        rows: usize,
+        widths: (usize, usize),
+        rotations: (usize, usize),
+        types: (crate::model::kv_cache::CacheType, crate::model::kv_cache::CacheType),
+    ) -> Result<()> {
+        let ((qw, kvw), (rot_k, rot_v), (kt, vt)) = (widths, rotations, types);
+        let chunk = |n: usize| n.is_power_of_two() && (32..=1024).contains(&n);
+        assert!(
+            chunk(rot_k) && chunk(rot_v) && rot_v <= rot_k && qw % rot_k == 0 && kvw % rot_k == 0 && kvw % rot_v == 0,
+            "chunks of a power of two from 32 to 1,024 that divide the rows"
+        );
+        let (kd, vd) = stores;
+        let (kb, vb) = (kt.row_bytes(kvw), vt.row_bytes(kvw));
+        need(q, 0, rows * qw, 4)?;
+        need(k, 0, rows * kvw, 4)?;
+        need(v, 0, rows * kvw, 4)?;
+        need(kd, dst_row * kb, rows * kb, 1)?;
+        need(vd, dst_row * vb, rows * vb, 1)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let units = rows * (qw / rot_k + kvw / rot_k + kvw / rot_v);
+        let blocks = u32::try_from(units).map_err(|_| Error::Unsupported {
+            path: Default::default(),
+            detail: "too many chunks for a launch".into(),
+        })?;
+        let mut arguments = [
+            KernelArg::OutAt(q, 0),
+            KernelArg::In(k),
+            KernelArg::In(v),
+            KernelArg::OutAt(kd, dst_row * kb),
+            KernelArg::OutAt(vd, dst_row * vb),
+            KernelArg::U64(rows as u64),
+            KernelArg::U32(qw as u32),
+            KernelArg::U32(kvw as u32),
+            KernelArg::U32(rot_k as u32),
+            KernelArg::U32(rot_v as u32),
+            KernelArg::U32(kt.code()),
+            KernelArg::U32(vt.code()),
+        ];
+        // SAFETY: kv_rotate_store(float* q, const float* k, const float* v, unsigned char* kd, unsigned char* vd, u64
+        // rows, u32 qw, u32 kvw, u32 rot_k, u32 rot_v, u32 type_k, u32 type_v), a block of rot_k threads per chunk: it
+        // reads and writes rows * qw floats of q, reads rows * kvw floats of k and of v, and writes rows rows of
+        // kv_row_bytes(kvw, type) bytes of kd and vd from dst_row (all inside, checked above).
+        unsafe { kernels_of(self)?.kv_rotate_store.launch([blocks, 1, 1], [rot_k as u32, 1, 1], &mut arguments) }?;
         Ok(())
     }
 
@@ -2108,7 +2221,19 @@ impl GraphGpu for Gpu {
                 KernelArg::U32(has_sinks),
             ];
             if grouped {
-                let kernel = &kernels_of(self)?.attention_decode_group[kv_type.code() as usize][usize::from(d == 128)];
+                // DECISION: groups of 4 take the kernel compiled for them (`decode_group_four`; the generic one with
+                // TENSLIB_DECODE_GROUP4=0, to compare). The generic kernel runs its loops over the group's heads to 8
+                // with the rest predicated off, which the card still issues: with a quantised cache it was held by
+                // that arithmetic. Llama-3.1-8B after 32,000 tokens: Q4_0 store 45.0 -> 58.3 tokens a second, Q8_0
+                // 42.9 -> 50.7, F16 42.3 -> 42.1 (it reads at the memory's speed either way); the same replies, and
+                // the same speed after 1,000 tokens.
+                let kernels = kernels_of(self)?;
+                let by_size = if shared_by == 4 && decode_group_four() {
+                    &kernels.attention_decode_group4
+                } else {
+                    &kernels.attention_decode_group
+                };
+                let kernel = &by_size[kv_type.code() as usize][usize::from(d == 128)];
                 let mut arguments = [
                     KernelArg::InAt(q, 4 * q_at),
                     KernelArg::In(kc),
@@ -2536,6 +2661,13 @@ impl GraphGpu for Gpu {
     }
 }
 
+/// Whether groups of 4 query heads take `attention_decode_group4_d<d>`: yes unless the environment sets
+/// TENSLIB_DECODE_GROUP4 to 0 (to compare with the generic kernel; the same arithmetic, so the same bits).
+fn decode_group_four() -> bool {
+    static FOUR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUR.get_or_init(|| std::env::var_os("TENSLIB_DECODE_GROUP4").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2674,6 +2806,37 @@ pub(crate) mod tests {
                     }
                 };
                 assert_same_bits(&format!("{ty:?} block {b}"), &got[32 * b..32 * b + 32], &want);
+            }
+        }
+    }
+
+    /// The rotation and store in one launch give the bytes of the separate kernels: Q rotated in chunks of 128, K and
+    /// V stored as each type (K in chunks of 128, V of 64), three rows from row 2.
+    #[test]
+    fn the_rotation_and_store_in_one_launch_are_the_separate_ones() {
+        use crate::model::kv_cache::CacheType;
+        let Some((gpu, _guard)) = gpu() else { return };
+        let (rows, qw, kvw, from) = (3, 512, 256, 2);
+        let (q, k, v) = (floats(81, rows * qw, 4.0), floats(82, rows * kvw, 3.0), floats(83, rows * kvw, 2.0));
+        for types in [(CacheType::Q8_0, CacheType::Q8_0), (CacheType::Q4_0, CacheType::Q8_0)] {
+            let (kb, vb) = (types.0.row_bytes(kvw), types.1.row_bytes(kvw));
+            let cache = |bytes: usize| gpu.device().allocate_zeroed((from + rows) * bytes).unwrap();
+            let (mut kd1, mut vd1, mut kd2, mut vd2) = (cache(kb), cache(vb), cache(kb), cache(vb));
+            let (mut q1, mut k1, mut v1) = (on_gpu(&gpu, &q), on_gpu(&gpu, &k), on_gpu(&gpu, &v));
+            gpu.fwht(&mut q1, 0, rows * qw, 128).unwrap();
+            gpu.fwht(&mut k1, 0, rows * kvw, 128).unwrap();
+            gpu.fwht(&mut v1, 0, rows * kvw, 64).unwrap();
+            gpu.kv_store_quant(&k1, &mut kd1, from, rows, kvw, types.0).unwrap();
+            gpu.kv_store_quant(&v1, &mut vd1, from, rows, kvw, types.1).unwrap();
+            let (mut q2, k2, v2) = (on_gpu(&gpu, &q), on_gpu(&gpu, &k), on_gpu(&gpu, &v));
+            gpu.kv_rotate_store(&mut q2, &k2, &v2, (&mut kd2, &mut vd2), from, rows, (qw, kvw), (128, 64), types)
+                .unwrap();
+            assert_same_bits("q", &back(&gpu, &q2, rows * qw), &back(&gpu, &q1, rows * qw));
+            for (name, a, b, bytes) in [("k", &kd1, &kd2, kb), ("v", &vd1, &vd2, vb)] {
+                let (mut x, mut y) = (vec![0u8; (from + rows) * bytes], vec![0u8; (from + rows) * bytes]);
+                gpu.device().download(a, 0, &mut x).unwrap();
+                gpu.device().download(b, 0, &mut y).unwrap();
+                assert!(x == y, "{name} {types:?}: the stored bytes differ");
             }
         }
     }

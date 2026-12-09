@@ -244,6 +244,13 @@ impl GpuLogits {
 /// Copies `values` to the GPU, or says the budget is used up.
 /// A norm weight, or one value in its place where the model has none (qwen4exp's blocks and output, whose norms are
 /// its mixers'): never read then.
+/// Whether a quantised cache's rotations and stores are one launch (`GraphGpu::kv_rotate_store`): yes unless the
+/// environment sets TENSLIB_ONE_STORE to 0 (to compare with the separate kernels; the same bits).
+fn one_store() -> bool {
+    static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONE.get_or_init(|| std::env::var_os("TENSLIB_ONE_STORE").is_none_or(|v| v != "0"))
+}
+
 fn or_unused(values: &[f32]) -> &[f32] {
     if values.is_empty() { &[0.0] } else { values }
 }
@@ -1474,16 +1481,35 @@ impl Model {
             // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-kv-cache.cpp llama_kv_cache::llama_kv_cache: when it rotates
             let (kt, vt) = kv.types;
             let (rot_k, rot_v) = (kt.rotation(d, true), vt.rotation(d, false));
-            if rot_k > 0 {
+            // Where K and V are both quantised and rotated, the rotations and the stores are one launch (the same
+            // bits; `TENSLIB_ONE_STORE=0` keeps them apart).
+            let together = stores_kv && rot_k > 0 && rot_v > 0 && rot_v <= rot_k && one_store();
+            if together {
+                let kvs = &mut *kv;
+                let stores = (&mut kvs.k[il], &mut kvs.v[il]);
+                let (widths, rotations) = ((qw, kvw), (rot_k, rot_v));
+                gpu.kv_rotate_store(
+                    q.buffer_mut(),
+                    k.buffer(),
+                    v.buffer(),
+                    stores,
+                    start,
+                    n,
+                    widths,
+                    rotations,
+                    (kt, vt),
+                )?;
+            }
+            if rot_k > 0 && !together {
                 gpu.fwht(q.buffer_mut(), 0, n * qw, rot_k)?;
                 if stores_kv {
                     gpu.fwht(k.buffer_mut(), 0, n * kvw, rot_k)?;
                 }
             }
-            if rot_v > 0 && stores_kv {
+            if rot_v > 0 && stores_kv && !together {
                 gpu.fwht(v.buffer_mut(), 0, n * kvw, rot_v)?;
             }
-            if stores_kv {
+            if stores_kv && !together {
                 let kvs = &mut *kv;
                 let (kd, vd) = (&mut kvs.k[il], &mut kvs.v[il]);
                 if kt.is_quantised() || vt.is_quantised() {

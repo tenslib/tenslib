@@ -23,25 +23,18 @@
 // bytes of nibbles, value j in the low nibble of byte j and value j + 16 in its high nibble). The values and scales
 // are llama.cpp's blocks'; their place in GPU memory is tenslib's own: a row holds its blocks' scales first,
 // padded to a multiple of 16 bytes, then its blocks' codes in order, so that 8 values' codes are one aligned 8-byte
-// load (`cache8`). kv_row_bytes and `CacheType::row_bytes` give the same size.
+// load (`cache8_load`). kv_row_bytes and `CacheType::row_bytes` give the same size.
 // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-common.h block_q8_0, block_q4_0
 static __device__ __forceinline__ u64 kv_scales_bytes(u32 width) { return ((u64)(width / 32) * 2 + 15) / 16 * 16; }
 static __device__ __forceinline__ u64 kv_row_bytes(u32 width, u32 type) {
     return kv_scales_bytes(width) + (u64)(width / 32) * (type == 1 ? 32 : 16);
 }
 
-// One block of 32 floats (block `blk` of row `row` of src, rows of `width`) stored as `type`, a thread per block: Q8_0 as
+// One block of 32 floats `x` stored as `type`, as block `blk` of the cache row at `base` (rows of `width`): Q8_0 as
 // quantize_row_q8_0 (algorithms.quantize_activations, its AVX form: q = rint(x * (127 / amax)), d = amax / 127), Q4_0 as
 // quantize_row_q4_0_ref (algorithms.kv_cache q4_0_block: d = the value of largest magnitude (the first on ties) / -8,
 // q = min(15, (int)(x / d + 8.5))).
-extern "C" __global__ void kv_store_quant(const float* src, unsigned char* dst, u64 rows, u32 width, u32 type) {
-    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
-    u32 nb = width / 32;
-    if (i >= rows * nb) return;
-    u64 row = i / nb;
-    u32 blk = (u32)(i % nb);
-    const float* x = src + row * width + 32 * blk;
-    unsigned char* base = dst + row * kv_row_bytes(width, type);
+static __device__ __forceinline__ void kv_quant_block(const float* x, unsigned char* base, u32 blk, u32 width, u32 type) {
     u16* scale = (u16*)base + blk;
     if (type == 1) {
         signed char* q = (signed char*)(base + kv_scales_bytes(width)) + 32 * blk;
@@ -66,6 +59,58 @@ extern "C" __global__ void kv_store_quant(const float* src, unsigned char* dst, 
             q[j] = (unsigned char)(a | (c << 4));
         }
     }
+}
+
+// `rows` rows of `width` floats of src stored as `type` (kv_quant_block), a thread per block of 32.
+extern "C" __global__ void kv_store_quant(const float* src, unsigned char* dst, u64 rows, u32 width, u32 type) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u32 nb = width / 32;
+    if (i >= rows * nb) return;
+    u64 row = i / nb;
+    u32 blk = (u32)(i % nb);
+    kv_quant_block(src + row * width + 32 * blk, dst + row * kv_row_bytes(width, type), blk, width, type);
+}
+
+// A quantised cache's rotation and store in one launch, where K and V are both quantised and both rotated: each chunk of
+// rot_k values of Q (rows of qw) rotated in place, and each chunk of K (rot_k values) and V (rot_v) rotated and stored
+// into kd and vd (rows of kvw, as kv_store_quant). A block per chunk, of rot_k threads (rot_k >= rot_v); the rotation is
+// fwht_chunks' (the same operations in the same order: the same bits), the store kv_quant_block's.
+extern "C" __global__ void kv_rotate_store(float* q, const float* k, const float* v, unsigned char* kd, unsigned char* vd,
+                                           u64 rows, u32 qw, u32 kvw, u32 rot_k, u32 rot_v, u32 type_k, u32 type_v) {
+    __shared__ float s[1024];
+    u32 qc = qw / rot_k, kc = kvw / rot_k, vc = kvw / rot_v;
+    u32 per_row = qc + kc + vc;
+    u64 row = (u64)blockIdx.x / per_row;
+    u32 j = (u32)((u64)blockIdx.x % per_row);
+    if (row >= rows) return;
+    u32 t = threadIdx.x;
+    u32 n, col, which;
+    const float* src;
+    if (j < qc) {
+        which = 0, n = rot_k, col = j * rot_k, src = q + row * qw + col;
+    } else if (j < qc + kc) {
+        which = 1, n = rot_k, col = (j - qc) * rot_k, src = k + row * kvw + col;
+    } else {
+        which = 2, n = rot_v, col = (j - qc - kc) * rot_v, src = v + row * kvw + col;
+    }
+    float scale = 1.0f / sqrtf((float)n);
+    if (t < n) s[t] = src[t] * scale;
+    for (u32 span = 1; span < n; span *= 2) {
+        __syncthreads();
+        if (t < n && (t & span) == 0) {
+            float a = s[t], b = s[t + span];
+            s[t] = a + b;
+            s[t + span] = a - b;
+        }
+    }
+    __syncthreads();
+    if (which == 0) {
+        if (t < n) q[row * qw + col + t] = s[t];
+        return;
+    }
+    u32 type = which == 1 ? type_k : type_v;
+    unsigned char* dst = (which == 1 ? kd : vd) + row * kv_row_bytes(kvw, type);
+    if (t < n / 32) kv_quant_block(s + 32 * t, dst, col / 32 + t, kvw, type);
 }
 
 // Value `col` of row `row` of a quantised cache, as float32: d * q.
@@ -1619,30 +1664,33 @@ extern "C" __global__ void top_collect(const float* x, u32 n, u32* state, u32 ca
 #define DECODE_SPAN 128
 #define DECODE_THREADS 128
 #define DECODE_MAX_D 128
-// Eight values of a cache, from value `col` (a multiple of 8) of row `row` (rows of `width` values), as floats: T 0 F16; T 1
-// Q8_0 and T 2 Q4_0 (a quantised cache, its rows as kv_store_quant lays them out; d * q in float32, not rounded to F16 as
-// llama.cpp's tensor-core path rounds them; its vector kernel for one query does not round them either).
+// Eight values of a quantised cache, from value `col` (a multiple of 8) of row `row` (rows of `width` values), as floats:
+// T 1 Q8_0 and T 2 Q4_0 (its rows as kv_store_quant lays them out; d * q in float32, not rounded to F16 as llama.cpp's
+// tensor-core path rounds them; its vector kernel for one query does not round them either). Loaded (cache8_load)
+// apart from the arithmetic (cache8_values), so that a kernel can send the loads of several rows before it uses any.
+struct Raw8 {
+    uint2 codes;
+    u16 d;
+};
 template <u32 T>
-static __device__ __forceinline__ void cache8(const void* c, u64 row, u32 col, u32 width, float* v) {
-    if (T == 0) {
-        uint4 r = *(const uint4*)((const u16*)c + row * width + col);
-        u32 w[4] = {r.x, r.y, r.z, r.w};
-#pragma unroll
-        for (u32 j = 0; j < 4; j++) v[2 * j] = from_half((u16)(w[j] & 0xFFFFu)), v[2 * j + 1] = from_half((u16)(w[j] >> 16));
-        return;
-    }
+static __device__ __forceinline__ Raw8 cache8_load(const void* c, u64 row, u32 col, u32 width) {
     const unsigned char* base = (const unsigned char*)c + row * kv_row_bytes(width, T);
-    float d = from_half(((const u16*)base)[col / 32]);
     const unsigned char* codes = base + kv_scales_bytes(width);
+    Raw8 r;
+    r.d = ((const u16*)base)[col / 32];
+    r.codes = T == 1 ? *(const uint2*)(codes + col) : *(const uint2*)(codes + 16 * (col / 32) + ((col % 32) & 15u));
+    return r;
+}
+// The 8 values from what cache8_load loaded for the same `col`.
+template <u32 T>
+static __device__ __forceinline__ void cache8_values(Raw8 r, u32 col, float* v) {
+    float d = from_half(r.d);
+    u32 w[2] = {r.codes.x, r.codes.y};
     if (T == 1) {
-        uint2 r = *(const uint2*)(codes + col);
-        u32 w[2] = {r.x, r.y};
 #pragma unroll
         for (u32 j = 0; j < 8; j++) v[j] = d * (float)(signed char)((w[j / 4] >> (8 * (j % 4))) & 255u);
     } else {
-        u32 b = col / 32, o = col % 32;
-        uint2 r = *(const uint2*)(codes + 16 * b + (o & 15u));
-        u32 w[2] = {r.x, r.y}, shift = o < 16 ? 0u : 4u;
+        u32 shift = col % 32 < 16 ? 0u : 4u;
 #pragma unroll
         for (u32 j = 0; j < 8; j++) v[j] = ((float)((w[j / 4] >> (8 * (j % 4) + shift)) & 15u) - 8.0f) * d;
     }
@@ -1671,11 +1719,25 @@ static __device__ __forceinline__ void decode_values8(const float* es, const voi
 #pragma unroll
     for (u32 j = 0; j < 8; j++) a[j] = 0.0f;
     if (T != 0) {
-        for (u32 k = g; k < count; k += G) {
-            float v[8], e = es[k];
-            cache8<T>(vcv, first_row + k, col0 + 8 * c8, (u32)row_step, v);
+        // Eight rows' codes and scales sent before any is added (cache8_load / cache8_values), the rows in the same
+        // order, so the same sums: as decode_group's values.
+        u32 col = col0 + 8 * c8;
+        for (u32 k0 = g; k0 < count; k0 += 8 * G) {
+            Raw8 raw[8];
 #pragma unroll
-            for (u32 j = 0; j < 8; j++) a[j] = fmaf(e, v[j], a[j]);
+            for (u32 u = 0; u < 8; u++) {
+                u32 k = k0 + u * G;
+                if (k < count) raw[u] = cache8_load<T>(vcv, first_row + k, col, (u32)row_step);
+            }
+#pragma unroll
+            for (u32 u = 0; u < 8; u++) {
+                u32 k = k0 + u * G;
+                if (k >= count) break;
+                float v[8], e = es[k];
+                cache8_values<T>(raw[u], col, v);
+#pragma unroll
+                for (u32 j = 0; j < 8; j++) a[j] = fmaf(e, v[j], a[j]);
+            }
         }
 #pragma unroll
         for (u32 j = 0; j < 8; j++) sums[g * D + 8 * c8 + j] = a[j];
@@ -1723,12 +1785,28 @@ static __device__ __forceinline__ void decode_part(const float* q, const void* k
     for (u32 k = tid; k < count; k += DECODE_THREADS) {
         float s = 0.0f;
         if (T != 0) {
-            u64 krow = (u64)(from + k);
-            u32 kcol = kv * D;
+            // The key head's codes and scales in wide loads first, then the values as cache8_values makes them,
+            // in order: as decode_group's keys.
+            constexpr u32 NB = D / 32, CODE_BYTES = NB * (T == 1 ? 32 : 16);
+            const unsigned char* kbase = (const unsigned char*)kc + (u64)(from + k) * kv_row_bytes(kvw, T);
+            const uint4* kcodes = (const uint4*)(kbase + kv_scales_bytes(kvw) + (u64)kv * CODE_BYTES);
+            u32 words[CODE_BYTES / 4];
+#pragma unroll
+            for (u32 u = 0; u < CODE_BYTES / 16; u++) {
+                uint4 r = kcodes[u];
+                words[4 * u] = r.x, words[4 * u + 1] = r.y, words[4 * u + 2] = r.z, words[4 * u + 3] = r.w;
+            }
+            u16 kscale[NB];
+#pragma unroll
+            for (u32 b = 0; b < NB; b++) kscale[b] = ((const u16*)kbase)[kv * NB + b];
 #pragma unroll
             for (u32 c8 = 0; c8 < D / 8; c8++) {
                 float v[8];
-                cache8<T>(kc, krow, kcol + 8 * c8, kvw, v);
+                u32 lc = 8 * c8, at = T == 1 ? lc : 16 * (lc / 32) + ((lc % 32) & 15u);
+                Raw8 raw;
+                raw.codes = make_uint2(words[at / 4], words[at / 4 + 1]);
+                raw.d = kscale[lc / 32];
+                cache8_values<T>(raw, lc, v);
 #pragma unroll
                 for (u32 j = 0; j < 8; j++) s = fmaf(qs[8 * c8 + j], v[j], s);
             }
@@ -1878,14 +1956,19 @@ extern "C" __global__ void attention_decode_combine(const float* part, float* ou
 //     attention_decode_part_d<D>'s, for the query heads; attention_decode_combine merges them.
 #define GROUP_SPAN 128
 #define GROUP_MOST 8
-template <u32 D, u32 T>
+// G: the group's size when known at compile time (4: Llama, Mistral and the others with 8 key heads to 32 query
+// heads), else 0 and `group` says. With G the loops over the group's heads stop there; with 0 they run to GROUP_MOST
+// with the heads past `group` predicated off, which the card still issues. The same arithmetic either way.
+template <u32 D, u32 T, u32 G>
 static __device__ __forceinline__ void decode_group(const float* q, const void* kc, const void* vc, const u32* range,
                                                     float* part, float* out, u32 n_head, u32 n_head_kv, float scale,
-                                                    u32 parts, const float* sinks, u32 has_sinks, u32 group) {
-    __shared__ __align__(16) float qs[GROUP_MOST][D];
-    __shared__ float es[GROUP_MOST][GROUP_SPAN];
-    __shared__ float tops[GROUP_MOST], totals[GROUP_MOST];
-    __shared__ float sums[DECODE_THREADS / 32][GROUP_MOST][D];
+                                                    u32 parts, const float* sinks, u32 has_sinks, u32 group_given) {
+    constexpr u32 MOST = G != 0 ? G : GROUP_MOST;
+    const u32 group = G != 0 ? G : group_given;
+    __shared__ __align__(16) float qs[MOST][D];
+    __shared__ float es[MOST][GROUP_SPAN];
+    __shared__ float tops[MOST], totals[MOST];
+    __shared__ float sums[DECODE_THREADS / 32][MOST][D];
     const float minus_inf = __int_as_float(0xFF800000);
     u32 kv = blockIdx.x % n_head_kv, t = blockIdx.x / n_head_kv, p = blockIdx.y, tid = threadIdx.x;
     u32 lane = tid % 32, warp = tid / 32, kvw = n_head_kv * D, h0 = kv * group;
@@ -1897,32 +1980,52 @@ static __device__ __forceinline__ void decode_group(const float* q, const void* 
     __syncthreads();
     // Phase 1: a thread per key, its products with the group's queries from one read of the key.
     if (tid < count && T != 0) {
-        u64 krow = (u64)(from + tid);
-        u32 kcol = kv * D;
-        float s[GROUP_MOST];
+        // The key head's codes (D / 32 blocks) in 16-byte loads and its scales, all sent before any is used; then
+        // the values as cache8_values makes them, in order, so the same bits. DECISION: with a load per 8 values,
+        // waited for in turn, and the values' rows one at a time below, Llama-3.1-8B with a Q4_0 store generated
+        // 40.2 tokens a second after 32,000 tokens (F16: 42.3); with the loads sent ahead, 45.2 (Q8_0: 39.2 -> 43.1).
+        // The kernel is then held by its arithmetic (the multiprocessors 72% busy, memory 30%), not by its reads;
+        // converting the codes to floats without the conversion instruction gained nothing.
+        constexpr u32 NB = D / 32, CODE_BYTES = NB * (T == 1 ? 32 : 16);
+        const unsigned char* kbase = (const unsigned char*)kc + (u64)(from + tid) * kv_row_bytes(kvw, T);
+        const uint4* kcodes = (const uint4*)(kbase + kv_scales_bytes(kvw) + (u64)kv * CODE_BYTES);
+        u32 words[CODE_BYTES / 4];
 #pragma unroll
-        for (u32 g = 0; g < GROUP_MOST; g++) s[g] = 0.0f;
+        for (u32 u = 0; u < CODE_BYTES / 16; u++) {
+            uint4 r = kcodes[u];
+            words[4 * u] = r.x, words[4 * u + 1] = r.y, words[4 * u + 2] = r.z, words[4 * u + 3] = r.w;
+        }
+        u16 kscale[NB];
+#pragma unroll
+        for (u32 b = 0; b < NB; b++) kscale[b] = ((const u16*)kbase)[kv * NB + b];
+        float s[MOST];
+#pragma unroll
+        for (u32 g = 0; g < MOST; g++) s[g] = 0.0f;
 #pragma unroll
         for (u32 c8 = 0; c8 < D / 8; c8++) {
             float v[8];
-            cache8<T>(kc, krow, kcol + 8 * c8, kvw, v);
+            u32 lc = 8 * c8, at = T == 1 ? lc : 16 * (lc / 32) + ((lc % 32) & 15u);
+            Raw8 raw;
+            raw.codes = make_uint2(words[at / 4], words[at / 4 + 1]);
+            raw.d = kscale[lc / 32];
+            cache8_values<T>(raw, lc, v);
 #pragma unroll
             for (u32 j = 0; j < 8; j++) {
 #pragma unroll
-                for (u32 g = 0; g < GROUP_MOST; g++) {
+                for (u32 g = 0; g < MOST; g++) {
                     if (g < group) s[g] = fmaf(qs[g][8 * c8 + j], v[j], s[g]);
                 }
             }
         }
 #pragma unroll
-        for (u32 g = 0; g < GROUP_MOST; g++) {
+        for (u32 g = 0; g < MOST; g++) {
             if (g < group) es[g][tid] = s[g];
         }
     } else if (tid < count) {
         const uint4* kj = (const uint4*)((const u16*)kc + (u64)(from + tid) * kvw + (u64)kv * D);
-        float s[GROUP_MOST];
+        float s[MOST];
 #pragma unroll
-        for (u32 g = 0; g < GROUP_MOST; g++) s[g] = 0.0f;
+        for (u32 g = 0; g < MOST; g++) s[g] = 0.0f;
 #pragma unroll
         for (u32 c0 = 0; c0 < D / 8; c0 += 8) {
             uint4 h8[8];
@@ -1937,7 +2040,7 @@ static __device__ __forceinline__ void decode_group(const float* q, const void* 
                     u32 c = 8 * (c0 + u) + 2 * e;
                     float k0 = from_half((u16)(w[e] & 0xFFFFu)), k1 = from_half((u16)(w[e] >> 16));
 #pragma unroll
-                    for (u32 g = 0; g < GROUP_MOST; g++) {
+                    for (u32 g = 0; g < MOST; g++) {
                         if (g < group) {
                             s[g] = fmaf(qs[g][c], k0, s[g]);
                             s[g] = fmaf(qs[g][c + 1], k1, s[g]);
@@ -1947,7 +2050,7 @@ static __device__ __forceinline__ void decode_group(const float* q, const void* 
             }
         }
 #pragma unroll
-        for (u32 g = 0; g < GROUP_MOST; g++) {
+        for (u32 g = 0; g < MOST; g++) {
             if (g < group) es[g][tid] = s[g];
         }
     }
@@ -1972,22 +2075,35 @@ static __device__ __forceinline__ void decode_group(const float* q, const void* 
     // then the warps' sums in order.
     constexpr u32 PER_ROW = D / 8, readers = DECODE_THREADS / PER_ROW, WARPS = DECODE_THREADS / 32;
     u32 r = tid / PER_ROW, c8 = tid % PER_ROW;
-    float acc[GROUP_MOST][8];
+    float acc[MOST][8];
 #pragma unroll
-    for (u32 g = 0; g < GROUP_MOST; g++) {
+    for (u32 g = 0; g < MOST; g++) {
 #pragma unroll
         for (u32 j = 0; j < 8; j++) acc[g][j] = 0.0f;
     }
     if (T != 0) {
-        for (u32 k = r; k < count; k += readers) {
-            float v[8];
-            cache8<T>(vc, (u64)from + k, kv * D + 8 * c8, kvw, v);
+        // Eight rows' codes and scales sent before any is added, as the F16 path below; the same rows in the same order.
+        u32 vcol = kv * D + 8 * c8;
+        for (u32 k0 = r; k0 < count; k0 += 8 * readers) {
+            Raw8 raw[8];
 #pragma unroll
-            for (u32 g = 0; g < GROUP_MOST; g++) {
-                if (g < group) {
-                    float e = es[g][k];
+            for (u32 u = 0; u < 8; u++) {
+                u32 k = k0 + u * readers;
+                if (k < count) raw[u] = cache8_load<T>(vc, (u64)from + k, vcol, kvw);
+            }
 #pragma unroll
-                    for (u32 j = 0; j < 8; j++) acc[g][j] = fmaf(e, v[j], acc[g][j]);
+            for (u32 u = 0; u < 8; u++) {
+                u32 k = k0 + u * readers;
+                if (k >= count) break;
+                float v[8];
+                cache8_values<T>(raw[u], vcol, v);
+#pragma unroll
+                for (u32 g = 0; g < MOST; g++) {
+                    if (g < group) {
+                        float e = es[g][k];
+#pragma unroll
+                        for (u32 j = 0; j < 8; j++) acc[g][j] = fmaf(e, v[j], acc[g][j]);
+                    }
                 }
             }
         }
@@ -2012,7 +2128,7 @@ static __device__ __forceinline__ void decode_group(const float* q, const void* 
                 v[2 * j + 1] = from_half((u16)(w[j] >> 16));
             }
 #pragma unroll
-            for (u32 g = 0; g < GROUP_MOST; g++) {
+            for (u32 g = 0; g < MOST; g++) {
                 if (g < group) {
                     float e = es[g][k];
 #pragma unroll
@@ -2024,14 +2140,14 @@ static __device__ __forceinline__ void decode_group(const float* q, const void* 
 #pragma unroll
     for (u32 o = PER_ROW; o < 32; o *= 2) {
 #pragma unroll
-        for (u32 g = 0; g < GROUP_MOST; g++) {
+        for (u32 g = 0; g < MOST; g++) {
 #pragma unroll
             for (u32 j = 0; j < 8; j++) acc[g][j] += __shfl_xor_sync(0xFFFFFFFFu, acc[g][j], o);
         }
     }
     if (lane < PER_ROW) {
 #pragma unroll
-        for (u32 g = 0; g < GROUP_MOST; g++) {
+        for (u32 g = 0; g < MOST; g++) {
             if (g < group) {
 #pragma unroll
                 for (u32 j = 0; j < 8; j++) sums[warp][g][8 * c8 + j] = acc[g][j];
@@ -2064,7 +2180,12 @@ static __device__ __forceinline__ void decode_group(const float* q, const void* 
     extern "C" __global__ void __launch_bounds__(DECODE_THREADS) attention_decode_group_d##D##SUFFIX(        \
         const float* q, const void* kc, const void* vc, const u32* range, float* part, float* out, u32 n_head, \
         u32 n_head_kv, u32 d, float scale, u32 parts, const float* sinks, u32 has_sinks, u32 group) {        \
-        decode_group<D, T>(q, kc, vc, range, part, out, n_head, n_head_kv, scale, parts, sinks, has_sinks, group); \
+        decode_group<D, T, 0>(q, kc, vc, range, part, out, n_head, n_head_kv, scale, parts, sinks, has_sinks, group); \
+    }                                                                                                       \
+    extern "C" __global__ void __launch_bounds__(DECODE_THREADS) attention_decode_group4_d##D##SUFFIX(       \
+        const float* q, const void* kc, const void* vc, const u32* range, float* part, float* out, u32 n_head, \
+        u32 n_head_kv, u32 d, float scale, u32 parts, const float* sinks, u32 has_sinks, u32 group) {        \
+        decode_group<D, T, 4>(q, kc, vc, range, part, out, n_head, n_head_kv, scale, parts, sinks, has_sinks, group); \
     }
 DECODE_GROUP(64, 0, )
 DECODE_GROUP(128, 0, )
