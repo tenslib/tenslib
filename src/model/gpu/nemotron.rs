@@ -199,8 +199,7 @@ impl Model {
         gpu.decode_rows(&self.token_embd, tokens, x.buffer_mut(), 0)?;
         // The attention blocks' runs of cached positions, as in `forward_gpu`.
         let cpos = cache.positions();
-        let ranges: Vec<(usize, usize)> =
-            (start..start + n).map(|p| visible(cpos, p, None, None)).collect::<Result<_>>()?;
+        let ranges: Vec<(usize, usize)> = super::visible_runs(cpos, start..start + n, None, None)?;
         let bounds: Vec<f32> = Gpu::attention_bounds(&ranges)?.into_iter().map(f32::from_bits).collect();
         let mut cs = gpu.scratch(bounds.len().max(1))?;
         gpu.upload_f32(&bounds, cs.buffer_mut(), 0)?;
@@ -261,15 +260,18 @@ impl Model {
                     let kq_scale =
                         if c.attention_scale != 0.0 { c.attention_scale } else { 1.0 / (d as f64).sqrt() as f32 };
                     let cached = ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
+                    // Only the rows from the least start of the runs on are converted (`kv_dequant_half`).
+                    let first = ranges.iter().filter(|&&(lo, hi)| lo < hi).map(|&(lo, _)| lo).min().unwrap_or(0);
                     let fast = self.precision == crate::model::Precision::Fast;
-                    let direct = kt.is_quantised() && kt == vt && Gpu::reads_quantised(fast, n, d);
+                    let group = shape.n_head / shape.n_head_kv.max(1);
+                    let direct = kt.is_quantised() && kt == vt && Gpu::reads_quantised(fast, n, d, group);
                     let k_half = if kt.is_quantised() && !direct {
-                        Some(gpu.kv_dequant_half(&kv.k[il], cached, kvw, kt)?)
+                        Some(gpu.kv_dequant_half(&kv.k[il], first, cached, kvw, kt)?)
                     } else {
                         None
                     };
                     let v_half = if vt.is_quantised() && !direct {
-                        Some(gpu.kv_dequant_half(&kv.v[il], cached, kvw, vt)?)
+                        Some(gpu.kv_dequant_half(&kv.v[il], first, cached, kvw, vt)?)
                     } else {
                         None
                     };

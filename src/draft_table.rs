@@ -184,23 +184,32 @@ impl DraftTable {
     /// next at least `least_share` of the times the context was seen; the token is added and the lookup repeated.
     #[must_use]
     pub fn propose(&self, tokens: &[u32], most: usize, least_share: f64) -> Vec<u32> {
+        self.propose_chained(tokens, most, least_share, 0.0)
+    }
+
+    /// As [`DraftTable::propose`], and stopping as well where the product of the proposals' shares would fall below
+    /// `least_product` (0: no such limit): long drafts where the table is sure all along, short ones elsewhere.
+    #[must_use]
+    pub fn propose_chained(&self, tokens: &[u32], most: usize, least_share: f64, least_product: f64) -> Vec<u32> {
         let find = |h: u64| self.hashes.binary_search(&h).ok().map(|i| self.entries[i]);
-        propose_from(&find, (self.n_min, self.n_max), tokens, most, least_share, 1)
+        propose_from(&find, (self.n_min, self.n_max), tokens, (most, least_share, least_product), 1)
     }
 }
 
-/// Up to `most` tokens to follow `tokens` from a table looked up by `find` (contexts of `sizes.0` to `sizes.1` tokens):
-/// the longest context known, seen at least `least_seen` times, proposes its token while it came next at least
-/// `least_share` of those times; the token is added and the lookup repeated.
+/// Up to `limits.0` tokens to follow `tokens` from a table looked up by `find` (contexts of `sizes.0` to `sizes.1`
+/// tokens): the longest context known, seen at least `least_seen` times, proposes its token while it came next at
+/// least `limits.1` of those times and the product of the shares so far stays at least `limits.2`; the token is added
+/// and the lookup repeated.
 fn propose_from(
     find: &dyn Fn(u64) -> Option<(u32, u32, u32)>,
     sizes: (usize, usize),
     tokens: &[u32],
-    most: usize,
-    least_share: f64,
+    limits: (usize, f64, f64),
     least_seen: u32,
 ) -> Vec<u32> {
     let (n_min, n_max) = sizes;
+    let (most, least_share, least_product) = limits;
+    let mut product = 1.0;
     let mut context: Vec<u32> = tokens[tokens.len().saturating_sub(n_max)..].to_vec();
     let mut out = Vec::new();
     while out.len() < most {
@@ -209,9 +218,11 @@ fn propose_from(
             .rev()
             .find_map(|n| find(context_hash(&context[context.len() - n..])).filter(|e| e.2 >= least_seen));
         let Some((next, count, total)) = found else { break };
-        if f64::from(count) < least_share * f64::from(total) {
+        let share = f64::from(count) / f64::from(total);
+        if share < least_share || product * share < least_product {
             break;
         }
+        product *= share;
         out.push(next);
         context.push(next);
         if context.len() > n_max {
@@ -318,9 +329,9 @@ impl Learner {
     }
 
     /// Up to `most` proposals after `tokens` ([`DraftTable::propose`]), from contexts seen at least twice.
-    pub(crate) fn propose(&self, tokens: &[u32], most: usize, least_share: f64) -> Vec<u32> {
+    pub(crate) fn propose(&self, tokens: &[u32], most: usize, least_share: f64, least_product: f64) -> Vec<u32> {
         let find = |h: u64| self.entries.get(&h).copied();
-        propose_from(&find, (Self::N_MIN, Self::N_MAX), tokens, most, least_share, Self::LEAST_SEEN)
+        propose_from(&find, (Self::N_MIN, Self::N_MAX), tokens, (most, least_share, least_product), Self::LEAST_SEEN)
     }
 
     /// Writes the file in the background (after the last write has finished).
@@ -954,6 +965,10 @@ mod tests {
         // After 5 6: 7 twice, 2 once.
         assert_eq!(table.propose(&[3, 5, 6], 1, 0.6), [7]);
         assert_eq!(table.propose(&[4], 3, 0.0), Vec::<u32>::new(), "an unknown context proposes nothing");
+        // After 5 6 7: 8 at two thirds, then tokens seen every time: a least product above two thirds proposes
+        // nothing, one below it the whole run.
+        assert_eq!(table.propose_chained(&[5, 6, 7], 4, 0.5, 0.7), Vec::<u32>::new());
+        assert_eq!(table.propose_chained(&[5, 6, 7], 4, 0.5, 0.6), [8, 5, 6, 7]);
         assert!(DraftTable::from_bytes(&bytes, 8).is_none(), "a token outside the vocabulary (8 is kept)");
         let vocab: [&[u8]; 3] = [b"a", b"bc", b""];
         let fp = fingerprint(vocab);
@@ -983,17 +998,17 @@ mod tests {
         let reply = [10, 11, 12, 13, 14, 15];
         let mut learner = Learner::open(&path, 100, 7, "a model");
         learner.learn(&[1, 2], &reply);
-        assert_eq!(learner.propose(&[1, 2, 10, 11], 3, 0.3), Vec::<u32>::new(), "seen once");
+        assert_eq!(learner.propose(&[1, 2, 10, 11], 3, 0.3, 0.0), Vec::<u32>::new(), "seen once");
         learner.learn(&[1, 2], &reply);
-        assert_eq!(learner.propose(&[1, 2, 10, 11], 3, 0.3), [12, 13, 14]);
+        assert_eq!(learner.propose(&[1, 2, 10, 11], 3, 0.3, 0.0), [12, 13, 14]);
         // Another token after 10 11 twice: the count of 12 falls to 0 and 20 takes its place, seen 4 times in all.
         learner.learn(&[1, 2], &[10, 11, 20]);
         learner.learn(&[1, 2], &[10, 11, 20]);
-        assert_eq!(learner.propose(&[5, 10, 11], 1, 0.2), [20]);
-        assert_eq!(learner.propose(&[5, 10, 11], 1, 0.3), Vec::<u32>::new(), "a count of 1 in 4");
+        assert_eq!(learner.propose(&[5, 10, 11], 1, 0.2, 0.0), [20]);
+        assert_eq!(learner.propose(&[5, 10, 11], 1, 0.3, 0.0), Vec::<u32>::new(), "a count of 1 in 4");
         drop(learner);
         let again = Learner::open(&path, 100, 7, "a model");
-        assert!(again.len() > 0 && again.propose(&[1, 2, 10, 11, 12], 2, 0.3) == [13, 14]);
+        assert!(again.len() > 0 && again.propose(&[1, 2, 10, 11, 12], 2, 0.3, 0.0) == [13, 14]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -25,5 +25,5 @@ pub fn device_id(ordinal: u32) -> tensmem::DeviceId {
 
 /// The model's own steps as methods of a [`Gpu`]: brought into scope together, `use kernels::cuda::steps::*`.
 pub(crate) mod steps {
-    pub(crate) use super::graph::{GraphGpu, InklingGpu, VisionGpu};
+    pub(crate) use super::graph::{GraphGpu, InklingGpu, KvRope, VisionGpu};
 }

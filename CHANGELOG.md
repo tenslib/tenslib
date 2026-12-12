@@ -22,6 +22,44 @@ Speed and memory, among the rest:
   kept in memory and, where a prompt's beginning comes back, on disk; a request that begins as one did starts from it.
 - A KV cache of 8-bit values by default in the fast mode where the caller prefers it (`cache_types_preferred`), at
   half the memory; quantised caches read directly by the decoding kernels, and stored in one launch.
+- The fast mode's prompt attention for heads of 128 (Llama, Qwen, Mistral, Phi-4) rebuilt: the queries in registers,
+  two blocks a multiprocessor, the next tile's scores computed during this tile's softmax, addresses computed once,
+  and sums in f16 where they are short enough to keep their accuracy (added in f32). Long prompts on an RTX 5060 Ti:
+  Llama-3.1-8B 1.17 times as fast at 16,000 tokens and 1.26 at 32,000, Phi-4-mini 1.21 and 1.31, the replies' distance
+  from the exact mode unchanged.
+- The CPU's part of a long prompt: each token's run of visible cache found by binary search, not by scanning the cache
+  (a cost that grew with the square of the prompt): gemma-4-E2B's long prompts 1.2 times as fast.
+- Feed-forwards with gate and up in one matrix (Phi-3, Phi-4): a prompt's swiglu and its packing for the down
+  projection in one pass, as the dense feed-forwards already had: the same bits, Phi-4-mini's prompts 2 to 3% faster.
+- A quantised cache read as F16 for a prompt's attention (`kv_dequant_half`) 8 values a thread with one 16-byte store:
+  the same values, long prompts 1 to 4% faster (gemma-4-E2B at 14,000 tokens 4%).
+- A quantised cache's rotation and store (`kv_rotate_store`) with butterflies between the lanes of a warp and each block
+  of 32 values quantised by a warp together: the same bytes, prompts 1 to 3% faster (Phi-4-mini, gemma-4-E2B, Llama).
+- Gemma 4's heads of 512: warps in pairs, each computing half of every score once (the scores were computed twice), and
+  twice the warps on a multiprocessor: long prompts of gemma-4-E2B up to 1.3 times as fast.
+- Replies after long contexts with heads of 256 and 512 (Gemma 3 and 4): the fast mode's decoding reads a quantised
+  cache directly for them too (`attention_decode_wide_d<d>`, one block for the query heads sharing a key head, spans
+  of 32 to 128 keys by how many there are), where each generated token converted the cache to F16 from its first row,
+  even for a sliding window's layer. gemma-4-E2B after 29,000 tokens generates 127 tokens a second (50 before), after
+  14,700 141 (100), after 3,600 149 (142). A quantised cache converted to F16 elsewhere (prompts, mixed types) is
+  converted from the least visible row on, not from row 0.
+- Replies after long contexts where 2 or 3 query heads share a key head (Phi-4-mini's 24 on 8): the grouped decode
+  kernel, which reads each key head's cache once for all its query heads, compiled for those groups too (it took 4
+  to 8, so they read the cache once per query head). Phi-4-mini after 32,700 tokens 74 tokens a second (60 before),
+  after 16,300 103 (89).
+- Dependent launches for the generation step's own kernels (the cache's rotation and store, the decode attention and
+  its merge, the conversion to F16, the embedding rows and the sampling's top-k), with tensmath-cuda's: on GPUs of
+  compute capability 9.0 and later each kernel's launch overlaps the end of the one before. Generation 1 to 2.5%
+  faster: gemma-4-E2B 162 tokens a second after 400 tokens (158), Phi-4-mini 159 (157.5), Llama-3.1-8B 82.1 (81.1).
+- RoPE and the query's scale in the quantised cache's rotation-and-store launch (`kv_rotate_store`), where its chunks
+  are whole heads and nothing comes between: Q and K read and written once instead of twice, two launches fewer a
+  layer. The same values. Phi-4-mini's prompts 0.7% faster and its generation 1.4% (160.4 -> 162.7 tokens a second),
+  Llama-3.1-8B's prompts 0.3 to 0.8%. `TENSLIB_ROPE_IN_STORE=0` keeps them apart.
+- Gemma 4's heads of 256 and 512: the outputs rescaled only when a maximum grows, addresses computed once, and the
+  scores in f16 runs of 32 added in f32; long prompts up to 1.08 times as fast, the distance from the exact mode
+  unchanged.
+- Gemma 4's global layers (heads of 512) take the fast mode's flash attention on the GPU for prompts, where they
+  wrote out every score: long prompts 1.3 times as fast at 8,000 tokens, 1.9 at 30,000 (gemma-4-E2B, RTX 5060 Ti).
 
 ## 0.0.3
 

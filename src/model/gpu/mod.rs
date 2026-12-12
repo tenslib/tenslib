@@ -251,6 +251,13 @@ fn one_store() -> bool {
     *ONE.get_or_init(|| std::env::var_os("TENSLIB_ONE_STORE").is_none_or(|v| v != "0"))
 }
 
+/// Whether RoPE and the query's scale go into the rotation and store's launch where they can (`KvRope`); off with
+/// `TENSLIB_ROPE_IN_STORE=0`, to compare.
+fn rope_in_store() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TENSLIB_ROPE_IN_STORE").is_none_or(|v| v != "0"))
+}
+
 fn or_unused(values: &[f32]) -> &[f32] {
     if values.is_empty() { &[0.0] } else { values }
 }
@@ -579,9 +586,33 @@ impl Model {
     }
 }
 
-/// [`visible`] outside a picture's block: the run of cached tokens a token at `pos` sees, with a window where given.
-pub(super) fn visible_run(cpos: &[usize], pos: usize, window: Option<usize>) -> Result<(usize, usize)> {
-    visible(cpos, pos, window, None)
+/// [`visible`] for each of `positions`, the same runs, found by binary search where the cached positions are in
+/// order (they always are: positions in the cache only grow), by [`visible`]'s scan otherwise (which refuses where a
+/// run is broken).
+///
+/// DECISION: [`visible`] scans the cache three times for each token, so a call cost the CPU its tokens times the
+/// cache: on a 13,000-token prompt of gemma-4-E2B (two runs a token: the window and the whole) the GPU waited 12 to
+/// 18 ms for it before every chunk of 1,024 tokens, growing with the cache, about 14% of the prompt.
+pub(super) fn visible_runs(
+    cpos: &[usize],
+    positions: impl IntoIterator<Item = usize>,
+    window: Option<usize>,
+    block_end: Option<usize>,
+) -> Result<Vec<(usize, usize)>> {
+    if !cpos.windows(2).all(|w| w[0] <= w[1]) {
+        return positions.into_iter().map(|p| visible(cpos, p, window, block_end)).collect();
+    }
+    Ok(positions
+        .into_iter()
+        .map(|pos| {
+            // In order, `visible`'s filter keeps cpos[j] <= max(pos, block_end) (a first run) and, with a window,
+            // pos < cpos[j] + window (a last run): their overlap; none kept is (0, 0), as `visible` gives.
+            let limit = block_end.map_or(pos, |end| end.max(pos));
+            let hi = cpos.partition_point(|&p| p <= limit);
+            let lo = window.map_or(0, |n_swa| cpos[..hi].partition_point(|&p| p + n_swa <= pos));
+            if lo < hi { (lo, hi) } else { (0, 0) }
+        })
+        .collect())
 }
 
 /// The run of cached tokens that token `t` sees: what `Model::attention` filters, as `lo..hi`.
@@ -816,11 +847,11 @@ impl Model {
         let cpos = cache.positions().to_vec();
         // A picture's rows see one another in both directions in the window layers (`Model::picture_block_end`).
         let block_end = self.picture_block_end(placed, start, n);
-        let ranges: Vec<(usize, usize)> = pos.iter().map(|&p| visible(&cpos, p, None, None)).collect::<Result<_>>()?;
-        let ranges_swa: Vec<(usize, usize)> = if table_swa.is_empty() {
+        let ranges = visible_runs(&cpos, pos.iter().copied(), None, None)?;
+        let ranges_swa = if table_swa.is_empty() {
             Vec::new()
         } else {
-            pos.iter().map(|&p| visible(&cpos, p, Some(c.n_swa), block_end)).collect::<Result<_>>()?
+            visible_runs(&cpos, pos.iter().copied(), Some(c.n_swa), block_end)?
         };
 
         // Working memory. `by` holds the products in the matrix kernels' layout before `finish`
@@ -1447,9 +1478,28 @@ impl Model {
             if !norms.is_empty() {
                 gpu.rms_norm_parts(&mut norms, d, c.eps)?;
             }
+            // A quantised cache: Q and K rotated after RoPE, V before it is stored, by a Hadamard transform of each
+            // head's chunks; the output rotated back below. Stored as blocks of 32, read back as F16 for the
+            // attention.
+            // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-graph.cpp llm_graph_context::build_attn
+            // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-kv-cache.cpp llama_kv_cache::llama_kv_cache: when it rotates
+            let (kt, vt) = kv.types;
+            let (rot_k, rot_v) = (kt.rotation(d, true), vt.rotation(d, false));
+            // Where K and V are both quantised and rotated, the rotations and the stores are one launch (the same
+            // bits; `TENSLIB_ONE_STORE=0` keeps them apart).
+            let together = stores_kv && rot_k > 0 && rot_v > 0 && rot_v <= rot_k && one_store();
+            // And where that launch's chunks are whole heads, RoPE and the query's scale are in it too
+            // (`KvRope`: the same bits; `TENSLIB_ROPE_IN_STORE=0` keeps them apart), unless norms come between.
+            let rope_in_store = together
+                && c.rope_layers[il]
+                && !norm_after_rope
+                && rot_k == d
+                && shape.n_rot.is_multiple_of(2)
+                && shape.n_rot <= d
+                && rope_in_store();
             // smollm3's every fourth block does not rotate, as in `forward`.
             // UPSTREAM llama.cpp f6d944f6d5d3 src/models/smollm3.cpp llama_model_smollm3::load_arch_hparams
-            if c.rope_layers[il] {
+            if c.rope_layers[il] && !rope_in_store {
                 if stores_kv {
                     let (hq, hk, rot) = (shape.n_head, shape.n_head_kv, shape.n_rot);
                     gpu.rope_qk(q.buffer_mut(), k.buffer_mut(), cs.buffer(), cs_at, n, hq, hk, d, rot, neox)?;
@@ -1471,23 +1521,20 @@ impl Model {
                     gpu.rms_norm_parts(&mut norms, d, c.eps)?;
                 }
             }
-            if let Some(s) = q_scale {
+            if let (Some(s), false) = (q_scale, rope_in_store) {
                 gpu.scale(q.buffer_mut(), 0, n * qw, s)?;
             }
-            // A quantised cache: Q and K rotated after RoPE, V before it is stored, by a Hadamard transform of each
-            // head's chunks; the output rotated back below. Stored as blocks of 32, read back as F16 for the
-            // attention.
-            // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-graph.cpp llm_graph_context::build_attn
-            // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-kv-cache.cpp llama_kv_cache::llama_kv_cache: when it rotates
-            let (kt, vt) = kv.types;
-            let (rot_k, rot_v) = (kt.rotation(d, true), vt.rotation(d, false));
-            // Where K and V are both quantised and rotated, the rotations and the stores are one launch (the same
-            // bits; `TENSLIB_ONE_STORE=0` keeps them apart).
-            let together = stores_kv && rot_k > 0 && rot_v > 0 && rot_v <= rot_k && one_store();
             if together {
                 let kvs = &mut *kv;
                 let stores = (&mut kvs.k[il], &mut kvs.v[il]);
                 let (widths, rotations) = ((qw, kvw), (rot_k, rot_v));
+                let rope = rope_in_store.then_some(crate::kernels::cuda::steps::KvRope {
+                    cs: cs.buffer(),
+                    cs_at,
+                    n_rot: shape.n_rot,
+                    neox,
+                    q_scale,
+                });
                 gpu.kv_rotate_store(
                     q.buffer_mut(),
                     k.buffer(),
@@ -1498,6 +1545,7 @@ impl Model {
                     widths,
                     rotations,
                     (kt, vt),
+                    rope,
                 )?;
             }
             if rot_k > 0 && !together {
@@ -1526,17 +1574,21 @@ impl Model {
             }
             let source_kvw = c.kv_source_shape(il).kv_width();
             let cached = block_ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
+            // The least start of the tokens' runs: no attention kernel reads a row before it, so only the rows from it
+            // on are converted (a sliding window's layer converts its window, not the whole cache).
+            let first = block_ranges.iter().filter(|&&(lo, hi)| lo < hi).map(|&(lo, _)| lo).min().unwrap_or(0);
             // The fast mode's decode kernels read a quantised cache directly where K and V share a type; elsewhere (a
             // prompt, mixed types) its rows are made F16 first.
             let fast = self.precision == super::Precision::Fast;
-            let direct = kt.is_quantised() && kt == vt && Gpu::reads_quantised(fast, n, d);
+            let group = shape.n_head / c.kv_source_shape(il).n_head_kv.max(1);
+            let direct = kt.is_quantised() && kt == vt && Gpu::reads_quantised(fast, n, d, group);
             let k_half = if kt.is_quantised() && !direct {
-                Some(gpu.kv_dequant_half(&kv.k[source], cached, source_kvw, kt)?)
+                Some(gpu.kv_dequant_half(&kv.k[source], first, cached, source_kvw, kt)?)
             } else {
                 None
             };
             let v_half = if vt.is_quantised() && !direct {
-                Some(gpu.kv_dequant_half(&kv.v[source], cached, source_kvw, vt)?)
+                Some(gpu.kv_dequant_half(&kv.v[source], first, cached, source_kvw, vt)?)
             } else {
                 None
             };
@@ -1815,7 +1867,35 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
-    use super::visible;
+    use super::{visible, visible_runs};
+
+    #[test]
+    fn the_runs_by_binary_search_are_the_scans() {
+        // Positions in order, some repeated (several rows at one position), with and without windows and blocks.
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for case in 0..200 {
+            let len = next() % 60;
+            let mut cpos = Vec::with_capacity(len);
+            let mut p = next() % 5;
+            for _ in 0..len {
+                cpos.push(p);
+                p += next() % 3;
+            }
+            let window = if case % 3 == 0 { None } else { Some(1 + next() % 20) };
+            let block_end = if case % 5 == 0 { Some(next() % (p + 3)) } else { None };
+            let positions: Vec<usize> = (0..20).map(|_| next() % (p + 5)).collect();
+            let want: Vec<(usize, usize)> =
+                positions.iter().map(|&q| visible(&cpos, q, window, block_end).unwrap()).collect();
+            assert_eq!(visible_runs(&cpos, positions.iter().copied(), window, block_end).unwrap(), want, "{cpos:?}");
+        }
+        // Out of order: the scan's answer, and its refusal where a run is broken.
+        assert!(visible_runs(&[0, 5, 1, 2], [1], None, None).is_err());
+        assert_eq!(visible_runs(&[0, 5, 1, 2], [9], None, None).unwrap(), vec![(0, 4)]);
+    }
 
     #[test]
     fn the_visible_run_is_what_the_cpu_filter_keeps() {

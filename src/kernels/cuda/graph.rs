@@ -40,13 +40,20 @@ pub(crate) const DELTA_SHARED_BYTES: u32 =
 #[derive(Debug)]
 struct FlashKernel {
     d: usize,
+    /// The values of a head a block writes (DV): d, or 256 of a head of 512, the grid's z taking each part.
+    dv: usize,
+    /// The warps of a block.
+    warps: usize,
+    /// The rows (units) a block takes: 16 a warp, but 16 a pair of warps for heads of 512 (flash_pair).
+    rows: usize,
     function: Function,
     shared: u32,
 }
 
-/// `flash.cu`'s head sizes, key tiles and stages: (d, KT, ST). Shared memory holds 64 rows of Q and ST stages
-/// of KT rows of K and of V, each d + 8 halves.
-const FLASH_SHAPES: [(usize, usize, usize); 5] = [(64, 64, 1), (80, 64, 1), (96, 64, 1), (128, 64, 2), (256, 16, 2)];
+/// `flash.cu`'s head sizes, the values of a head a block writes, key tiles and stages: (d, DV, KT, ST). Shared
+/// memory holds 64 rows of Q and ST stages of KT rows of K, each d + 8 halves, and of V, DV + 8.
+const FLASH_SHAPES: [(usize, usize, usize, usize); 6] =
+    [(64, 64, 64, 1), (80, 80, 64, 1), (96, 96, 64, 1), (128, 128, 32, 2), (256, 256, 16, 2), (512, 512, 16, 2)];
 
 /// The model's kernels on `gpu` (forward.cu, flash.cu and delta.cu), loaded the first time they are asked for and
 /// kept with it ([`Gpu::extension`]).
@@ -469,6 +476,12 @@ pub(crate) struct GraphKernels {
     /// `attention_decode_group4_d<d>`: the same for groups of exactly 4 query heads, the group's size known when
     /// compiled.
     pub(crate) attention_decode_group4: [[Function; 2]; 3],
+    /// `attention_decode_group3_d<d>` and `attention_decode_group2_d<d>`: the same for groups of exactly 3 and 2.
+    pub(crate) attention_decode_group3: [[Function; 2]; 3],
+    pub(crate) attention_decode_group2: [[Function; 2]; 3],
+    /// `attention_decode_wide_d<d>`: the grouped decode kernel for heads of 256 and 512 values, per cache type as
+    /// `attention_decode_part`.
+    pub(crate) attention_decode_wide: [[Function; 2]; 3],
     pub(crate) attention_lanes_queries: Function,
     pub(crate) attention_lanes_keys: Function,
     pub(crate) head_gate: Function,
@@ -512,12 +525,26 @@ impl GraphKernels {
         let flash = match backend.load_module(FLASH_PTX).ok() {
             Some(m) => FLASH_SHAPES
                 .iter()
-                .map(|&(d, kt, st)| {
+                .map(|&(d, dv, kt, st)| {
                     let function = m.function(&format!("attention_flash_d{d}"))?;
-                    // The queries and two stages of a tile of keys and values (flash.cu).
-                    let shared = u32_of(2 * (64 + 2 * st * kt) * (d + 8))?;
+                    // The queries and ST stages of a tile of keys and values (flash.cu).
+                    // Heads of 128 (flash_regs): Q staged in the stages' memory, kept in registers after.
+                    // Heads of 128: flash_regs's blocks of 4 warps (FLASH_REGS(128, 32, 4, 2)); heads of 512:
+                    // flash_pair's 8 warps, whose stages (Q staged in them) are followed by the pairs' exchange
+                    // of scores, two buffers of 8 warps x 32 lanes x KT / 2 floats; the others 4.
+                    let warps = if d == 512 { 8 } else { 4 };
+                    if d == 512 {
+                        let shared = u32_of(2 * (2 * st * kt * (d + 8)).max(64 * (d + 8)) + 4 * 2 * 8 * 32 * (kt / 2))?;
+                        function.allow_shared(shared)?;
+                        return Ok(FlashKernel { d, dv, warps, rows: 64, function, shared });
+                    }
+                    let shared = if d == 128 {
+                        u32_of(2 * (2 * st * kt * (d + 8)).max(16 * warps * (d + 8)))?
+                    } else {
+                        u32_of(2 * ((64 + st * kt) * (d + 8) + st * kt * (dv + 8)))?
+                    };
                     function.allow_shared(shared)?;
-                    Ok(FlashKernel { d, function, shared })
+                    Ok(FlashKernel { d, dv, warps, rows: 16 * warps, function, shared })
                 })
                 .collect::<tensmath_cuda::Result<Vec<_>>>()?,
             None => Vec::new(),
@@ -584,6 +611,21 @@ impl GraphKernels {
                 [f("attention_decode_group4_d64_q8_0")?, f("attention_decode_group4_d128_q8_0")?],
                 [f("attention_decode_group4_d64_q4_0")?, f("attention_decode_group4_d128_q4_0")?],
             ],
+            attention_decode_group3: [
+                [f("attention_decode_group3_d64")?, f("attention_decode_group3_d128")?],
+                [f("attention_decode_group3_d64_q8_0")?, f("attention_decode_group3_d128_q8_0")?],
+                [f("attention_decode_group3_d64_q4_0")?, f("attention_decode_group3_d128_q4_0")?],
+            ],
+            attention_decode_group2: [
+                [f("attention_decode_group2_d64")?, f("attention_decode_group2_d128")?],
+                [f("attention_decode_group2_d64_q8_0")?, f("attention_decode_group2_d128_q8_0")?],
+                [f("attention_decode_group2_d64_q4_0")?, f("attention_decode_group2_d128_q4_0")?],
+            ],
+            attention_decode_wide: [
+                [f("attention_decode_wide_d256")?, f("attention_decode_wide_d512")?],
+                [f("attention_decode_wide_d256_q8_0")?, f("attention_decode_wide_d512_q8_0")?],
+                [f("attention_decode_wide_d256_q4_0")?, f("attention_decode_wide_d512_q4_0")?],
+            ],
             attention_decode_group: [
                 [f("attention_decode_group_d64")?, f("attention_decode_group_d128")?],
                 [f("attention_decode_group_d64_q8_0")?, f("attention_decode_group_d128_q8_0")?],
@@ -618,6 +660,18 @@ impl GraphKernels {
 }
 
 /// A model's own steps on a [`Gpu`].
+/// RoPE for [`GraphGpu::kv_rotate_store`], as [`Gpu::rope_qk`] takes it: the cos and sin table `cs` from element
+/// `cs_at` (a row of `n_rot / 2` pairs per token), `n_rot` values of each head rotated, `neox` pairs, and the query's
+/// scale after it (Gemma 3, Phi-3), if any.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KvRope<'a> {
+    pub(crate) cs: &'a GpuBuffer,
+    pub(crate) cs_at: usize,
+    pub(crate) n_rot: usize,
+    pub(crate) neox: bool,
+    pub(crate) q_scale: Option<f32>,
+}
+
 pub(crate) trait GraphGpu {
     /// Rows `ids` of the matrix `m` as float32 values into `dst` from element `at`: decoded on the GPU from the
     /// rows' stored bytes where it decodes `m`'s format (`kernels::stored_rows`, [`Gpu::decode_stored`]), else
@@ -681,6 +735,8 @@ pub(crate) trait GraphGpu {
     /// A quantised cache's rotation and store in one launch, as [`Gpu::fwht`] of `q` (rows of `qw`, in place) and of
     /// `k` in chunks of `rot_k`, of `v` in chunks of `rot_v`, then [`GraphGpu::kv_store_quant`] of `k` and `v` (rows of
     /// `kvw`) as `types` into `kd` and `vd` from row `dst_row`: the same bits. `k` and `v` are left as they were.
+    /// With `rope` ([`KvRope`]: chunks of `rot_k` must be whole heads), first [`Gpu::rope_qk`] of `q` and `k` and the
+    /// query's scale, as those kernels compute them: the same bits as the three launches.
     ///
     /// # Errors
     ///
@@ -702,10 +758,13 @@ pub(crate) trait GraphGpu {
         widths: (usize, usize),
         rotations: (usize, usize),
         types: (crate::model::kv_cache::CacheType, crate::model::kv_cache::CacheType),
+        rope: Option<KvRope<'_>>,
     ) -> Result<()>;
 
-    /// The first `rows` rows of `width` values of `src` (a quantised cache of type `ty`) as half precision, in a new
-    /// buffer.
+    /// Rows `first .. rows` of `width` values of `src` (a quantised cache of type `ty`) as half precision, in a new
+    /// buffer of `rows` rows laid out as the cache is (row r at r * width), its rows before `first` left unwritten:
+    /// the attention reads no row before the least start of its tokens' runs, so a sliding window's layer converts
+    /// its window, not the whole cache.
     ///
     /// # Errors
     ///
@@ -713,6 +772,7 @@ pub(crate) trait GraphGpu {
     fn kv_dequant_half(
         &self,
         src: &GpuBuffer,
+        first: usize,
         rows: usize,
         width: usize,
         ty: crate::model::kv_cache::CacheType,
@@ -1006,9 +1066,10 @@ pub(crate) trait GraphGpu {
     /// [`Error::Unsupported`] for a position beyond 2^32.
     fn attention_bounds(ranges: &[(usize, usize)]) -> Result<Vec<u32>>;
 
-    /// Whether [`Gpu::attention`] reads a quantised cache directly for `n` tokens of heads of `d` values: the fast mode's
-    /// decode kernels (fewer than `FLASH_FROM` tokens, heads of 32, 64 or 128 values).
-    fn reads_quantised(fast: bool, n: usize, d: usize) -> bool;
+    /// Whether [`Gpu::attention`] reads a quantised cache directly for `n` tokens of heads of `d` values, `group` query
+    /// heads to a key head: the fast mode's decode kernels (fewer than `FLASH_FROM` tokens; heads of 32, 64 or 128
+    /// values, or of 256 or 512 with groups of at most 8, `attention_decode_wide_d<d>`).
+    fn reads_quantised(fast: bool, n: usize, d: usize, group: usize) -> bool;
 
     /// `Model::attention` for `n = ranges.len()` tokens: queries `q` (from element `q_at`), one
     /// layer's cache `kc` and `vc`, the visible run of cached tokens of each token (`ranges`, also
@@ -1264,8 +1325,13 @@ impl GraphGpu for Gpu {
         widths: (usize, usize),
         rotations: (usize, usize),
         types: (crate::model::kv_cache::CacheType, crate::model::kv_cache::CacheType),
+        rope: Option<KvRope<'_>>,
     ) -> Result<()> {
         let ((qw, kvw), (rot_k, rot_v), (kt, vt)) = (widths, rotations, types);
+        if let Some(r) = &rope {
+            assert!(r.n_rot % 2 == 0 && r.n_rot <= rot_k, "RoPE of whole pairs inside each chunk (a whole head)");
+            need(r.cs, r.cs_at, rows * r.n_rot, 4)?;
+        }
         let chunk = |n: usize| n.is_power_of_two() && (32..=1024).contains(&n);
         assert!(
             chunk(rot_k) && chunk(rot_v) && rot_v <= rot_k && qw % rot_k == 0 && kvw % rot_k == 0 && kvw % rot_v == 0,
@@ -1299,11 +1365,22 @@ impl GraphGpu for Gpu {
             KernelArg::U32(rot_v as u32),
             KernelArg::U32(kt.code()),
             KernelArg::U32(vt.code()),
+            match &rope {
+                Some(r) => KernelArg::InAt(r.cs, 4 * r.cs_at),
+                None => KernelArg::In(k),
+            },
+            KernelArg::U32(rope.as_ref().map_or(0, |r| r.n_rot as u32)),
+            KernelArg::U32(u32::from(rope.as_ref().is_some_and(|r| r.neox))),
+            KernelArg::U32(u32::from(rope.is_some())),
+            KernelArg::F32(rope.as_ref().and_then(|r| r.q_scale).unwrap_or(1.0)),
+            KernelArg::U32(u32::from(rope.as_ref().is_some_and(|r| r.q_scale.is_some()))),
         ];
         // SAFETY: kv_rotate_store(float* q, const float* k, const float* v, unsigned char* kd, unsigned char* vd, u64
-        // rows, u32 qw, u32 kvw, u32 rot_k, u32 rot_v, u32 type_k, u32 type_v), a block of rot_k threads per chunk: it
-        // reads and writes rows * qw floats of q, reads rows * kvw floats of k and of v, and writes rows rows of
-        // kv_row_bytes(kvw, type) bytes of kd and vd from dst_row (all inside, checked above).
+        // rows, u32 qw, u32 kvw, u32 rot_k, u32 rot_v, u32 type_k, u32 type_v, const float* cs, u32 n_rot, u32 neox, u32
+        // rope, float q_scale, u32 has_q_scale), a block of rot_k threads per chunk: it reads and writes rows * qw floats
+        // of q, reads rows * kvw floats of k and of v, and writes rows rows of kv_row_bytes(kvw, type) bytes of kd and vd
+        // from dst_row (all inside, checked above); with rope it reads rows * n_rot floats of cs from cs_at (checked
+        // above), and without it reads none of cs (k, passed in its place, is only a valid address).
         unsafe { kernels_of(self)?.kv_rotate_store.launch([blocks, 1, 1], [rot_k as u32, 1, 1], &mut arguments) }?;
         Ok(())
     }
@@ -1311,17 +1388,22 @@ impl GraphGpu for Gpu {
     fn kv_dequant_half(
         &self,
         src: &GpuBuffer,
+        first: usize,
         rows: usize,
         width: usize,
         ty: crate::model::kv_cache::CacheType,
     ) -> Result<PooledBuffer> {
         need(src, 0, rows * ty.row_bytes(width), 1)?;
-        let count = rows * width;
-        let mut out = self.scratch(count.div_ceil(2).max(1))?;
+        // Quantised rows are whole blocks of 32 values; the kernel takes 8 a thread.
+        assert!(width.is_multiple_of(32), "a quantised cache's rows are whole blocks");
+        let first = first.min(rows);
+        let count = (rows - first) * width;
+        let mut out = self.scratch((rows * width).div_ceil(2).max(1))?;
         if count > 0 {
             let mut arguments = [
                 KernelArg::In(src),
                 KernelArg::Out(out.buffer_mut()),
+                KernelArg::U64(first as u64),
                 KernelArg::U64(rows as u64),
                 KernelArg::U32(u32::try_from(width).map_err(|_| Error::Unsupported {
                     path: Default::default(),
@@ -1329,10 +1411,11 @@ impl GraphGpu for Gpu {
                 })?),
                 KernelArg::U32(ty.code()),
             ];
-            // SAFETY: kv_dequant_half(const unsigned char* src, u16* dst, u64 rows, u32 width, u32 type), a thread per
-            // value: it reads `rows` rows of src (inside, checked above) and writes rows * width halves into `out` (taken
-            // for at least count / 2 floats).
-            unsafe { kernels_of(self)?.kv_dequant_half.launch(grid(count)?, [BLOCK, 1, 1], &mut arguments) }?;
+            // SAFETY: kv_dequant_half(const unsigned char* src, u16* dst, u64 first, u64 rows, u32 width, u32 type), a
+            // thread per 8 values of rows first .. rows (width a multiple of 32, asserted above): it reads those rows
+            // of src (inside, checked above) and writes their halves at the same places of `out` (taken for rows *
+            // width / 2 floats), 16 bytes at a time from multiples of 16 bytes of a buffer the pool aligned.
+            unsafe { kernels_of(self)?.kv_dequant_half.launch(grid(count / 8)?, [BLOCK, 1, 1], &mut arguments) }?;
         }
         Ok(out)
     }
@@ -2075,8 +2158,8 @@ impl GraphGpu for Gpu {
         Ok(bounds)
     }
 
-    fn reads_quantised(fast: bool, n: usize, d: usize) -> bool {
-        fast && n < FLASH_FROM && matches!(d, 32 | 64 | 128)
+    fn reads_quantised(fast: bool, n: usize, d: usize, group: usize) -> bool {
+        fast && n < FLASH_FROM && (matches!(d, 32 | 64 | 128) || (matches!(d, 256 | 512) && (1..=8).contains(&group)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2103,7 +2186,7 @@ impl GraphGpu for Gpu {
         let n = ranges.len();
         // A quantised cache (both K and V of `kv_type`) is read directly by the fast mode's decode kernels only; the caller
         // passes F16 rows otherwise (`Gpu::kv_dequant_half`).
-        if kv_type.is_quantised() && !Self::reads_quantised(fast, n, d) {
+        if kv_type.is_quantised() && !Self::reads_quantised(fast, n, d, n_head / n_head_kv.max(1)) {
             return Err(Error::Unsupported {
                 path: Default::default(),
                 detail: "this attention reads a quantised cache as F16 rows".into(),
@@ -2143,6 +2226,10 @@ impl GraphGpu for Gpu {
         // of a fast prompt's GPU time (Qwen3-0.6B, 512 tokens: 7.8 of 23.6 ms, now 2.5) and the CPU gains
         // nothing from the rounding. The weighted V sum stays f32 (llama.cpp's is f16), which costs no time
         // on the tensor cores.
+        // Heads of 128 round more again (flash.cu's flash_regs: the scores in f16 runs of 32 values, the weighted V in
+        // f16 over 128 keys, both added in f32), by the owner's choice of 2026-12-11 for speed where accuracy holds:
+        // long prompts of Llama-3.1-8B 1.17 times as fast at 16k tokens, the KL divergence from the exact mode as
+        // with f32 sums.
         // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-cuda/fattn-mma-f16.cuh flash_attn_ext_f16
         if fast
             && n >= FLASH_FROM
@@ -2165,15 +2252,15 @@ impl GraphGpu for Gpu {
             ];
             // SAFETY: attention_flash_d<d>(const float* q, const u16* kc, const u16* vc, const u32* range, float*
             // out, u32 n, u32 n_head, u32 n_head_kv, float scale2, const float* sinks, u32 has_sinks), 128 threads, `kernel.shared` bytes of dynamic
-            // shared memory (allowed when the module was loaded), grid (ceil(n * group / 64), n_head_kv): it reads
+            // shared memory (allowed when the module was loaded), grid (ceil(n * group / 64), n_head_kv, d / DV): it reads
             // n tokens of n_head heads of d floats of q and writes as many of out (inside, checked above), 2 * n
             // u32 of range (the caller promises that `bounds` holds `ranges`), and cached tokens below the
             // largest hi, kvw halves each, of kc and vc (inside, checked above), 16 bytes at a time from offsets
             // that are multiples of 8 halves (d is a multiple of 16) of buffers the driver aligned.
             unsafe {
                 kernel.function.launch_with_shared(
-                    [u32_of((n * group).div_ceil(64))?, u32_of(n_head_kv)?, 1],
-                    [128, 1, 1],
+                    [u32_of((n * group).div_ceil(kernel.rows))?, u32_of(n_head_kv)?, u32_of(d / kernel.dv)?],
+                    [u32_of(32 * kernel.warps)?, 1, 1],
                     kernel.shared,
                     &mut arguments,
                 )
@@ -2198,11 +2285,27 @@ impl GraphGpu for Gpu {
         let shared_by = n_head / n_head_kv;
         let longest = ranges.iter().map(|&(lo, hi)| hi - lo).max().unwrap_or(0);
         let grouped = matches!(d, 64 | 128)
-            && (4..=8).contains(&shared_by)
+            && (2..=8).contains(&shared_by)
             && n * n_head_kv * longest.div_ceil(GROUP_SPAN) >= 4 * self.multiprocessors();
-        if fast && n < FLASH_FROM && matches!(d, 32 | 64 | 128) {
+        let wide = fast && n < FLASH_FROM && matches!(d, 256 | 512) && (1..=8).contains(&shared_by);
+        if fast && n < FLASH_FROM && matches!(d, 32 | 64 | 128) || wide {
             need(bounds, bounds_at, 2 * n, 4)?;
-            let span = if grouped { GROUP_SPAN } else { DECODE_SPAN };
+            let grouped = grouped || wide;
+            // attention_decode_wide_d<d>: spans of 32 to 128 keys, the longest that still gives every multiprocessor two
+            // blocks, so that short runs (a sliding window, a short context) are not a handful of blocks.
+            let wide_span = if wide {
+                let blocks = |span: usize| n * n_head_kv * longest.div_ceil(span);
+                [128, 96, 64, 32].into_iter().find(|&s| blocks(s) >= 2 * self.multiprocessors()).unwrap_or(32)
+            } else {
+                GROUP_SPAN
+            };
+            let span = if wide {
+                wide_span
+            } else if grouped {
+                GROUP_SPAN
+            } else {
+                DECODE_SPAN
+            };
             let parts = longest.div_ceil(span).max(1);
             let mut partial = self.scratch(if parts > 1 { n * n_head * parts * (d + 2) } else { 1 })?;
             let mut arguments = [
@@ -2228,12 +2331,17 @@ impl GraphGpu for Gpu {
                 // 42.9 -> 50.7, F16 42.3 -> 42.1 (it reads at the memory's speed either way); the same replies, and
                 // the same speed after 1,000 tokens.
                 let kernels = kernels_of(self)?;
-                let by_size = if shared_by == 4 && decode_group_four() {
-                    &kernels.attention_decode_group4
+                let kernel = if wide {
+                    &kernels.attention_decode_wide[kv_type.code() as usize][usize::from(d == 512)]
                 } else {
-                    &kernels.attention_decode_group
+                    let by_size = match shared_by {
+                        2 => &kernels.attention_decode_group2,
+                        3 => &kernels.attention_decode_group3,
+                        4 if decode_group_four() => &kernels.attention_decode_group4,
+                        _ => &kernels.attention_decode_group,
+                    };
+                    &by_size[kv_type.code() as usize][usize::from(d == 128)]
                 };
-                let kernel = &by_size[kv_type.code() as usize][usize::from(d == 128)];
                 let mut arguments = [
                     KernelArg::InAt(q, 4 * q_at),
                     KernelArg::In(kc),
@@ -2249,10 +2357,13 @@ impl GraphGpu for Gpu {
                     KernelArg::In(sinks_buffer),
                     KernelArg::U32(has_sinks),
                     KernelArg::U32(u32_of(shared_by)?),
+                    KernelArg::U32(u32_of(wide_span)?),
                 ];
-                // SAFETY: attention_decode_group_d<d>(the arguments of attention_decode_part_d<d>, then u32 group),
-                // 128 threads, grid (n * n_head_kv, parts), d 64 or 128 and group <= 8 (checked above): it reads and
-                // writes what attention_decode_part_d<d> does (below), a block for a key head's query heads.
+                // SAFETY: attention_decode_group_d<d> and attention_decode_wide_d<d>(the arguments of
+                // attention_decode_part_d<d>, then u32 group; the wide one also u32 span, 32 to 128, which the group
+                // kernels do not read), 128 threads, grid (n * n_head_kv, parts), parts = longest / span rounded up,
+                // d 64 or 128 (group 2 to 8) or 256 or 512 (group 1 to 8), checked above: they read and write what
+                // attention_decode_part_d<d> does (below), a block for a key head's query heads, part rows of d + 2.
                 unsafe { kernel.launch([u32_of(n * n_head_kv)?, u32_of(parts)?, 1], [128, 1, 1], &mut arguments) }?;
             } else {
                 // SAFETY: attention_decode_part_d<d>(const float* q, const u16* kc, const u16* vc, const u32* range, float*
@@ -2740,30 +2851,33 @@ pub(crate) mod tests {
     #[test]
     fn a_quantised_cache_stores_and_rotates_as_defined() {
         let Some((gpu, _guard)) = gpu() else { return };
-        // The rotation of 2 chunks of 64.
-        let x = floats(70, 128, 3.0);
-        let mut want = x.clone();
-        for chunk in want.chunks_mut(64) {
-            let scale = 1.0f32 / (64f32).sqrt();
-            chunk.iter_mut().for_each(|v| *v *= scale);
-            let mut span = 1;
-            while span < 64 {
-                for i in (0..64).step_by(2 * span) {
-                    for j in i..i + span {
-                        let (u, v) = (chunk[j], chunk[j + span]);
-                        chunk[j] = u + v;
-                        chunk[j + span] = u - v;
+        // The rotation of chunks of 16 (a block of fewer threads than a warp), 64 and 256 (butterflies between lanes,
+        // then one and three through shared memory), 512 values each time.
+        for n in [16usize, 64, 256] {
+            let x = floats(70 + n as u64, 512, 3.0);
+            let mut want = x.clone();
+            for chunk in want.chunks_mut(n) {
+                let scale = 1.0f32 / (n as f32).sqrt();
+                chunk.iter_mut().for_each(|v| *v *= scale);
+                let mut span = 1;
+                while span < n {
+                    for i in (0..n).step_by(2 * span) {
+                        for j in i..i + span {
+                            let (u, v) = (chunk[j], chunk[j + span]);
+                            chunk[j] = u + v;
+                            chunk[j + span] = u - v;
+                        }
                     }
+                    span *= 2;
                 }
-                span *= 2;
             }
+            let mut x_gpu = on_gpu(&gpu, &x);
+            gpu.fwht(&mut x_gpu, 0, 512, n).unwrap();
+            assert_same_bits(&format!("fwht of {n}"), &back(&gpu, &x_gpu, 512), &want);
+            gpu.fwht(&mut x_gpu, 0, 512, n).unwrap();
+            let again = back(&gpu, &x_gpu, 512);
+            assert!(again.iter().zip(&x).all(|(a, b)| (a - b).abs() <= 1e-5 * b.abs().max(1.0)), "its own inverse");
         }
-        let mut x_gpu = on_gpu(&gpu, &x);
-        gpu.fwht(&mut x_gpu, 0, 128, 64).unwrap();
-        assert_same_bits("fwht", &back(&gpu, &x_gpu, 128), &want);
-        gpu.fwht(&mut x_gpu, 0, 128, 64).unwrap();
-        let again = back(&gpu, &x_gpu, 128);
-        assert!(again.iter().zip(&x).all(|(a, b)| (a - b).abs() <= 1e-5 * b.abs().max(1.0)), "its own inverse");
         // The stores, read back: 4 blocks, one of zeros, one whose largest magnitude is negative.
         use crate::model::kv_cache::CacheType;
         let mut values = floats(71, 128, 5.0);
@@ -2773,7 +2887,7 @@ pub(crate) mod tests {
         for ty in [CacheType::Q8_0, CacheType::Q4_0] {
             let mut stored = gpu.device().allocate_zeroed(ty.row_bytes(128)).unwrap();
             gpu.kv_store_quant(&src, &mut stored, 0, 1, 128, ty).unwrap();
-            let halves = gpu.kv_dequant_half(&stored, 1, 128, ty).unwrap();
+            let halves = gpu.kv_dequant_half(&stored, 0, 1, 128, ty).unwrap();
             let mut bytes = vec![0u8; 256];
             gpu.device().download(halves.buffer(), 0, &mut bytes).unwrap();
             let got: Vec<f32> =
@@ -2807,6 +2921,97 @@ pub(crate) mod tests {
                 };
                 assert_same_bits(&format!("{ty:?} block {b}"), &got[32 * b..32 * b + 32], &want);
             }
+            // Rows from `first` on: the same halves at the same places as converting every row.
+            let rows = 5;
+            let many = on_gpu(&gpu, &floats(72, rows * 128, 4.0));
+            let mut stored = gpu.device().allocate_zeroed(rows * ty.row_bytes(128)).unwrap();
+            gpu.kv_store_quant(&many, &mut stored, 0, rows, 128, ty).unwrap();
+            let halves_of = |first: usize| {
+                let h = gpu.kv_dequant_half(&stored, first, rows, 128, ty).unwrap();
+                let mut bytes = vec![0u8; 2 * rows * 128];
+                gpu.device().download(h.buffer(), 0, &mut bytes).unwrap();
+                bytes
+            };
+            let (all, from_three) = (halves_of(0), halves_of(3));
+            assert_eq!(all[2 * 3 * 128..], from_three[2 * 3 * 128..], "{ty:?}: rows 3 and 4 converted alone");
+        }
+    }
+
+    /// The fast mode's decode kernels reading a quantised cache directly (attention_decode_part_d<d>,
+    /// attention_decode_group_d<d>, attention_decode_wide_d<d>), and the same calls on its F16 rows, against the CPU's
+    /// attention over those F16 rows: they differ by the rounding of each d * q to F16 alone. Heads of 256 and 512 with
+    /// groups of 8 (gemma-4: a sliding window, a long run in many spans, two tokens) and of 4, and heads of 128.
+    #[test]
+    fn the_fast_decode_reads_a_quantised_cache() {
+        use crate::model::kv_cache::CacheType;
+        let Some((gpu, _guard)) = gpu() else { return };
+        for (n_head, n_head_kv, d, cached, ranges) in [
+            (8, 1, 256, 700, vec![(188, 700)]),
+            (8, 1, 512, 3000, vec![(0, 3000)]),
+            // Short runs, in spans of fewer keys: 40 keys (two spans of 32), 300 (spans of 32 to 96 by the card).
+            (8, 1, 256, 40, vec![(0, 40)]),
+            (8, 1, 512, 300, vec![(0, 300)]),
+            (16, 2, 256, 200, vec![(0, 199), (0, 200)]),
+            (4, 1, 512, 100, vec![(0, 100)]),
+            (32, 8, 128, 2500, vec![(0, 2500)]),
+            // A long run: many spans of keys for the merge.
+            (32, 8, 128, 10_000, vec![(0, 10_000)]),
+            // Groups of 3 (Phi-4-mini: 24 query heads on 8) and 2, heads of 128 and 64, enough spans to be grouped.
+            (24, 8, 128, 3000, vec![(0, 3000)]),
+            (16, 8, 64, 3000, vec![(0, 2999), (0, 3000)]),
+        ] {
+            let kvw = n_head_kv * d;
+            let q = floats(90 + d as u64, ranges.len() * n_head * d, 1.5);
+            let kq_scale = 1.0 / (d as f32).sqrt();
+            let bounds: Vec<f32> = Gpu::attention_bounds(&ranges).unwrap().into_iter().map(f32::from_bits).collect();
+            let (q_gpu, bounds_gpu) = (on_gpu(&gpu, &q), on_gpu(&gpu, &bounds));
+            for ty in [CacheType::Q8_0, CacheType::Q4_0] {
+                let store = |seed: u64| {
+                    let src = on_gpu(&gpu, &floats(seed, cached * kvw, 2.0));
+                    let mut stored = gpu.device().allocate_zeroed(cached * ty.row_bytes(kvw)).unwrap();
+                    gpu.kv_store_quant(&src, &mut stored, 0, cached, kvw, ty).unwrap();
+                    let halves = gpu.kv_dequant_half(&stored, 0, cached, kvw, ty).unwrap();
+                    let mut bytes = vec![0u8; 2 * cached * kvw];
+                    gpu.device().download(halves.buffer(), 0, &mut bytes).unwrap();
+                    let h: Vec<half::f16> =
+                        bytes.chunks(2).map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]]))).collect();
+                    (stored, halves, h)
+                };
+                let ((kq, kh, kc), (vq, vh, vc)) = (store(91), store(92));
+                let want = cpu_attention(&q, &kc, &vc, &ranges, n_head, n_head_kv, d, kq_scale);
+                let largest = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                for (what, k, v, kind) in
+                    [("directly", &kq, &vq, ty), ("as F16", kh.buffer(), vh.buffer(), CacheType::default())]
+                {
+                    let mut out = gpu.device().allocate(4 * want.len()).unwrap();
+                    gpu.attention(
+                        &q_gpu,
+                        0,
+                        k,
+                        v,
+                        &ranges,
+                        &bounds_gpu,
+                        0,
+                        &mut out,
+                        0,
+                        n_head,
+                        n_head_kv,
+                        d,
+                        kq_scale,
+                        true,
+                        None,
+                        kind,
+                    )
+                    .unwrap();
+                    let got = back(&gpu, &out, want.len());
+                    let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(
+                        worst <= 2e-3 * largest.max(1.0),
+                        "{ty:?} read {what}, d {d}, {n_head}/{n_head_kv} heads, {} tokens: {worst} from the CPU's",
+                        ranges.len()
+                    );
+                }
+            }
         }
     }
 
@@ -2829,7 +3034,7 @@ pub(crate) mod tests {
             gpu.kv_store_quant(&k1, &mut kd1, from, rows, kvw, types.0).unwrap();
             gpu.kv_store_quant(&v1, &mut vd1, from, rows, kvw, types.1).unwrap();
             let (mut q2, k2, v2) = (on_gpu(&gpu, &q), on_gpu(&gpu, &k), on_gpu(&gpu, &v));
-            gpu.kv_rotate_store(&mut q2, &k2, &v2, (&mut kd2, &mut vd2), from, rows, (qw, kvw), (128, 64), types)
+            gpu.kv_rotate_store(&mut q2, &k2, &v2, (&mut kd2, &mut vd2), from, rows, (qw, kvw), (128, 64), types, None)
                 .unwrap();
             assert_same_bits("q", &back(&gpu, &q2, rows * qw), &back(&gpu, &q1, rows * qw));
             for (name, a, b, bytes) in [("k", &kd1, &kd2, kb), ("v", &vd1, &vd2, vb)] {
@@ -2837,6 +3042,37 @@ pub(crate) mod tests {
                 gpu.device().download(a, 0, &mut x).unwrap();
                 gpu.device().download(b, 0, &mut y).unwrap();
                 assert!(x == y, "{name} {types:?}: the stored bytes differ");
+            }
+        }
+        // With RoPE first (heads of 128, the whole chunk): as rope_qk, the query's scale and then the rotation and
+        // store. All of a head, pairs side by side; 96 of 128 in neox pairs with a scale; 64 with another; the table
+        // from element 5.
+        for (n_rot, neox, q_scale) in [(128, false, None), (96, true, Some(0.125f32)), (64, false, Some(0.3))] {
+            let types = (CacheType::Q8_0, CacheType::Q8_0);
+            let mut table = vec![0.0f32; 5];
+            table.extend(floats(84, rows * n_rot, 1.0));
+            let cs = on_gpu(&gpu, &table);
+            let (kb, vb) = (types.0.row_bytes(kvw), types.1.row_bytes(kvw));
+            let cache = |bytes: usize| gpu.device().allocate_zeroed((from + rows) * bytes).unwrap();
+            let (mut kd1, mut vd1, mut kd2, mut vd2) = (cache(kb), cache(vb), cache(kb), cache(vb));
+            let (mut q1, mut k1, v1) = (on_gpu(&gpu, &q), on_gpu(&gpu, &k), on_gpu(&gpu, &v));
+            gpu.rope_qk(&mut q1, &mut k1, &cs, 5, rows, qw / 128, kvw / 128, 128, n_rot, neox).unwrap();
+            if let Some(scale) = q_scale {
+                gpu.scale(&mut q1, 0, rows * qw, scale).unwrap();
+            }
+            gpu.kv_rotate_store(&mut q1, &k1, &v1, (&mut kd1, &mut vd1), from, rows, (qw, kvw), (128, 64), types, None)
+                .unwrap();
+            let (mut q2, k2, v2) = (on_gpu(&gpu, &q), on_gpu(&gpu, &k), on_gpu(&gpu, &v));
+            let rope = KvRope { cs: &cs, cs_at: 5, n_rot, neox, q_scale };
+            let stores = (&mut kd2, &mut vd2);
+            gpu.kv_rotate_store(&mut q2, &k2, &v2, stores, from, rows, (qw, kvw), (128, 64), types, Some(rope))
+                .unwrap();
+            assert_same_bits(&format!("q, RoPE of {n_rot}"), &back(&gpu, &q2, rows * qw), &back(&gpu, &q1, rows * qw));
+            for (name, a, b, bytes) in [("k", &kd1, &kd2, kb), ("v", &vd1, &vd2, vb)] {
+                let (mut x, mut y) = (vec![0u8; (from + rows) * bytes], vec![0u8; (from + rows) * bytes]);
+                gpu.device().download(a, 0, &mut x).unwrap();
+                gpu.device().download(b, 0, &mut y).unwrap();
+                assert!(x == y, "{name}, RoPE of {n_rot}: the stored bytes differ");
             }
         }
     }
@@ -3636,7 +3872,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             assert_same_bits(&format!("attention d {d}"), &back(&gpu, &out, want.len()), &want);
-            // The fast mode's prompts (flash.cu, 16 tokens or more, heads of 64, 80, 96, 128 or 256): Q and the
+            // The fast mode's prompts (flash.cu, 16 tokens or more, heads of 64, 80, 96, 128, 256 or 512): Q and the
             // softmax weights rounded to f16, the sums in f32 in another order, so close to the CPU's. Its calls of
             // fewer tokens with heads of 32, 64 or 128 (attention_decode_part_d<d>): all in f32 in another order.
             let mut fast = gpu.device().allocate(4 * want.len()).unwrap();
@@ -3675,7 +3911,7 @@ pub(crate) mod tests {
             if ranges.len() < 16 && matches!(d, 32 | 64 | 128) {
                 decode_cases += 1;
                 let longest = ranges.iter().map(|&(lo, hi)| hi - lo).max().unwrap_or(0);
-                if (4..=8).contains(&(n_head / n_head_kv))
+                if (2..=8).contains(&(n_head / n_head_kv))
                     && ranges.len() * n_head_kv * longest.div_ceil(128) >= 4 * gpu.multiprocessors()
                 {
                     group_cases += 1;
@@ -3685,6 +3921,71 @@ pub(crate) mod tests {
         assert!(flash_cases >= 6, "the fast way ran on {flash_cases} cases");
         assert!(decode_cases >= 3, "the fast way for few tokens ran on {decode_cases} cases");
         assert!(group_cases >= 2 || gpu.multiprocessors() > 40, "the grouped way ran on {group_cases} cases");
+    }
+
+    /// flash.cu's heads of 128, 256 and 512 sum the scores in f16 runs; keys and queries so large that a run passes
+    /// f16's range must take the f32 sums instead, and give the CPU's values, not infinities or NaN.
+    #[test]
+    fn flash_scores_beyond_f16_take_f32() {
+        let Some((gpu, _guard)) = gpu() else { return };
+        for (n_head, n_head_kv, d) in [(4, 1, 128), (2, 1, 256), (8, 1, 512)] {
+            flash_scores_beyond_f16(&gpu, n_head, n_head_kv, d);
+        }
+    }
+
+    fn flash_scores_beyond_f16(gpu: &Gpu, n_head: usize, n_head_kv: usize, d: usize) {
+        let cached = 40;
+        if !gpu.flash_takes(d) {
+            return;
+        }
+        let ranges: Vec<(usize, usize)> = (0..40).map(|t| (0, t + 1)).collect();
+        let to_half = |v: Vec<f32>| -> Vec<half::f16> { v.into_iter().map(half::f16::from_f32).collect() };
+        // Whole numbers, which f16 holds exactly (queries to 64, keys to 2,048), so that the rounding of Q to f16 changes
+        // nothing: a run of 32 products reaches hundreds of thousands (beyond f16's 65,504) and every score passes
+        // SCORE_LIMIT, so every tile must take the f32 sums.
+        let whole = |v: Vec<f32>, top: f32| -> Vec<f32> { v.into_iter().map(|x| (x * top).round()).collect() };
+        let kc = to_half(whole(floats(70, cached * n_head_kv * d, 1.0), 2048.0));
+        let vc = to_half(floats(71, cached * n_head_kv * d, 2.0));
+        let q = whole(floats(72, ranges.len() * n_head * d, 1.0), 64.0);
+        let kq_scale = 1.0 / (d as f32).sqrt();
+        let want = cpu_attention(&q, &kc, &vc, &ranges, n_head, n_head_kv, d, kq_scale);
+        let halves = |c: &[half::f16]| -> GpuBuffer {
+            let bytes: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut buffer = gpu.device().allocate(bytes.len()).unwrap();
+            gpu.device().upload(&bytes, &mut buffer, 0).unwrap();
+            buffer
+        };
+        let (kc_gpu, vc_gpu, q_gpu) = (halves(&kc), halves(&vc), on_gpu(gpu, &q));
+        let bounds: Vec<f32> = Gpu::attention_bounds(&ranges).unwrap().into_iter().map(f32::from_bits).collect();
+        let bounds_gpu = on_gpu(gpu, &bounds);
+        let mut fast = gpu.device().allocate(4 * want.len()).unwrap();
+        gpu.attention(
+            &q_gpu,
+            0,
+            &kc_gpu,
+            &vc_gpu,
+            &ranges,
+            &bounds_gpu,
+            0,
+            &mut fast,
+            0,
+            n_head,
+            n_head_kv,
+            d,
+            kq_scale,
+            true,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let got = back(gpu, &fast, want.len());
+        assert!(got.iter().all(|v| v.is_finite()), "flash attention, heads of {d}: a value that is not finite");
+        let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let largest = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            worst <= 2e-3 * largest.max(1.0),
+            "fast attention with large scores, heads of {d}: {worst} from the CPU's"
+        );
     }
 
     /// Not a check: times the attention kernel alone for one token against a long cache, the step of

@@ -154,8 +154,19 @@ impl Model {
                     gpu.finish(by.buffer(), 0, gt.buffer_mut(), 0, None, n, ff, 0, ff, false, 1.0)?;
                     gpu.finish(by.buffer(), 0, up.buffer_mut(), 0, None, n, ff, ff, ff, false, 1.0)?;
                 }
-                gpu.gate(gt.buffer_mut(), 0, up.buffer(), 0, n * ff, None)?;
-                self.linear_on_gpu(gpu, down, &gb.ffn[1], gt.buffer(), n, o.buffer_mut(), 0, 0)?;
+                if n > 1 {
+                    // A prompt: the swiglu and the down projection's packing in one pass where they can be, as
+                    // the dense feed-forward's (`gated_down`). Phi-4-mini's prompts spent 2.9 ms of 63 on the swiglu
+                    // in a launch of its own (497 tokens), which wrote the gated values for the packing to read back.
+                    let wd = self.weights(down, n)?;
+                    let affine = down.scale.is_some() || down.bias.is_some();
+                    let sd = down.scale.as_ref().map_or(1.0, |s| s[0]);
+                    let down_part = (&wd, gb.ffn[1].bias.as_ref(), affine, sd);
+                    self.gated_down(gpu, gt, up, n, ff, None, down_part, o.buffer_mut(), 0, embd)?;
+                } else {
+                    gpu.gate(gt.buffer_mut(), 0, up.buffer(), 0, n * ff, None)?;
+                    self.linear_on_gpu(gpu, down, &gb.ffn[1], gt.buffer(), n, o.buffer_mut(), 0, 0)?;
+                }
             }
             Ffn::Experts { router, router_bias, gate, up: lup, down, fused, selection_bias, shared, .. } => {
                 // qwen35moe's and deepseek2's shared expert, as `Model::feed_forward`: qwen35moe adds it times

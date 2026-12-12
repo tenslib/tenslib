@@ -777,7 +777,7 @@ mod gpu_tests {
             };
             let (kc, vc) = (up(&gpu, &pack(ck)), up(&gpu, &pack(cv)));
             let ranges: Vec<(usize, usize)> =
-                pos.iter().map(|&p| crate::model::gpu::visible_run(cpos, p, window).unwrap()).collect();
+                crate::model::gpu::visible_runs(cpos, pos.iter().copied(), window, None).unwrap();
             let stride = ranges.iter().map(|&(lo, hi)| hi - lo).max().unwrap().next_multiple_of(4);
             let mut ints: Vec<u32> = cpos.iter().map(|&c| c as u32).collect();
             ints.extend(pos.iter().map(|&p| p as u32));

@@ -249,9 +249,8 @@ impl Model {
         let mut tau_g = gpu.scratch(n)?;
         gpu.upload_f32(&tau, tau_g.buffer_mut(), 0)?;
         // The positions and each token's run, full-attention layers' and window layers'.
-        let full: Vec<(usize, usize)> = pos.iter().map(|&p| visible_run(cpos, p, None)).collect::<Result<_>>()?;
-        let window: Vec<(usize, usize)> =
-            pos.iter().map(|&p| visible_run(cpos, p, Some(c.n_swa))).collect::<Result<_>>()?;
+        let full: Vec<(usize, usize)> = super::visible_runs(cpos, pos.iter().copied(), None, None)?;
+        let window: Vec<(usize, usize)> = super::visible_runs(cpos, pos.iter().copied(), Some(c.n_swa), None)?;
         let mut ints: Vec<u32> = cpos.iter().map(|&p| u32_bits(p)).collect::<Result<_>>()?;
         let pos_at = ints.len();
         ints.extend(pos.iter().map(|&p| u32_bits(p)).collect::<Result<Vec<_>>>()?);

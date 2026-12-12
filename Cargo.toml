@@ -26,7 +26,7 @@ tensformats = { version = "0.3.2" }
 tensmath = { version = "0.1.1" }
 # tensmath on NVIDIA GPUs (the GPU, the products, the operations on rows), which `kernels::cuda` is built on: only
 # with the feature `cuda`.
-tensmath-cuda = { version = "0.2.3", optional = true }
+tensmath-cuda = { version = "0.2.5", optional = true }
 # GBNF grammars and the JSON-schema converter, re-exported as `grammar`.
 tensgrammar = { version = "0.2.5" }
 # The tokenizers, re-exported as `tokenizer`.

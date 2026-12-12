@@ -75,15 +75,29 @@ extern "C" __global__ void kv_store_quant(const float* src, unsigned char* dst, 
 // rot_k values of Q (rows of qw) rotated in place, and each chunk of K (rot_k values) and V (rot_v) rotated and stored
 // into kd and vd (rows of kvw, as kv_store_quant). A block per chunk, of rot_k threads (rot_k >= rot_v); the rotation is
 // fwht_chunks' (the same operations in the same order: the same bits), the store kv_quant_block's.
+// With rope (chunks of rot_k = the head's whole d), RoPE of Q and K first, as rope_qk computes it (cs from the row's
+// token, n_rot of the head's values in pairs, neox or not), then Q times q_scale where has_q_scale (Gemma 3 and
+// Phi-3's query scale, as `scale`): the same operations as rope_qk, scale, then the rotation, so the same bits, with
+// Q and K read and written once instead of twice. K's RoPE is kept in registers only: the cache is what is read.
 extern "C" __global__ void kv_rotate_store(float* q, const float* k, const float* v, unsigned char* kd, unsigned char* vd,
-                                           u64 rows, u32 qw, u32 kvw, u32 rot_k, u32 rot_v, u32 type_k, u32 type_v) {
+                                           u64 rows, u32 qw, u32 kvw, u32 rot_k, u32 rot_v, u32 type_k, u32 type_v,
+                                           const float* cs, u32 n_rot, u32 neox, u32 rope, float q_scale,
+                                           u32 has_q_scale) {
+    grid_start();
+    // The same operations on the same values as fwht_chunks then kv_quant_block (the same bits), laid out for speed:
+    // the butterflies of span below 32 between the lanes of a warp (each lane its value: the lower one of a pair takes
+    // u + v, the upper u - v, as the shared-memory steps did), the larger ones through shared memory; and each warp's 32
+    // values, which are one block of the cache's, quantised by the warp together (the largest magnitude by a
+    // reduction; for Q4_0 the first of equal ones, as kv_quant_block's scan keeps). Before, every span cost the block a
+    // barrier and four threads quantised the chunk's blocks one value at a time: 89 us a launch for Phi-4-mini's
+    // 497-token prompt, about 7 times what its bytes take.
     __shared__ float s[1024];
     u32 qc = qw / rot_k, kc = kvw / rot_k, vc = kvw / rot_v;
     u32 per_row = qc + kc + vc;
     u64 row = (u64)blockIdx.x / per_row;
     u32 j = (u32)((u64)blockIdx.x % per_row);
     if (row >= rows) return;
-    u32 t = threadIdx.x;
+    u32 t = threadIdx.x, lane = t % 32;
     u32 n, col, which;
     const float* src;
     if (j < qc) {
@@ -94,23 +108,78 @@ extern "C" __global__ void kv_rotate_store(float* q, const float* k, const float
         which = 2, n = rot_v, col = (j - qc - kc) * rot_v, src = v + row * kvw + col;
     }
     float scale = 1.0f / sqrtf((float)n);
-    if (t < n) s[t] = src[t] * scale;
-    for (u32 span = 1; span < n; span *= 2) {
-        __syncthreads();
-        if (t < n && (t & span) == 0) {
-            float a = s[t], b = s[t + span];
-            s[t] = a + b;
-            s[t + span] = a - b;
+    // Lanes past n (V's chunks may be shorter than the block) carry a 0 through the shuffles and are not stored.
+    float x = t < n ? src[t] : 0.0f;
+    if (rope && which != 2) {
+        // Value t's partner in its pair: t ^ 1, or t +- n_rot / 2 (neox, through shared memory); values from n_rot
+        // on are not rotated.
+        u32 pairs = n_rot / 2;
+        float partner;
+        if (neox) {
+            s[t] = x;
+            __syncthreads();
+            partner = t < n_rot ? s[t < pairs ? t + pairs : t - pairs] : 0.0f;
+            __syncthreads();
+        } else {
+            partner = __shfl_xor_sync(0xffffffffu, x, 1);
+        }
+        if (t < n_rot) {
+            u32 p = neox ? (t < pairs ? t : t - pairs) : t / 2;
+            bool first = neox ? t < pairs : (t % 2) == 0;
+            float c = cs[((u64)row * pairs + p) * 2], sn = cs[((u64)row * pairs + p) * 2 + 1];
+            x = first ? x * c - partner * sn : partner * sn + x * c;
         }
     }
-    __syncthreads();
+    if (which == 0 && has_q_scale) x = x * q_scale;
+    x = x * scale;
+    for (u32 span = 1; span < 32 && span < n; span *= 2) {
+        float other = __shfl_xor_sync(0xffffffffu, x, span);
+        x = (t & span) == 0 ? x + other : other - x;
+    }
+    for (u32 span = 32; span < n; span *= 2) {
+        __syncthreads();
+        if (t < n) s[t] = x;
+        __syncthreads();
+        if (t < n) {
+            float other = s[t ^ span];
+            x = (t & span) == 0 ? x + other : other - x;
+        }
+    }
     if (which == 0) {
-        if (t < n) q[row * qw + col + t] = s[t];
+        if (t < n) q[row * qw + col + t] = x;
         return;
     }
+    if (t >= n) return;  // whole warps (n is a multiple of 32)
     u32 type = which == 1 ? type_k : type_v;
-    unsigned char* dst = (which == 1 ? kd : vd) + row * kv_row_bytes(kvw, type);
-    if (t < n / 32) kv_quant_block(s + 32 * t, dst, col / 32 + t, kvw, type);
+    unsigned char* base = (which == 1 ? kd : vd) + row * kv_row_bytes(kvw, type);
+    u32 blk = col / 32 + t / 32;
+    u16* sc = (u16*)base + blk;
+    if (type == 1) {
+        float amax = fabsf(x);
+        for (u32 o = 16; o > 0; o /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        float d = amax / 127.0f;
+        float id = amax != 0.0f ? 127.0f / amax : 0.0f;
+        if (lane == 0) *sc = to_half(d);
+        ((signed char*)(base + kv_scales_bytes(kvw)) + 32 * blk)[lane] = (signed char)rintf(x * id);
+    } else {
+        // The first value of the largest magnitude: (magnitude, lane) by the larger magnitude, then the lower lane.
+        float amax = fabsf(x);
+        u32 at = lane;
+        for (u32 o = 16; o > 0; o /= 2) {
+            float a2 = __shfl_xor_sync(0xffffffffu, amax, o);
+            u32 at2 = __shfl_xor_sync(0xffffffffu, at, o);
+            if (a2 > amax || (a2 == amax && at2 < at)) amax = a2, at = at2;
+        }
+        float mx = __shfl_sync(0xffffffffu, x, at);
+        // kv_quant_block's scan starts from amax 0 and takes a value only if larger: an all-zero block keeps mx 0.
+        if (amax == 0.0f) mx = 0.0f;
+        float d = mx / -8.0f;
+        float id = d != 0.0f ? 1.0f / d : 0.0f;
+        if (lane == 0) *sc = to_half(d);
+        u32 c = min(15u, (u32)(int)(x * id + 8.5f));
+        u32 hi = __shfl_down_sync(0xffffffffu, c, 16);
+        if (lane < 16) (base + kv_scales_bytes(kvw) + 16 * blk)[lane] = (unsigned char)(c | (hi << 4));
+    }
 }
 
 // Value `col` of row `row` of a quantised cache, as float32: d * q.
@@ -124,13 +193,37 @@ static __device__ __forceinline__ float kv_value(const unsigned char* src, u64 r
     return ((float)q - 8.0f) * d;
 }
 
-// The values of `rows` rows of a quantised cache as half precision, a thread per value: what the tensor-core attention of
-// llama.cpp's CUDA backend reads (it converts quantised K and V to F16 first), and the prompt's attention kernels here.
+// Rows first .. rows of a quantised cache as half precision, at their own places of dst: what the tensor-core attention
+// of llama.cpp's CUDA backend reads (it converts quantised K and V to F16 first), and the prompt's attention kernels
+// here. Converting from row 0 each time made a sliding window's layer convert the whole cache for every token:
+// gemma-4-E2B at 14,700 tokens spent 1.5 ms of a generated token's 10 here.
 // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-cuda/fattn-common.cuh launch_fattn: need_f16_K, need_f16_V
-extern "C" __global__ void kv_dequant_half(const unsigned char* src, u16* dst, u64 rows, u32 width, u32 type) {
-    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+// A thread per 8 values (width is whole blocks of 32): one scale, the 8 codes, kv_value's d * q for each, one 16-byte
+// store. A thread per value (a 64-bit division and a 2-byte store each) took 2 to 4% of a long prompt.
+extern "C" __global__ void kv_dequant_half(const unsigned char* src, u16* dst, u64 first, u64 rows, u32 width,
+                                           u32 type) {
+    grid_start();
+    u64 i = first * width + 8 * ((u64)blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= rows * width) return;
-    dst[i] = to_half(kv_value(src, i / width, (u32)(i % width), width, type));
+    u64 row = i / width;
+    u32 col = (u32)(i % width), b = col / 32, j = col % 32;
+    const unsigned char* base = src + row * kv_row_bytes(width, type);
+    float d = from_half(((const u16*)base)[b]);
+    const unsigned char* codes = base + kv_scales_bytes(width);
+    u16 h[8];
+    if (type == 1) {
+        const signed char* c = (const signed char*)codes + col;
+#pragma unroll
+        for (u32 e = 0; e < 8; e++) h[e] = to_half(d * (float)c[e]);
+    } else {
+        // Values 0..15 of a block are its 16 bytes' low nibbles, 16..31 their high ones; 8 values lie in one half.
+        const unsigned char* c = codes + 16 * b + j % 16;
+        u32 shift = j < 16 ? 0u : 4u;
+#pragma unroll
+        for (u32 e = 0; e < 8; e++) h[e] = to_half(((float)((c[e] >> shift) & 15u) - 8.0f) * d);
+    }
+    *(uint4*)(dst + i) = make_uint4(h[0] | ((u32)h[1] << 16), h[2] | ((u32)h[3] << 16), h[4] | ((u32)h[5] << 16),
+                                    h[6] | ((u32)h[7] << 16));
 }
 
 // Model::attention in three steps: the scores, their softmax, and the weighted sum of the values. For prompts
@@ -828,6 +921,7 @@ extern "C" __global__ void __launch_bounds__(128)
 // Model::moe on the GPU, the rows each expert reads: dst row r is src row idx[r], rows of `width`;
 // `count` = rows * width values of dst.
 extern "C" __global__ void gather_rows(const float* src, float* dst, const u32* idx, u32 width, u64 count) {
+    grid_start();
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) dst[i] = src[(u64)idx[i / width] * width + i % width];
 }
@@ -1594,6 +1688,7 @@ static __device__ __forceinline__ u32 order_key(float x) {
 // those of group t, and writes out[b * 256 + t] = the greatest key among them, or 0 where it has none.
 // Blocks of 256 threads, ceil(n / (rows * 256)) of them.
 extern "C" __global__ void top_maxima(const float* x, u32 n, u32* out, u32 rows) {
+    grid_start();
     u32 best = 0;
     for (u32 r = 0; r < rows; r++) {
         u64 i = ((u64)blockIdx.x * rows + r) * 256 + threadIdx.x;
@@ -1605,6 +1700,7 @@ extern "C" __global__ void top_maxima(const float* x, u32 n, u32* out, u32 rows)
 // top_select(maxima, blocks, k, state): one block of 256 threads. state[0] = the k-th greatest (1 <= k <=
 // 256) of the 256 groups' greatest keys, state[1] = 0 (top_collect's count).
 extern "C" __global__ void top_select(const u32* maxima, u32 blocks, u32 k, u32* state) {
+    grid_start();
     __shared__ u32 group[256];
     u32 best = 0;
     for (u32 b = 0; b < blocks; b++) best = max(best, maxima[b * 256 + threadIdx.x]);
@@ -1626,6 +1722,7 @@ extern "C" __global__ void top_select(const u32* maxima, u32 blocks, u32 k, u32*
 // + j] = the bits of x[also[j]] for j < also_count. One thread per logit, and at least also_count threads.
 extern "C" __global__ void top_collect(const float* x, u32 n, u32* state, u32 cap, const u32* also,
                                        u32 also_count) {
+    grid_start();
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < also_count) state[2 + 2 * cap + i] = __float_as_uint(x[also[i]]);
     if (i < n && order_key(x[i]) >= state[0]) {
@@ -1660,7 +1757,8 @@ extern "C" __global__ void top_collect(const float* x, u32 n, u32* state, u32 ca
 //     to 52 us a layer at a context of 600, three times the three kernels').
 // attention_decode_combine(part, out, n_head, d, parts, sinks, has_sinks)
 //     Merges the parts of row x (block x, 32 threads) and finishes it as above: the parts' maximum and their
-//     weights' sum across the warp, the weighted values part by part in order.
+//     weights' sum across the warp, the weighted values part by part in order, DECODE_MAX_D columns at a time
+//     (heads of up to 512, attention_decode_wide_d<D>'s).
 #define DECODE_SPAN 128
 #define DECODE_THREADS 128
 #define DECODE_MAX_D 128
@@ -1770,6 +1868,7 @@ template <u32 D, u32 T>
 static __device__ __forceinline__ void decode_part(const float* q, const void* kc, const void* vc, const u32* range,
                                                    float* part, float* out, u32 n_head, u32 n_head_kv, float scale,
                                                    u32 parts, const float* sinks, u32 has_sinks) {
+    grid_start();
     __shared__ __align__(16) float qs[D];
     __shared__ float es[DECODE_SPAN], red[DECODE_THREADS / 32], sums[8 * DECODE_THREADS];
     const float minus_inf = __int_as_float(0xFF800000);
@@ -1901,8 +2000,9 @@ DECODE_PART(64, 2, _q4_0)
 DECODE_PART(128, 2, _q4_0)
 extern "C" __global__ void attention_decode_combine(const float* part, float* out, u32 n_head, u32 d, u32 parts,
                                                     const float* sinks, u32 has_sinks) {
+    grid_start();
     const float minus_inf = __int_as_float(0xFF800000);
-    u32 x = blockIdx.x, lane = threadIdx.x, per = d / 32, w = d + 2;
+    u32 x = blockIdx.x, lane = threadIdx.x, w = d + 2;
     const float* rows = part + (u64)x * parts * w;
     // The maximum over the parts, lane k reading parts k, k + 32, ... at once (one after another, each part's two
     // reads waited their whole way to memory: 12 us a layer at a context of 4,000, 32 parts).
@@ -1910,39 +2010,49 @@ extern "C" __global__ void attention_decode_combine(const float* part, float* ou
     for (u32 p = lane; p < parts; p += 32) top = fmaxf(top, rows[(u64)p * w]);
 #pragma unroll
     for (u32 o = 16; o > 0; o /= 2) top = fmaxf(top, __shfl_xor_sync(0xFFFFFFFFu, top, o));
-    float total = 0.0f, a[DECODE_MAX_D / 32];
-#pragma unroll
-    for (u32 i = 0; i < DECODE_MAX_D / 32; i++) a[i] = 0.0f;
-    for (u32 p0 = 0; p0 < parts; p0 += 32) {
-        // Lane k: part p0 + k's weight against the maximum, and its share of the sum.
-        u32 p = p0 + lane, n = min(32u, parts - p0);
-        float m = p < parts ? rows[(u64)p * w] : minus_inf;
+    // Lane k: the weights' sum of parts k, k + 32, ..., then across the warp.
+    float total = 0.0f;
+    for (u32 p = lane; p < parts; p += 32) {
+        float m = rows[(u64)p * w];
         float c = m == minus_inf ? 0.0f : expf(m - top);
         if (c != 0.0f) total += rows[(u64)p * w + 1] * c;
-        // The parts' weighted values, eight parts' rows fetched before any is added.
-        for (u32 q0 = 0; q0 < n; q0 += 8) {
-            float v[8][DECODE_MAX_D / 32], cs[8];
-#pragma unroll
-            for (u32 u = 0; u < 8; u++) {
-                u32 q = q0 + u;
-                cs[u] = __shfl_sync(0xFFFFFFFFu, c, q & 31u);
-                if (q >= n) cs[u] = 0.0f;
-#pragma unroll
-                for (u32 i = 0; i < DECODE_MAX_D / 32; i++) {
-                    v[u][i] = (cs[u] != 0.0f && i < per) ? rows[(u64)(p0 + q) * w + 2 + 32 * i + lane] : 0.0f;
-                }
-            }
-#pragma unroll
-            for (u32 u = 0; u < 8; u++) {
-                if (cs[u] == 0.0f) continue;
-#pragma unroll
-                for (u32 i = 0; i < DECODE_MAX_D / 32; i++) a[i] += v[u][i] * cs[u];
-            }
-        }
     }
 #pragma unroll
     for (u32 o = 16; o > 0; o /= 2) total += __shfl_xor_sync(0xFFFFFFFFu, total, o);
-    decode_finish(top, total, a, per, out + (u64)x * d, sinks, has_sinks, x % n_head, lane);
+    // The weighted values DECODE_MAX_D columns at a time (heads of 256 and 512 in two and four rounds).
+    for (u32 c0 = 0; c0 < d; c0 += DECODE_MAX_D) {
+        u32 per = min(DECODE_MAX_D, d - c0) / 32;
+        float a[DECODE_MAX_D / 32];
+#pragma unroll
+        for (u32 i = 0; i < DECODE_MAX_D / 32; i++) a[i] = 0.0f;
+        for (u32 p0 = 0; p0 < parts; p0 += 32) {
+            // Lane k: part p0 + k's weight against the maximum.
+            u32 p = p0 + lane, n = min(32u, parts - p0);
+            float m = p < parts ? rows[(u64)p * w] : minus_inf;
+            float c = m == minus_inf ? 0.0f : expf(m - top);
+            // The parts' weighted values, eight parts' rows fetched before any is added.
+            for (u32 q0 = 0; q0 < n; q0 += 8) {
+                float v[8][DECODE_MAX_D / 32], cs[8];
+#pragma unroll
+                for (u32 u = 0; u < 8; u++) {
+                    u32 q = q0 + u;
+                    cs[u] = __shfl_sync(0xFFFFFFFFu, c, q & 31u);
+                    if (q >= n) cs[u] = 0.0f;
+#pragma unroll
+                    for (u32 i = 0; i < DECODE_MAX_D / 32; i++) {
+                        v[u][i] = (cs[u] != 0.0f && i < per) ? rows[(u64)(p0 + q) * w + 2 + c0 + 32 * i + lane] : 0.0f;
+                    }
+                }
+#pragma unroll
+                for (u32 u = 0; u < 8; u++) {
+                    if (cs[u] == 0.0f) continue;
+#pragma unroll
+                    for (u32 i = 0; i < DECODE_MAX_D / 32; i++) a[i] += v[u][i] * cs[u];
+                }
+            }
+        }
+        decode_finish(top, total, a, per, out + (u64)x * d + c0, sinks, has_sinks, x % n_head, lane);
+    }
 }
 
 // attention_decode_group_d<D>(q, kc, vc, range, part, out, n_head, n_head_kv, d, scale, parts, sinks, has_sinks,
@@ -1957,12 +2067,13 @@ extern "C" __global__ void attention_decode_combine(const float* part, float* ou
 #define GROUP_SPAN 128
 #define GROUP_MOST 8
 // G: the group's size when known at compile time (4: Llama, Mistral and the others with 8 key heads to 32 query
-// heads), else 0 and `group` says. With G the loops over the group's heads stop there; with 0 they run to GROUP_MOST
+// heads; 3: Phi-4-mini, 24 on 8; 2), else 0 and `group` says. With G the loops over the group's heads stop there; with 0 they run to GROUP_MOST
 // with the heads past `group` predicated off, which the card still issues. The same arithmetic either way.
 template <u32 D, u32 T, u32 G>
 static __device__ __forceinline__ void decode_group(const float* q, const void* kc, const void* vc, const u32* range,
                                                     float* part, float* out, u32 n_head, u32 n_head_kv, float scale,
                                                     u32 parts, const float* sinks, u32 has_sinks, u32 group_given) {
+    grid_start();
     constexpr u32 MOST = G != 0 ? G : GROUP_MOST;
     const u32 group = G != 0 ? G : group_given;
     __shared__ __align__(16) float qs[MOST][D];
@@ -2186,6 +2297,16 @@ static __device__ __forceinline__ void decode_group(const float* q, const void* 
         const float* q, const void* kc, const void* vc, const u32* range, float* part, float* out, u32 n_head, \
         u32 n_head_kv, u32 d, float scale, u32 parts, const float* sinks, u32 has_sinks, u32 group) {        \
         decode_group<D, T, 4>(q, kc, vc, range, part, out, n_head, n_head_kv, scale, parts, sinks, has_sinks, group); \
+    }                                                                                                       \
+    extern "C" __global__ void __launch_bounds__(DECODE_THREADS) attention_decode_group3_d##D##SUFFIX(       \
+        const float* q, const void* kc, const void* vc, const u32* range, float* part, float* out, u32 n_head, \
+        u32 n_head_kv, u32 d, float scale, u32 parts, const float* sinks, u32 has_sinks, u32 group) {        \
+        decode_group<D, T, 3>(q, kc, vc, range, part, out, n_head, n_head_kv, scale, parts, sinks, has_sinks, group); \
+    }                                                                                                       \
+    extern "C" __global__ void __launch_bounds__(DECODE_THREADS) attention_decode_group2_d##D##SUFFIX(       \
+        const float* q, const void* kc, const void* vc, const u32* range, float* part, float* out, u32 n_head, \
+        u32 n_head_kv, u32 d, float scale, u32 parts, const float* sinks, u32 has_sinks, u32 group) {        \
+        decode_group<D, T, 2>(q, kc, vc, range, part, out, n_head, n_head_kv, scale, parts, sinks, has_sinks, group); \
     }
 DECODE_GROUP(64, 0, )
 DECODE_GROUP(128, 0, )
@@ -2193,6 +2314,238 @@ DECODE_GROUP(64, 1, _q8_0)
 DECODE_GROUP(128, 1, _q8_0)
 DECODE_GROUP(64, 2, _q4_0)
 DECODE_GROUP(128, 2, _q4_0)
+
+// attention_decode_wide_d<D>(the arguments of attention_decode_group_d<D>)
+//     attention_decode_group_d<D> for heads of 256 and 512 values (gemma-4's sliding and global layers), whose keys do
+//     not fit a thread's registers whole: block (kv + n_head_kv * t, p) as there but `span` keys (32 to GROUP_SPAN:
+//     fewer where the keys are few, so that a short context or a sliding window still makes blocks for every
+//     multiprocessor; with 128 always, gemma-4-E2B after 382 tokens generated 149 tokens a second, 158 before), `group` query heads
+//     (1 to GROUP_MOST) sharing key head kv. Phase 1: a thread per key, its products with the group's queries, the
+//     key read four blocks of 32 values at a time (the four's codes and scales sent before any is used), each value
+//     d * q in float as cache8_values makes it and multiplied by the group's queries from shared memory, laid out
+//     value by value (two 16-byte reads for the eight heads, the same address across the warp). Each head's weights
+//     as attention_decode_group_d<D>. Phase 2: groups of D / 8 threads, 8 values of a key a thread, eight keys' rows
+//     sent before any is added (as decode_values8), so 4 readers for 256 and 2 for 512, each adding to all the
+//     group's sums; readers 1 .. write theirs to shared memory (where the queries were) and reader 0 adds them in
+//     order. Part rows as attention_decode_part_d<D>'s; attention_decode_combine merges them. Before these, a quantised
+//     cache's heads of 256 and 512 were converted to F16 from row 0 for every token and read by the three-step kernels:
+//     gemma-4-E2B generated 49.7 tokens a second after 29,000 tokens, llama.cpp 134.6.
+template <u32 D, u32 T>
+static __device__ __forceinline__ void decode_wide(const float* q, const void* kc, const void* vc, const u32* range,
+                                                   float* part, float* out, u32 n_head, u32 n_head_kv, float scale,
+                                                   u32 parts, const float* sinks, u32 has_sinks, u32 group, u32 span) {
+    grid_start();
+    constexpr u32 MOST = GROUP_MOST, PER_ROW = D / 8, READERS = DECODE_THREADS / PER_ROW;
+    constexpr u32 QS = MOST * D, SUMS = (READERS - 1) * MOST * D, SHARED = QS > SUMS ? QS : SUMS;
+    static_assert(PER_ROW >= 32 && DECODE_THREADS % PER_ROW == 0, "whole warps a reader");
+    // The queries, value c of head g at qt[MOST * c + g]; after phase 1, readers 1 .. sums.
+    __shared__ __align__(16) float qt[SHARED];
+    __shared__ float es[MOST][GROUP_SPAN];
+    __shared__ float tops[MOST], totals[MOST];
+    const float minus_inf = __int_as_float(0xFF800000);
+    u32 kv = blockIdx.x % n_head_kv, t = blockIdx.x / n_head_kv, p = blockIdx.y, tid = threadIdx.x;
+    u32 lane = tid % 32, warp = tid / 32, kvw = n_head_kv * D, h0 = kv * group;
+    u32 lo = range[2 * t], hi = range[2 * t + 1];
+    u32 from = lo + p * span, to = min(hi, from + span), count = to > from ? to - from : 0;
+    for (u32 i = tid; i < MOST * D; i += DECODE_THREADS) {
+        u32 g = i % MOST, c = i / MOST;
+        qt[i] = g < group ? q[((u64)t * n_head + h0 + g) * D + c] * scale : 0.0f;
+    }
+    __syncthreads();
+    // Phase 1: a thread per key.
+    if (tid < count) {
+        float s[MOST];
+#pragma unroll
+        for (u32 g = 0; g < MOST; g++) s[g] = 0.0f;
+        const float4* q4 = (const float4*)qt;
+        if (T != 0) {
+            constexpr u32 NB = D / 32, BYTES = T == 1 ? 32 : 16, PIECES = BYTES / 16;
+            const unsigned char* kbase = (const unsigned char*)kc + (u64)(from + tid) * kv_row_bytes(kvw, T);
+            const u16* kscales = (const u16*)kbase + kv * NB;
+            const uint4* kcodes = (const uint4*)(kbase + kv_scales_bytes(kvw) + (u64)kv * NB * BYTES);
+            for (u32 b0 = 0; b0 < NB; b0 += 4) {
+                uint4 cw[4][PIECES];
+                u16 sc[4];
+#pragma unroll
+                for (u32 u = 0; u < 4; u++) {
+                    sc[u] = kscales[b0 + u];
+#pragma unroll
+                    for (u32 i = 0; i < PIECES; i++) cw[u][i] = kcodes[(b0 + u) * PIECES + i];
+                }
+#pragma unroll
+                for (u32 u = 0; u < 4; u++) {
+                    float d = from_half(sc[u]);
+                    u32 w[4 * PIECES];
+#pragma unroll
+                    for (u32 i = 0; i < PIECES; i++) {
+                        w[4 * i] = cw[u][i].x, w[4 * i + 1] = cw[u][i].y, w[4 * i + 2] = cw[u][i].z, w[4 * i + 3] = cw[u][i].w;
+                    }
+#pragma unroll
+                    for (u32 j = 0; j < 32; j++) {
+                        float v;
+                        if (T == 1) {
+                            v = d * (float)(signed char)((w[j / 4] >> (8 * (j % 4))) & 255u);
+                        } else {
+                            u32 jj = j % 16;
+                            v = ((float)((w[jj / 4] >> (8 * (jj % 4) + (j < 16 ? 0u : 4u))) & 15u) - 8.0f) * d;
+                        }
+                        u32 c = 32 * (b0 + u) + j;
+                        float4 qa = q4[2 * c], qb = q4[2 * c + 1];
+                        s[0] = fmaf(qa.x, v, s[0]), s[1] = fmaf(qa.y, v, s[1]);
+                        s[2] = fmaf(qa.z, v, s[2]), s[3] = fmaf(qa.w, v, s[3]);
+                        s[4] = fmaf(qb.x, v, s[4]), s[5] = fmaf(qb.y, v, s[5]);
+                        s[6] = fmaf(qb.z, v, s[6]), s[7] = fmaf(qb.w, v, s[7]);
+                    }
+                }
+            }
+        } else {
+            const uint4* kj = (const uint4*)((const u16*)kc + (u64)(from + tid) * kvw + (u64)kv * D);
+            for (u32 c0 = 0; c0 < D / 8; c0 += 8) {
+                uint4 h8[8];
+#pragma unroll
+                for (u32 u = 0; u < 8; u++) h8[u] = kj[c0 + u];
+#pragma unroll
+                for (u32 u = 0; u < 8; u++) {
+                    u32 w[4] = {h8[u].x, h8[u].y, h8[u].z, h8[u].w};
+#pragma unroll
+                    for (u32 e = 0; e < 8; e++) {
+                        float v = from_half((u16)(w[e / 2] >> (16 * (e % 2))));
+                        u32 c = 8 * (c0 + u) + e;
+                        float4 qa = q4[2 * c], qb = q4[2 * c + 1];
+                        s[0] = fmaf(qa.x, v, s[0]), s[1] = fmaf(qa.y, v, s[1]);
+                        s[2] = fmaf(qa.z, v, s[2]), s[3] = fmaf(qa.w, v, s[3]);
+                        s[4] = fmaf(qb.x, v, s[4]), s[5] = fmaf(qb.y, v, s[5]);
+                        s[6] = fmaf(qb.z, v, s[6]), s[7] = fmaf(qb.w, v, s[7]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (u32 g = 0; g < MOST; g++) {
+            if (g < group) es[g][tid] = s[g];
+        }
+    }
+    __syncthreads();
+    // Each head's maximum, weights and sum: warp g % warps takes head g's scores.
+    for (u32 g = warp; g < group; g += DECODE_THREADS / 32) {
+        float top = minus_inf;
+        for (u32 k = lane; k < count; k += 32) top = fmaxf(top, es[g][k]);
+        for (u32 o = 16; o > 0; o /= 2) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+        float total = 0.0f;
+        for (u32 k = lane; k < count; k += 32) {
+            float e = expf(es[g][k] - top);
+            es[g][k] = e;
+            total += e;
+        }
+        for (u32 o = 16; o > 0; o /= 2) total += __shfl_xor_sync(0xffffffffu, total, o);
+        if (lane == 0) tops[g] = top, totals[g] = total;
+    }
+    __syncthreads();
+    // Phase 2: reader r takes keys r, r + READERS, ..., eight rows sent before any is added.
+    u32 r = tid / PER_ROW, c8 = tid % PER_ROW;
+    float acc[MOST][8];
+#pragma unroll
+    for (u32 g = 0; g < MOST; g++) {
+#pragma unroll
+        for (u32 j = 0; j < 8; j++) acc[g][j] = 0.0f;
+    }
+    for (u32 k0 = r; k0 < count; k0 += 8 * READERS) {
+        float v8[8][8];
+        if (T != 0) {
+            u32 vcol = kv * D + 8 * c8;
+            Raw8 raw[8];
+#pragma unroll
+            for (u32 u = 0; u < 8; u++) {
+                u32 k = k0 + u * READERS;
+                if (k < count) raw[u] = cache8_load<T>(vc, (u64)from + k, vcol, kvw);
+            }
+#pragma unroll
+            for (u32 u = 0; u < 8; u++) {
+                if (k0 + u * READERS < count) cache8_values<T>(raw[u], vcol, v8[u]);
+            }
+        } else {
+            const u16* base = (const u16*)vc + (u64)from * kvw + (u64)kv * D + 8 * c8;
+            uint4 rv[8];
+#pragma unroll
+            for (u32 u = 0; u < 8; u++) {
+                u32 k = k0 + u * READERS;
+                rv[u] = k < count ? *(const uint4*)(base + (u64)k * kvw) : make_uint4(0, 0, 0, 0);
+            }
+#pragma unroll
+            for (u32 u = 0; u < 8; u++) {
+                u32 w[4] = {rv[u].x, rv[u].y, rv[u].z, rv[u].w};
+#pragma unroll
+                for (u32 j = 0; j < 8; j++) v8[u][j] = from_half((u16)(w[j / 2] >> (16 * (j % 2))));
+            }
+        }
+#pragma unroll
+        for (u32 u = 0; u < 8; u++) {
+            u32 k = k0 + u * READERS;
+            if (k >= count) break;
+#pragma unroll
+            for (u32 g = 0; g < MOST; g++) {
+                if (g < group) {
+                    float e = es[g][k];
+#pragma unroll
+                    for (u32 j = 0; j < 8; j++) acc[g][j] = fmaf(e, v8[u][j], acc[g][j]);
+                }
+            }
+        }
+    }
+    // Readers 1 .. put their sums where the queries were (phase 1 is over: the barrier above); reader 0 adds them
+    // in order and finishes the rows.
+    if (r > 0) {
+#pragma unroll
+        for (u32 g = 0; g < MOST; g++) {
+            if (g < group) {
+#pragma unroll
+                for (u32 j = 0; j < 8; j++) qt[((r - 1) * MOST + g) * D + 8 * c8 + j] = acc[g][j];
+            }
+        }
+    }
+    __syncthreads();
+    if (r == 0) {
+#pragma unroll
+        for (u32 g = 0; g < MOST; g++) {
+            if (g >= group) continue;
+            u32 h = h0 + g, x = t * n_head + h;
+            float top = tops[g], total = totals[g];
+            float keep = 1.0f, l = total;
+            if (parts == 1 && has_sinks) {
+                float sink = sinks[h], t2 = fmaxf(top, sink);
+                keep = top == minus_inf ? 0.0f : expf(top - t2);
+                l = total * keep + expf(sink - t2);
+            }
+            float* row = part + ((u64)x * parts + p) * (D + 2);
+#pragma unroll
+            for (u32 j = 0; j < 8; j++) {
+                u32 cc = 8 * c8 + j;
+                float all = acc[g][j];
+#pragma unroll
+                for (u32 q2 = 1; q2 < READERS; q2++) all += qt[((q2 - 1) * MOST + g) * D + cc];
+                if (parts == 1) {
+                    out[(u64)x * D + cc] = all * keep / l;
+                } else {
+                    row[2 + cc] = all;
+                }
+            }
+            if (parts > 1 && c8 == 0) row[0] = count == 0 ? minus_inf : top, row[1] = total;
+        }
+    }
+}
+#define DECODE_WIDE(D, T, SUFFIX)                                                                           \
+    extern "C" __global__ void __launch_bounds__(DECODE_THREADS) attention_decode_wide_d##D##SUFFIX(         \
+        const float* q, const void* kc, const void* vc, const u32* range, float* part, float* out, u32 n_head, \
+        u32 n_head_kv, u32 d, float scale, u32 parts, const float* sinks, u32 has_sinks, u32 group, u32 span) { \
+        decode_wide<D, T>(q, kc, vc, range, part, out, n_head, n_head_kv, scale, parts, sinks, has_sinks, group, \
+                          span);                                                                            \
+    }
+DECODE_WIDE(256, 0, )
+DECODE_WIDE(512, 0, )
+DECODE_WIDE(256, 1, _q8_0)
+DECODE_WIDE(512, 1, _q8_0)
+DECODE_WIDE(256, 2, _q4_0)
+DECODE_WIDE(512, 2, _q4_0)
 
 // ---- the vision towers (src/vision/qwen3vl.rs, gemma4v.rs): what is not a product or a norm of the pass ----
 //

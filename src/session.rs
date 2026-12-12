@@ -452,13 +452,15 @@ pub const DRAFT_TABLE_MOST: usize = 2;
 pub const DRAFT_TABLE_SHARE: f64 = 0.3;
 
 /// The draft table's settings: [`DRAFT_TABLE_MOST`] and [`DRAFT_TABLE_SHARE`], or `TENSLIB_DRAFT_TABLE_MOST` and
-/// `TENSLIB_DRAFT_TABLE_SHARE` where they are set (for measuring others).
-fn draft_table_settings() -> (usize, f64) {
-    static SETTINGS: std::sync::OnceLock<(usize, f64)> = std::sync::OnceLock::new();
+/// `TENSLIB_DRAFT_TABLE_SHARE` where they are set (for measuring others); and `TENSLIB_DRAFT_TABLE_PRODUCT`, the least
+/// product of a draft's shares (none by default: `DraftTable::propose_chained`).
+fn draft_table_settings() -> (usize, f64, f64) {
+    static SETTINGS: std::sync::OnceLock<(usize, f64, f64)> = std::sync::OnceLock::new();
     *SETTINGS.get_or_init(|| {
         let most = std::env::var("TENSLIB_DRAFT_TABLE_MOST").ok().and_then(|v| v.parse().ok());
         let share = std::env::var("TENSLIB_DRAFT_TABLE_SHARE").ok().and_then(|v| v.parse().ok());
-        (most.unwrap_or(DRAFT_TABLE_MOST), share.unwrap_or(DRAFT_TABLE_SHARE))
+        let product = std::env::var("TENSLIB_DRAFT_TABLE_PRODUCT").ok().and_then(|v| v.parse().ok());
+        (most.unwrap_or(DRAFT_TABLE_MOST), share.unwrap_or(DRAFT_TABLE_SHARE), product.unwrap_or(0.0))
     })
 }
 
@@ -3121,17 +3123,17 @@ impl Session {
             if !found.is_empty() {
                 return Ok(found);
             }
-            let (most, share) = draft_table_settings();
+            let (most, share, product) = draft_table_settings();
             if self.learner_proposes
                 && let Some(learner) = &self.learner
             {
-                let learnt = learner.propose(&context, count.min(most), share);
+                let learnt = learner.propose(&context, count.min(most), share, product);
                 if !learnt.is_empty() {
                     return Ok(learnt);
                 }
             }
             if let Some(table) = &self.draft_table {
-                return Ok(table.propose(&context, count.min(most), share));
+                return Ok(table.propose_chained(&context, count.min(most), share, product));
             }
             return Ok(found);
         };
