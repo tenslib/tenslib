@@ -100,6 +100,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(not(feature = "cuda"))]
         return Err(format!("CHECK_DEVICE={device} needs a build with --features cuda").into());
     }
+    // CHECK_FP4=1: the 4-bit prompt mode (Model::set_fp4_prompts) on top of CHECK_MODE=fast, where the GPU has it.
+    if std::env::var_os("CHECK_FP4").is_some() {
+        let on = model.set_fp4_prompts(true);
+        eprintln!("the 4-bit prompt mode: {}", if on { "on" } else { "not on this GPU" });
+    }
     // CHECK_CACHE=k,v stores the KV cache as those types (`f16`, `q8_0`, `q4_0`, as llama.cpp's cache types), in GPU
     // memory with the whole forward pass there (CHECK_DEVICE) and the fast mode (CHECK_MODE=fast).
     if let Ok(types) = std::env::var("CHECK_CACHE") {

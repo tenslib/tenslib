@@ -120,6 +120,25 @@ fn tiny_llama() -> CanonicalFile {
     file(m, tensors)
 }
 
+/// A feed-forward width of 0 (its matrices then of no rows) is refused when the model loads, not run.
+#[test]
+fn a_feed_forward_width_of_zero_is_refused() {
+    let base = tiny_llama();
+    let mut metadata = base.metadata.clone();
+    metadata.insert("llama.feed_forward_length".into(), TypedValue::U32(0));
+    let tensors: Vec<CanonicalTensor> = base
+        .tensors
+        .iter()
+        .map(|t| match t.name.as_str() {
+            "blk.0.ffn_gate.weight" | "blk.0.ffn_up.weight" => f32_tensor(&t.name, &[0, 16]),
+            "blk.0.ffn_down.weight" => f32_tensor(&t.name, &[16, 0]),
+            _ => t.clone(),
+        })
+        .collect();
+    let Err(refused) = Model::from_canonical(&file(metadata, tensors), 64, None) else { panic!("a width of 0 loaded") };
+    assert!(refused.to_string().contains("dimension of 0"), "{refused}");
+}
+
 /// Tokens outside the vocabulary and more tokens than the cache holds are errors.
 #[test]
 fn out_of_range_tokens_and_a_full_cache_are_errors() {

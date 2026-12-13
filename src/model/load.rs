@@ -2,7 +2,7 @@
 //! architecture reads, with the choices of [`super::traits`], checked against its shape ([`Loader`]).
 
 use super::*;
-use crate::canonical::{CanonicalTensor, TensorData, TypedValue};
+use crate::canonical::{ArrayValue, CanonicalTensor, Metadata, TensorData, TypedValue};
 use crate::model::config::SsmConfig;
 
 impl Model {
@@ -804,7 +804,7 @@ impl Model {
                 None
             }
         };
-        Ok(Model {
+        let mut model = Model {
             rope,
             rope_swa,
             config,
@@ -827,9 +827,75 @@ impl Model {
             #[cfg(feature = "cuda")]
             measured_rates: None,
             precision: Precision::Exact,
+            fp4_prompts: false,
             hadamard_folded: folding.is_some(),
             mtp,
-        })
+        };
+        mark_prec_a4(&mut model, &file.metadata);
+        Ok(model)
+    }
+}
+
+/// The tensors a file marks as not to take 4-bit activations: `general.tensor_extra.name` (strings) and
+/// `general.tensor_extra.prec_a4` (bools) paired by position, false marking a tensor that keeps its products' input at
+/// 8 bits or more (llama.cpp's llama_prec_policy::load, src/llama-model.cpp at a9d9b7e28652, which refuses the file when
+/// they do not pair). The hint matters only to the 4-bit prompt mode, so a file whose pair is malformed loads, with a
+/// note, and none of its matrices takes 4-bit activations.
+fn mark_prec_a4(model: &mut Model, metadata: &Metadata) {
+    let marked = match prec_a4_marked(metadata) {
+        None => return,
+        Some(marked) => marked,
+    };
+    if marked.is_none() {
+        model.config.notes.push(
+            "general.tensor_extra.name and .prec_a4 do not pair (strings and bools of one length): no matrix takes \
+             4-bit activations"
+                .to_string(),
+        );
+    }
+    for m in model.matrices_mut() {
+        if marked.as_ref().is_none_or(|marked| marked.contains(m.name())) {
+            m.set_a4(false);
+        }
+    }
+}
+
+/// [`mark_prec_a4`]'s reading: None without the hint, `Some(None)` for names and values that do not pair, else the
+/// names marked false.
+fn prec_a4_marked(metadata: &Metadata) -> Option<Option<std::collections::HashSet<String>>> {
+    let names = metadata.get("general.tensor_extra.name")?;
+    let values = metadata.get("general.tensor_extra.prec_a4").and_then(TypedValue::as_array);
+    Some(match (names.as_array(), values) {
+        (Some(ArrayValue::String(names)), Some(ArrayValue::Bool(values))) if names.len() == values.len() => {
+            Some(names.iter().zip(values).filter(|(_, allowed)| !**allowed).map(|(n, _)| n.clone()).collect())
+        }
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod prec_a4_tests {
+    use super::*;
+
+    fn metadata(names: ArrayValue, values: Option<ArrayValue>) -> Metadata {
+        let mut m = Metadata::new();
+        m.insert("general.tensor_extra.name".into(), TypedValue::Array(names));
+        if let Some(values) = values {
+            m.insert("general.tensor_extra.prec_a4".into(), TypedValue::Array(values));
+        }
+        m
+    }
+
+    #[test]
+    fn the_tensors_marked_false_keep_eight_bits() {
+        assert_eq!(prec_a4_marked(&Metadata::new()), None);
+        let names = ArrayValue::String(vec!["blk.0.attn_q.weight".into(), "blk.0.ffn_down.weight".into()]);
+        let marked = prec_a4_marked(&metadata(names.clone(), Some(ArrayValue::Bool(vec![true, false]))));
+        assert_eq!(marked, Some(Some(["blk.0.ffn_down.weight".to_string()].into_iter().collect())));
+        // Not a pair: values of another type, of another length, or missing.
+        assert_eq!(prec_a4_marked(&metadata(names.clone(), Some(ArrayValue::U8(vec![1, 0])))), Some(None));
+        assert_eq!(prec_a4_marked(&metadata(names.clone(), Some(ArrayValue::Bool(vec![false])))), Some(None));
+        assert_eq!(prec_a4_marked(&metadata(names, None)), Some(None));
     }
 }
 
@@ -1590,6 +1656,18 @@ impl<'a> Loader<'a> {
                     "{name} is {} and has no {base}.scale, without which it cannot be used: convert the model \
                      again",
                     tensor.dtype.name()
+                ),
+            });
+        }
+        // A matrix with a dimension of 0 is never a model's: the file's sizes (a `feed_forward_length` of 0, say) would
+        // make one, and the products would then divide their work into pieces of nothing.
+        if shape.contains(&0) || tensor.shape.contains(&0) {
+            return Err(Error::Malformed {
+                path: self.path.to_path_buf(),
+                format: "gguf",
+                detail: format!(
+                    "{name} would have a dimension of 0 (shape {:?}, the file's sizes giving {shape:?})",
+                    tensor.shape
                 ),
             });
         }

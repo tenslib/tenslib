@@ -102,6 +102,8 @@ struct ReadmeDoctests;
 pub mod draft_table;
 pub mod embedding;
 pub mod encoder;
+#[cfg(feature = "hub")]
+pub mod hub;
 // The arithmetic and the GPU kernels the models run on: the library's machinery, not an interface. Thread settings
 // are in `threads`.
 #[doc(hidden)]

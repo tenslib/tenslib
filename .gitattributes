@@ -1,0 +1,5 @@
+# The CUDA sources and the PTX made from them are hashed byte for byte (each .ptx names its source's SHA-256, which a
+# test checks): they keep LF line ends in every checkout, Windows' included, where git would otherwise write CRLF.
+*.cu text eol=lf
+*.cuh text eol=lf
+*.ptx text eol=lf

@@ -559,6 +559,8 @@ pub struct Model {
     measured_rates: Option<crate::plan::Rates>,
     /// Exact or fast products ([`Precision`]).
     precision: Precision,
+    /// The 4-bit prompt mode ([`Model::set_fp4_prompts`]).
+    fp4_prompts: bool,
     /// Hadamard-folded weights (stored with a Hadamard rotation folded in), which are computed on the CPU only.
     hadamard_folded: bool,
     /// The file's MTP (multi-token prediction) block, ready to draft with, until a session takes it
@@ -569,6 +571,10 @@ pub struct Model {
 /// How a model's matrix products are computed: [`kernels::Precision`], set for every matrix by
 /// [`Model::set_precision`].
 pub use crate::kernels::Precision;
+
+/// The fewest tokens of a call whose NVFP4 and MXFP4 products the 4-bit prompt mode takes ([`Model::set_fp4_prompts`]): more
+/// than a draft check holds, so that generation and drafts keep the fast mode's 8 bits.
+pub const FP4_FROM_TOKENS: usize = 32;
 
 /// What a forward pass starts from: one row for each new place in the sequence.
 #[derive(Debug, Clone, Copy)]
@@ -759,6 +765,39 @@ impl Model {
     /// Exact or fast products.
     pub fn precision(&self) -> Precision {
         self.precision
+    }
+
+    /// The 4-bit prompt mode, a precision of its own on top of the fast mode: in the fast mode, on a GPU of compute
+    /// capability 12.x (RTX 50 series), the products of NVFP4 and MXFP4 weights in a call of at least
+    /// [`FP4_FROM_TOKENS`] tokens (reading a prompt; generation and the checks of drafts are shorter) pack their
+    /// activations to the weights' format and run on the 4-bit tensor cores (tensmath-cuda's `fp4`), about three
+    /// (NVFP4) or two (MXFP4) times as fast as the 8-bit ones; the experts of a mixture too, where the GPU holds them.
+    /// Tensors the file marks `prec_a4` false keep 8 bits. Every other product is the fast mode's. Its results are not
+    /// the same bits on other hardware or code, and are further from the exact products than the fast mode's; it is
+    /// off until this asks for it. Returns whether it applies: false on any other GPU, or without the `cuda` feature
+    /// (nothing changes then).
+    pub fn set_fp4_prompts(&mut self, on: bool) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            let has = self.gpu_forward.as_ref().is_some_and(|g| g.gpu().has_fp4());
+            self.fp4_prompts = on && has;
+            self.fp4_prompts
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = on;
+            false
+        }
+    }
+
+    /// Whether any of the model's matrices is stored as `dtype`.
+    pub(crate) fn has_matrices_of(&mut self, dtype: tensmath::DTypeId) -> bool {
+        self.matrices_mut().iter().any(|m| m.dtype() == dtype)
+    }
+
+    /// Whether the 4-bit prompt mode is on ([`Model::set_fp4_prompts`]).
+    pub fn fp4_prompts(&self) -> bool {
+        self.fp4_prompts
     }
 
     /// The number of layer visits whose input a drafter can ask this model for (`KvCache::keep_features`), which is

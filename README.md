@@ -37,7 +37,7 @@ be used on its own. tenslib re-exports them under short module names (`tenslib::
 
 ```toml
 [dependencies]
-tenslib = { version = "0.139", features = ["cuda"] }
+tenslib = { version = "0.1", features = ["cuda"] }
 ```
 
 ```rust no_run
@@ -200,7 +200,7 @@ video.
 |---|---|---|
 | arithmetic | every product and sum in float32, in one defined order, with the weights decoded exactly | before each product with quantised weights the activations are rounded to 8-bit integers in blocks of 32 or 256 values and multiplied as integers; with BF16 weights they are rounded to bfloat16; on the GPU, a prompt's attention rounds to f16, and Qwen 3.5's prompts use a chunked delta rule on RTX 30 series and later cards ([docs/modes.md](docs/modes.md) lists them all) |
 | the same reply on every device (with the same seed) | yes, bit for bit | each device repeats its own results, but the CPU's and the GPU's can differ |
-| speed (a mid-range RTX 50 series GPU (16 GB) and an 8-core 10th-generation Intel desktop CPU) | the reference the fast mode is measured against | on the GPU, generation 12% faster than exact (-1% to 39%) and prompts 4.4 times as fast (1.0 to 8.7), median of 25 models; on the CPU, generation 1% faster (-2% to 13%) and prompts 1.7 times as fast (0.9 to 2.3), median of 8 |
+| speed (a mid-range RTX 50 series GPU (16 GB) and an 8-core 10th-generation Intel desktop CPU) | the reference the fast mode is measured against | on the GPU, generation 12% faster than exact (-1% to 63%) and prompts 4.4 times as fast (1.0 to 8.7), median of 26 models; on the CPU, generation 1% faster (-2% to 13%) and prompts 1.7 times as fast (0.9 to 2.3), median of 8 |
 <!-- speed:end -->
 
 Logits in the fast mode differ from the exact mode's by about 0.2 to 1.2 on most models, so greedy text can part
@@ -211,6 +211,7 @@ where two tokens are nearly tied. [docs/modes.md](docs/modes.md) has the details
 ```bash
 cargo build --release                     # CPU only
 cargo build --release --features cuda     # with NVIDIA GPU support (needs no CUDA toolkit)
+cargo build --release --features hub      # with downloads from the Hugging Face Hub (tenslib::hub)
 ```
 
 It needs Rust 1.99 or later. The GPU needs an RTX 20 series card or later and a driver from 525.60 or later
@@ -222,6 +223,11 @@ tenslib reads GGUF files, safetensors and Hugging Face model directories as thei
 directory runs straight from its `config.json` and weights, with no conversion step and nothing written to disk.
 Its tokenizer, chat template, sampling defaults and pictures are the model's own. Each architecture is checked
 against reference implementations on real model files. NOTICE.md credits the work this library builds on.
+
+With the `hub` feature, `tenslib::hub` downloads a model by its repository name (`Qwen/Qwen3-0.6B-GGUF:Q8_0`: the
+GGUF file of that quantization, every part of a split one, or a whole model directory) into the Hugging Face cache,
+in the layout huggingface_hub writes, so the two share their downloads; each file is checked against the identity
+the Hub gives, and a model already in the cache opens without the network.
 
 ## Alternatives
 
