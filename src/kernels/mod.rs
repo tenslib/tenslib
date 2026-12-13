@@ -131,6 +131,9 @@ pub struct Matrix {
     input: Option<hadamard::InputTransform>,
     /// A latent token embedding's transform, applied to every row [`rows`] looks up ([`Matrix::with_latent_rows`]).
     latent: Option<std::sync::Arc<hadamard::Hadamard>>,
+    /// Whether products with these weights may take 4-bit activations (the 4-bit prompt mode); false where the
+    /// file's `general.tensor_extra.prec_a4` marks the tensor so ([`Matrix::set_a4`]).
+    a4: bool,
 }
 
 impl Matrix {
@@ -156,7 +159,19 @@ impl Matrix {
             precision: Precision::Exact,
             input: None,
             latent: None,
+            a4: true,
         }
+    }
+
+    /// Allows or forbids 4-bit activations for products with these weights (the file's
+    /// `general.tensor_extra.prec_a4`); allowed until this says otherwise.
+    pub fn set_a4(&mut self, allowed: bool) {
+        self.a4 = allowed;
+    }
+
+    /// Whether products with these weights may take 4-bit activations ([`Matrix::set_a4`]).
+    pub fn a4(&self) -> bool {
+        self.a4
     }
 
     /// The same weights, Hadamard-folded: every product's input goes through `transform` first.
@@ -400,6 +415,11 @@ impl Matrix {
             return crate::kernels::cuda::device_id(gpu.ordinal());
         }
         tensmem::DeviceId::CPU
+    }
+
+    /// The weights' stored format.
+    pub fn dtype(&self) -> DTypeId {
+        self.dtype
     }
 
     /// Number of rows (`out`).

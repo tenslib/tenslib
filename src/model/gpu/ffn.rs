@@ -31,8 +31,12 @@ impl Model {
         embd: usize,
     ) -> Result<()> {
         let (wd, bd, affine, sd) = down;
+        // Not for a down projection the 4-bit prompt mode takes, which packs the gated values itself.
+        let fp4 = self.fp4_prompts && m >= crate::model::FP4_FROM_TOKENS;
         let fused = match (gelu, wd.gpu.as_deref()) {
-            (None, Some(w)) if self.precision == crate::model::Precision::Fast => {
+            (None, Some(w))
+                if self.precision == crate::model::Precision::Fast && !(fp4 && gpu.fp4_covers(w) && wd.matrix.a4()) =>
+            {
                 Gpu::products_fast_cover(&[(w, 0, embd)], m)
             }
             _ => None,
@@ -476,6 +480,8 @@ impl Model {
         // matrix: each value is that of the expert-by-expert loop below (the same definition per row and
         // token), with three launches per block in place of a few per expert.
         let fast = self.precision == crate::model::Precision::Fast;
+        // The 4-bit prompt mode (`Model::set_fp4_prompts`), for calls of many tokens.
+        let fp4 = fast && self.fp4_prompts && n >= crate::model::FP4_FROM_TOKENS;
         // Streamed experts always take the grouped products (their slices are copied for them).
         let grouped = streamed || {
             let matrices = [gate.map(weights), Some(weights(up)), Some(weights(down))];
@@ -486,7 +492,7 @@ impl Model {
         {
             let (mut g_buf, mut u_buf, mut outs) =
                 (gpu.scratch(total * ff)?, gpu.scratch(total * ff)?, gpu.scratch(total * embd)?);
-            let mut x = MoeInput::new(hx.buffer(), total, embd, fast);
+            let mut x = MoeInput::new(hx.buffer(), total, embd, fast, fp4);
             let table = table_gpu.buffer();
             let (n_e, gs, us) = (n_expert, extra.gate_scales.as_ref(), extra.up_scales.as_ref());
             if streamed {
@@ -520,18 +526,88 @@ impl Model {
                     }
                     let t = upload_runs(&r)?;
                     if fused {
-                        x.product(gpu, &u_w, n_s, 2 * ff, 0, ff, &r, t.buffer(), 0, g_buf.buffer_mut(), None, true)?;
-                        x.product(gpu, &u_w, n_s, 2 * ff, ff, ff, &r, t.buffer(), 0, u_buf.buffer_mut(), None, true)?;
+                        x.product(
+                            gpu,
+                            &u_w,
+                            up.w.a4(),
+                            n_s,
+                            2 * ff,
+                            0,
+                            ff,
+                            &r,
+                            t.buffer(),
+                            0,
+                            g_buf.buffer_mut(),
+                            None,
+                            true,
+                        )?;
+                        x.product(
+                            gpu,
+                            &u_w,
+                            up.w.a4(),
+                            n_s,
+                            2 * ff,
+                            ff,
+                            ff,
+                            &r,
+                            t.buffer(),
+                            0,
+                            u_buf.buffer_mut(),
+                            None,
+                            true,
+                        )?;
                     } else if let Some(g_w) = g_w.as_deref() {
-                        x.product(gpu, g_w, n_s, ff, 0, ff, &r, t.buffer(), 0, g_buf.buffer_mut(), None, true)?;
-                        x.product(gpu, &u_w, n_s, ff, 0, ff, &r, t.buffer(), 0, u_buf.buffer_mut(), None, true)?;
+                        x.product(
+                            gpu,
+                            g_w,
+                            gate.is_some_and(|g| g.w.a4()),
+                            n_s,
+                            ff,
+                            0,
+                            ff,
+                            &r,
+                            t.buffer(),
+                            0,
+                            g_buf.buffer_mut(),
+                            None,
+                            true,
+                        )?;
+                        x.product(
+                            gpu,
+                            &u_w,
+                            up.w.a4(),
+                            n_s,
+                            ff,
+                            0,
+                            ff,
+                            &r,
+                            t.buffer(),
+                            0,
+                            u_buf.buffer_mut(),
+                            None,
+                            true,
+                        )?;
                     } else {
                         // Experts without a gate (nemotron_h_moe): up alone, where the activation reads it.
-                        x.product(gpu, &u_w, n_s, ff, 0, ff, &r, t.buffer(), 0, g_buf.buffer_mut(), None, true)?;
+                        x.product(
+                            gpu,
+                            &u_w,
+                            up.w.a4(),
+                            n_s,
+                            ff,
+                            0,
+                            ff,
+                            &r,
+                            t.buffer(),
+                            0,
+                            g_buf.buffer_mut(),
+                            None,
+                            true,
+                        )?;
                     }
                 }
                 self.expert_gate(gpu, g_buf.buffer_mut(), u_buf.buffer(), total * ff, gelu_k)?;
-                let mut a = MoeInput::new(g_buf.buffer(), total, ff, fast);
+                let mut a = MoeInput::new(g_buf.buffer(), total, ff, fast, fp4);
                 for s in 0..count {
                     let n_s = per.min(n_expert - s * per);
                     let r = slice_runs(s);
@@ -540,7 +616,21 @@ impl Model {
                         continue;
                     }
                     let t = upload_runs(&r)?;
-                    a.product(gpu, &d_w, n_s, embd, 0, embd, &r, t.buffer(), 0, outs.buffer_mut(), None, false)?;
+                    a.product(
+                        gpu,
+                        &d_w,
+                        down.w.a4(),
+                        n_s,
+                        embd,
+                        0,
+                        embd,
+                        &r,
+                        t.buffer(),
+                        0,
+                        outs.buffer_mut(),
+                        None,
+                        false,
+                    )?;
                 }
                 return gpu.moe_combine(o, outs.buffer(), table, rows_at, weights_at, n, k, embd, None);
             }
@@ -555,16 +645,45 @@ impl Model {
                 fn bias(b: &Option<GpuVec>) -> &GpuVec {
                     b.as_ref().expect("gpt-oss's experts have every bias")
                 }
-                x.product(gpu, g, n_e, ff, 0, ff, &runs, table, runs_at, g_buf.buffer_mut(), None, false)?;
-                x.product(gpu, weights(up), n_e, ff, 0, ff, &runs, table, runs_at, u_buf.buffer_mut(), None, false)?;
+                x.product(
+                    gpu,
+                    g,
+                    gate.is_some_and(|g| g.w.a4()),
+                    n_e,
+                    ff,
+                    0,
+                    ff,
+                    &runs,
+                    table,
+                    runs_at,
+                    g_buf.buffer_mut(),
+                    None,
+                    false,
+                )?;
+                x.product(
+                    gpu,
+                    weights(up),
+                    up.w.a4(),
+                    n_e,
+                    ff,
+                    0,
+                    ff,
+                    &runs,
+                    table,
+                    runs_at,
+                    u_buf.buffer_mut(),
+                    None,
+                    false,
+                )?;
                 // The gate and up biases in the activation, the down bias in the sum: the same values as adding
                 // each in a pass of its own, which took 7% of a 4,000-token prompt.
                 let (gb, ub) = (bias(&extra.gate_bias), bias(&extra.up_bias));
                 gpu.swiglu_oai(g_buf.buffer_mut(), u_buf.buffer(), total * ff, Some((ids.buffer(), gb, ub, ff)))?;
-                let mut a = MoeInput::new(g_buf.buffer(), total, ff, fast);
+                let mut a = MoeInput::new(g_buf.buffer(), total, ff, fast, fp4);
                 a.product(
                     gpu,
                     weights(down),
+                    down.w.a4(),
                     n_e,
                     embd,
                     0,
@@ -581,19 +700,103 @@ impl Model {
             }
             if fused {
                 // gate and up rows of each expert in one tensor: gate first, then up, both with up's scale.
-                x.product(gpu, weights(up), n_e, 2 * ff, 0, ff, &runs, table, runs_at, g_buf.buffer_mut(), us, true)?;
-                x.product(gpu, weights(up), n_e, 2 * ff, ff, ff, &runs, table, runs_at, u_buf.buffer_mut(), us, true)?;
+                x.product(
+                    gpu,
+                    weights(up),
+                    up.w.a4(),
+                    n_e,
+                    2 * ff,
+                    0,
+                    ff,
+                    &runs,
+                    table,
+                    runs_at,
+                    g_buf.buffer_mut(),
+                    us,
+                    true,
+                )?;
+                x.product(
+                    gpu,
+                    weights(up),
+                    up.w.a4(),
+                    n_e,
+                    2 * ff,
+                    ff,
+                    ff,
+                    &runs,
+                    table,
+                    runs_at,
+                    u_buf.buffer_mut(),
+                    us,
+                    true,
+                )?;
             } else if let Some(g) = gate {
-                x.product(gpu, weights(g), n_e, ff, 0, ff, &runs, table, runs_at, g_buf.buffer_mut(), gs, true)?;
-                x.product(gpu, weights(up), n_e, ff, 0, ff, &runs, table, runs_at, u_buf.buffer_mut(), us, true)?;
+                x.product(
+                    gpu,
+                    weights(g),
+                    gate.is_some_and(|g| g.w.a4()),
+                    n_e,
+                    ff,
+                    0,
+                    ff,
+                    &runs,
+                    table,
+                    runs_at,
+                    g_buf.buffer_mut(),
+                    gs,
+                    true,
+                )?;
+                x.product(
+                    gpu,
+                    weights(up),
+                    up.w.a4(),
+                    n_e,
+                    ff,
+                    0,
+                    ff,
+                    &runs,
+                    table,
+                    runs_at,
+                    u_buf.buffer_mut(),
+                    us,
+                    true,
+                )?;
             } else {
                 // Experts without a gate (nemotron_h_moe): up alone, where the activation reads it.
-                x.product(gpu, weights(up), n_e, ff, 0, ff, &runs, table, runs_at, g_buf.buffer_mut(), us, true)?;
+                x.product(
+                    gpu,
+                    weights(up),
+                    up.w.a4(),
+                    n_e,
+                    ff,
+                    0,
+                    ff,
+                    &runs,
+                    table,
+                    runs_at,
+                    g_buf.buffer_mut(),
+                    us,
+                    true,
+                )?;
             }
             self.expert_gate(gpu, g_buf.buffer_mut(), u_buf.buffer(), total * ff, gelu_k)?;
             // down, with no affine step: the down scale comes in the sum (`moe_combine`).
-            let mut a = MoeInput::new(g_buf.buffer(), total, ff, fast);
-            a.product(gpu, weights(down), n_e, embd, 0, embd, &runs, table, runs_at, outs.buffer_mut(), None, false)?;
+            let mut a = MoeInput::new(g_buf.buffer(), total, ff, fast, fp4);
+            a.product(
+                gpu,
+                weights(down),
+                down.w.a4(),
+                n_e,
+                embd,
+                0,
+                embd,
+                &runs,
+                table,
+                runs_at,
+                outs.buffer_mut(),
+                None,
+                false,
+            )?;
             return gpu.moe_combine(o, outs.buffer(), table, rows_at, weights_at, n, k, embd, None);
         }
         assert!(!biased, "gpt-oss's experts take the grouped products above");

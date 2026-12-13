@@ -1,14 +1,32 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
 The full library, after the early releases: the models themselves (many families, dense and mixtures of experts,
 from GGUF files and Hugging Face directories), on the CPU and NVIDIA GPUs, in a fast mode and an exact mode that gives
 the same bits on every device; chat sessions with sampling, tool calls and constrained output; pictures, embeddings
 and reranking; speculative decoding. The modules of the early releases keep their names.
 
+- Downloads from the Hugging Face Hub (`hub`, the `hub` feature): a repository name resolved to its GGUF file or
+  model directory, fetched into the Hugging Face cache shared with huggingface_hub (resumed, checked against the
+  Hub's identity of each file), a cached copy found without the network. Moved here from tensrun, so that programs
+  and the Python and Node bindings share it.
+
+- A model whose sizes would make a weight matrix with a dimension of 0 (a `feed_forward_length` of 0, say) is refused
+  when it loads; it loaded, and failed when run.
+- `hub::Hub::stop_when`: a flag that stops a download (between files, and after each mebibyte), keeping what arrived
+  to be resumed; `hub::Error::Stopped`.
+
 Speed and memory, among the rest:
 
+- A 4-bit prompt mode (`Model::set_fp4_prompts`, `SessionOptions::fp4_prompts`) on top of the fast mode: on an RTX
+  50 series GPU, the products of NVFP4 and MXFP4 weights in calls of at least 32 tokens (reading a prompt), the
+  experts of a mixture included, pack their activations to the weights' format and run on the 4-bit tensor cores;
+  generation and draft checks keep 8 bits. On an RTX 5060 Ti, Llama-3.1-8B NVFP4 prompts 2,377 -> 6,099 tokens/s
+  and gpt-oss-20b (MXFP4 experts) 4,842 -> 6,256. A reply after a prompt read so moves the next-token distribution
+  from the exact one by a KL divergence of 0.0015 on the 8B (0.0002 for the fast mode) and 0.051 on gpt-oss (0.036
+  for the fast mode). Off unless asked for. Tensors a file marks with `general.tensor_extra.prec_a4` false keep 8
+  bits (`Matrix::a4`).
 - Draft tables (`draft_table`): a model's most frequent next token after a few tokens, learnt from its own replies,
   proposed where prompt lookup has nothing and checked by the model, so the reply is its own. Read from the model
   file's metadata, a `.tdt` file beside it or a file named in `SessionOptions::draft_table`; a table for another

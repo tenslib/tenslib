@@ -14,6 +14,10 @@ pub(super) struct FastInput<'a> {
     pub(super) n: usize,
     /// The fast mode.
     pub(super) on: bool,
+    /// The 4-bit prompt mode applies to this input's NVFP4 and MXFP4 products (`Model::set_fp4_prompts`), and its
+    /// packings, each made once.
+    pub(super) fp4: bool,
+    pub(super) fp4_packed: Vec<tensmath_cuda::PackedFp4>,
     pub(super) q8_0: Option<kernels::cuda::Packed>,
     pub(super) q8k: Option<kernels::cuda::Packed>,
     /// The input as the fast mode's exact products read it for some formats (rounded to bfloat16 for BF16
@@ -30,12 +34,15 @@ pub(super) struct FastInput<'a> {
 impl<'a> FastInput<'a> {
     pub(super) fn new(model: &Model, x: &'a tensmath_cuda::GpuBuffer, at: usize, cols: usize, n: usize) -> Self {
         let on = model.precision == crate::model::Precision::Fast;
+        let fp4 = on && model.fp4_prompts && n >= crate::model::FP4_FROM_TOKENS;
         FastInput {
             x,
             at,
             cols,
             n,
             on,
+            fp4,
+            fp4_packed: Vec::new(),
             q8_0: None,
             q8k: None,
             rewritten: Vec::new(),
@@ -69,8 +76,12 @@ impl<'a> FastInput<'a> {
     /// launches of parts of a matrix keep the GPU less busy than one of the whole (Phi-3.5, one token: 3%
     /// slower in parts).
     pub(super) fn lays_out(&self, gpu: &Gpu, w: &Weights) -> bool {
+        let a4 = w.matrix.a4();
         // Products the CPU computes come back through working memory and `finish`.
         let Some(w) = w.gpu.as_deref() else { return false };
+        if self.fp4 && gpu.fp4_covers(w) && a4 {
+            return true;
+        }
         if self.on && Gpu::products_fast_cover(&[(w, 0, 0)], self.n).is_some() {
             return self.n >= kernels::cuda::FAST_TOKENS;
         }
@@ -87,6 +98,15 @@ impl<'a> FastInput<'a> {
             self.rewritten.push((rewrite, made));
         }
         Ok(self.rewritten.iter().find(|(r, _)| *r == rewrite).expect("made above").1.buffer())
+    }
+
+    /// The input packed for the 4-bit products of `dtype` weights, packed now if it was not yet.
+    pub(super) fn fp4_packed(&mut self, gpu: &Gpu, dtype: tensmath::DTypeId) -> Result<&tensmath_cuda::PackedFp4> {
+        if !self.fp4_packed.iter().any(|p| p.dtype() == dtype) {
+            let packed = gpu.pack_fp4(self.x, self.at, self.n, self.cols, dtype)?;
+            self.fp4_packed.push(packed);
+        }
+        Ok(self.fp4_packed.iter().find(|p| p.dtype() == dtype).expect("packed above"))
     }
 
     /// The input rounded to bfloat16 as 16 bits, made now if it was not yet.
@@ -136,11 +156,17 @@ pub(super) fn product_into(
     affine: bool,
     scale: f32,
 ) -> Result<()> {
+    let a4 = w.matrix.a4();
     let Some(w) = w.gpu.as_deref() else {
         return product_on_cpu_into(gpu, input, w.matrix, first, rows, dst, dst_at, stride, bias, affine, scale);
     };
     let (n, cols) = (input.n, input.cols);
     let laid = kernels::cuda::Laid { at: dst_at, stride, bias, affine, scale };
+    // The 4-bit prompt mode's products (`Model::set_fp4_prompts`): NVFP4 weights, the input packed to NVFP4.
+    if input.fp4 && gpu.fp4_covers(w) && a4 {
+        let packed = input.fp4_packed(gpu, w.dtype())?;
+        return Ok(gpu.product_fp4_laid(w, first, rows, packed, dst, laid)?);
+    }
     let part = [(w, first, rows)];
     if input.on
         && let Some(packing) = Gpu::products_fast_cover(&part, n)
@@ -232,13 +258,17 @@ pub(super) fn products_one_merged(
 
 /// The input of a product of all experts ([`Model::experts_on_gpu`] for many tokens), `rows` rows of `cols`
 /// values, and the forms the fast mode makes of it once each: packed (as Q8_0 or Q8_K) for the formats
-/// it packs, rounded to bfloat16 for BF16 weights. In the exact mode, and for weights the fast mode does not
-/// pack (F32, F16), the products read it as it is.
+/// it packs, rounded to bfloat16 for BF16 weights, and in the 4-bit prompt mode packed to the 4-bit format of
+/// NVFP4 or MXFP4 experts. In the exact mode, and for weights the fast mode does not pack (F32, F16), the
+/// products read it as it is.
 pub(super) struct MoeInput<'a> {
     pub(super) x: &'a tensmath_cuda::GpuBuffer,
     pub(super) rows: usize,
     pub(super) cols: usize,
     pub(super) fast: bool,
+    /// The 4-bit prompt mode applies to this input's products of NVFP4 and MXFP4 experts allowed it.
+    pub(super) fp4: bool,
+    pub(super) fp4_packed: Vec<tensmath_cuda::PackedFp4>,
     pub(super) q8_0: Option<kernels::cuda::Packed>,
     pub(super) q8k: Option<kernels::cuda::Packed>,
     /// The input rewritten for the fast mode's exact products ([`GpuWeights::fast_rewrite`]), each made once.
@@ -246,17 +276,19 @@ pub(super) struct MoeInput<'a> {
 }
 
 impl<'a> MoeInput<'a> {
-    pub(super) fn new(x: &'a tensmath_cuda::GpuBuffer, rows: usize, cols: usize, fast: bool) -> Self {
-        MoeInput { x, rows, cols, fast, q8_0: None, q8k: None, rewritten: Vec::new() }
+    pub(super) fn new(x: &'a tensmath_cuda::GpuBuffer, rows: usize, cols: usize, fast: bool, fp4: bool) -> Self {
+        MoeInput { x, rows, cols, fast, fp4, fp4_packed: Vec::new(), q8_0: None, q8k: None, rewritten: Vec::new() }
     }
 
-    /// The products of `w`'s experts with this input, run by run ([`Gpu::products_moe_fast`] on the packed
-    /// input in the fast mode where `w` is packed, [`Gpu::products_moe_exact`] otherwise).
+    /// The products of `w`'s experts with this input, run by run: [`Gpu::products_moe_fp4`] in the 4-bit prompt
+    /// mode for weights it covers that allow it (`a4`, the tensor's `prec_a4`), [`Gpu::products_moe_fast`] on the
+    /// packed input in the fast mode where `w` is packed, [`Gpu::products_moe_exact`] otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn product(
         &mut self,
         gpu: &Gpu,
         w: &kernels::cuda::GpuWeights,
+        a4: bool,
         n_expert: usize,
         expert_rows: usize,
         row_offset: usize,
@@ -269,6 +301,29 @@ impl<'a> MoeInput<'a> {
         affine: bool,
     ) -> Result<()> {
         let ld = rows;
+        if self.fp4 && a4 && gpu.fp4_covers(w) {
+            let dtype = w.dtype();
+            if !self.fp4_packed.iter().any(|p| p.dtype() == dtype) {
+                let packed = gpu.pack_fp4(self.x, 0, self.rows, self.cols, dtype)?;
+                self.fp4_packed.push(packed);
+            }
+            let packed = self.fp4_packed.iter().find(|p| p.dtype() == dtype).expect("packed above");
+            return Ok(gpu.products_moe_fp4(
+                w,
+                n_expert,
+                expert_rows,
+                row_offset,
+                rows,
+                runs,
+                table,
+                runs_at,
+                packed,
+                dst,
+                ld,
+                scales,
+                affine,
+            )?);
+        }
         if self.fast
             && let Some(packing) = w.fast_packing()
         {

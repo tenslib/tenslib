@@ -863,8 +863,12 @@ impl Model {
         let (cw, di, hv) = c.ssm.map_or((0, 0, 0), |s| (s.conv_width(), s.d_inner, s.n_v_heads));
         let per_width = if per_embd.is_none() { 0 } else { c.n_layer * pl };
         // The dense feed-forwards' tokens at a time (`Model::gpu_prompt_plan`), which size their buffers; they do
-        // not use `by`.
-        let ffn_n = self.ffn_tokens_within(n, start + n).unwrap_or(n.min(128)).min(n);
+        // not use `by`. Where even 128 do not fit the working memory, the dense ones take 128 at a time all the
+        // same (they take as many as `gt` holds); any other feed-forward that writes `gt` (Phi's joint gate and
+        // up) takes all `n` at once, so its buffers hold `n`: with 128, an exact call of 1,100 tokens of
+        // Phi-4-mini (its scores counted, no flash attention) wrote past them. Sessions plan calls that fit.
+        let fallback = if self.dense_feed_forwards() { n.min(128) } else { n };
+        let ffn_n = self.ffn_tokens_within(n, start + n).unwrap_or(fallback).min(n);
         let ffn_by = if self.dense_feed_forwards() { 0 } else { 2 * ff };
         let widest = [gated_rows + 2 * kvw, ffn_by, embd, cw + di + 2 * hv, 3 * c.l_cache.min(1) * embd, per_width]
             .into_iter()

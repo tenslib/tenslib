@@ -117,6 +117,10 @@ pub struct SessionOptions {
     /// 8-bit blocks before each product with quantised weights; the exact mode gives the same bits on every device
     /// and however the model is split between them, with prompts several times slower on a GPU.
     pub precision: crate::model::Precision,
+    /// The 4-bit prompt mode on top of the fast mode ([`crate::model::Model::set_fp4_prompts`]): prompts read with
+    /// 4-bit activations where the weights are NVFP4 or MXFP4 and the GPU is of the RTX 50 series; a warning says when it cannot
+    /// apply. False by default.
+    pub fp4_prompts: bool,
     /// A smaller model of the same vocabulary that proposes tokens for this one to check, several in one call
     /// (speculative decoding, [`Session::reply`]); `None` generates a token a call.
     pub draft: Option<DraftOptions>,
@@ -194,6 +198,7 @@ impl Default for SessionOptions {
             device: Default::default(),
             gpu_weight_bytes: Default::default(),
             precision: crate::model::Precision::Fast,
+            fp4_prompts: false,
             draft: Default::default(),
             lookup: Default::default(),
             mtp: Default::default(),
@@ -2077,6 +2082,24 @@ impl Session {
         )?;
         // Then the weights that stay in CPU memory (`Model::read_in`).
         model.read_in(&mut |bytes| loading.add(tensmem::DeviceId::CPU, bytes));
+        // The 4-bit prompt mode, once the GPU pass is set up.
+        if options.fp4_prompts {
+            let fp4 = model.has_matrices_of(tensmath::DTypeId::GgmlNvfp4)
+                || model.has_matrices_of(tensmath::DTypeId::GgmlMxfp4);
+            if options.precision != crate::model::Precision::Fast {
+                warnings.push("the 4-bit prompt mode is part of the fast mode: off in the exact mode".to_string());
+            } else if !model.set_fp4_prompts(true) {
+                warnings.push(
+                    "the 4-bit prompt mode needs an RTX 50 series GPU (compute capability 12.x) running the whole \
+                     forward pass: off"
+                        .to_string(),
+                );
+            } else if !fp4 {
+                warnings.push(
+                    "the 4-bit prompt mode applies to NVFP4 and MXFP4 weights, and this model has none".to_string(),
+                );
+            }
+        }
         // A quantised cache is kept in GPU memory only, where the whole forward pass runs.
         let (kt, vt) = model.cache_types();
         if (kt.is_quantised() || vt.is_quantised()) && !model.gpu_forward_enabled() {
