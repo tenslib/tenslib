@@ -878,12 +878,21 @@ pub fn config_dict(config: &Value, path: &Path) -> Result<(Map<String, Value>, C
     let warnings = vec![Warning {
         rule: None,
         message: format!(
-            "config.json was completed from tenslib's table of transformers \
-             {version} defaults, not by transformers itself; keys that depend on its \
+            "{DEFAULTS_NOTE} {version} defaults, not by transformers itself; keys that depend on its \
              defaults (head_dim, num_key_value_heads, sliding_window) may differ from llama.cpp's conversion"
         ),
     }];
     Ok((dict, converter, warnings))
+}
+
+/// The beginning of [`config_dict`]'s warning that config.json was completed from tenslib's table of transformers'
+/// defaults: [`is_defaults_note`] knows it by this.
+const DEFAULTS_NOTE: &str = "config.json was completed from tenslib's table of transformers";
+
+/// Whether `warning` is [`config_dict`]'s that config.json was completed from tenslib's table of transformers'
+/// defaults: a session shows it as a note (`Session::notes`), since it changes nothing a user can see or do.
+pub(crate) fn is_defaults_note(warning: &Warning) -> bool {
+    warning.rule.is_none() && warning.message.starts_with(DEFAULTS_NOTE)
 }
 
 /// Writes the `{arch}.*` keys convert_hf_to_gguf would write for this config: the rows of

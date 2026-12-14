@@ -185,7 +185,7 @@ fn ref_commit(file: &Path) -> Option<String> {
     if line.len() == 40 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(line.to_ascii_lowercase())
     } else {
-        log::warn!("{}: not a commit, passed over", file.display());
+        log::info!("{}: not a commit, passed over", file.display());
         None
     }
 }

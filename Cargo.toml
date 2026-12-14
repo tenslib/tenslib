@@ -1,6 +1,6 @@
 [package]
 name = "tenslib"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 description = "Run large language models locally on the CPU or an NVIDIA GPU: GGUF and Hugging Face models, chat, tool calls, pictures and embeddings."
@@ -20,22 +20,22 @@ hub = ["dep:ureq", "dep:rustls", "dep:sha1", "dep:serde"]
 
 [dependencies]
 # Memory on the CPU (buffers, mapped files) and the GPU, and the list of devices.
-tensmem = { version = "0.11.1" }
+tensmem = { version = "0.11.2" }
 # The file readers, the canonical model and the shared error type, re-exported as `formats`, `canonical` and
 # `error`.
-tensformats = { version = "0.3.3" }
+tensformats = { version = "0.3.4" }
 # The CPU arithmetic (the formats' list, decoders, dot products, packed products, the thread pool), re-exported as
 # `dtype`, `quant` and in `kernels`.
 tensmath = { version = "0.1.2" }
 # tensmath on NVIDIA GPUs (the GPU, the products, the operations on rows), which `kernels::cuda` is built on: only
 # with the feature `cuda`.
-tensmath-cuda = { version = "0.2.7", optional = true }
+tensmath-cuda = { version = "0.2.8", optional = true }
 # GBNF grammars and the JSON-schema converter, re-exported as `grammar`.
 tensgrammar = { version = "0.2.5" }
 # The tokenizers, re-exported as `tokenizer`.
-tenstok = { version = "0.3.3" }
+tenstok = { version = "0.3.4" }
 # Chat templates and tool calling, re-exported as `chat`.
-tenschat = { version = "0.4.2" }
+tenschat = { version = "0.4.3" }
 # IEEE half precision (f16) and bfloat16 conversions. Its f32 -> f16/bf16 conversion rounds to
 # nearest, ties to even, as numpy and PyTorch round.
 half = "2"

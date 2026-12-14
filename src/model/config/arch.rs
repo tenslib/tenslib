@@ -205,6 +205,17 @@ impl Architecture {
                         .into(),
                 });
             }
+            // A drafter's file (DFlash/DSpark, EAGLE-3) proposes tokens for another model and cannot run alone: said as
+            // such, not as an architecture that is missing.
+            "dflash" | "eagle3" => {
+                return Err(Error::Unsupported {
+                    path: path.to_path_buf(),
+                    detail:
+                        "this file is a draft model: it proposes tokens for the model it was made for to check, and \
+                             does not run on its own. Give it as that model's draft"
+                            .into(),
+                });
+            }
             other => {
                 return Err(Error::Unsupported {
                     path: path.to_path_buf(),

@@ -553,9 +553,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -563,18 +563,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -666,9 +666,9 @@ dependencies = [
 
 [[package]]
 name = "tenschat"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84729c27484f35f668924c4bffaf1ff635bea563d4f4787aeed20a7111280766"
+checksum = "955bc6efe5946eab67fd260f8d6b1bc75940a96082ef44ffe2591829ce1667e0"
 dependencies = [
  "chrono",
  "minijinja",
@@ -682,9 +682,9 @@ dependencies = [
 
 [[package]]
 name = "tensformats"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "230c1d58970bbcdee18face7b2ef1e1835cbf6406f6a5e7a09a2e2f85e06aa6f"
+checksum = "4aeb71e0cab1baed5d52b443175a6a0aee68adb8734eb532347db042d5065cfa"
 dependencies = [
  "serde",
  "serde_json",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "tenslib"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fancy-regex",
  "half",
@@ -740,9 +740,9 @@ dependencies = [
 
 [[package]]
 name = "tensmath-cuda"
-version = "0.2.7"
+version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "788a9063e45b162a0e620d6c00198a37c7aae30724f5b4dc450a01f37cad1903"
+checksum = "d936c8273c9c81cf5c78b5a45d18519018b1a616040ac50e28493072b0df2505"
 dependencies = [
  "half",
  "libloading",
@@ -753,9 +753,9 @@ dependencies = [
 
 [[package]]
 name = "tensmem"
-version = "0.11.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7f056379ed632c97e5fdc2ab93da2540632a815972f7d9881e8931b4430302d"
+checksum = "df540db5234e1d574bada1e6b34256662ae529cde43350a8592894e9d0d10f76"
 dependencies = [
  "libc",
  "memmap2",
@@ -765,9 +765,9 @@ dependencies = [
 
 [[package]]
 name = "tenstok"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59750fa102e779702dcdb880ba59efc12431329b598e0eba29638950411a8090"
+checksum = "a7494d76b1f9ef1ac0965f14539003a20ce6911fb0b4a9106d3f9b33afd6768c"
 dependencies = [
  "fancy-regex",
  "serde_json",

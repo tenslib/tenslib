@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.1
+
+- `Session::notes`: things about a model worth knowing that need nothing done, apart from `Session::warnings`. That a
+  Hugging Face directory's config.json was completed from tenslib's table of transformers' defaults, and that a
+  tokenizer has tokens past the embedding's rows (Gemma's text models), are notes now: as warnings they made a working
+  model look broken.
+- Quieter by default: what needs nothing done is a note, not a warning: how a file was written (bytes a vocabulary
+  lacks, an index that lists tensors differently, a missing quantization version, special-token names not in the
+  vocabulary, a split pattern run as a regular expression), the greedy setting of a model's generation config, and
+  choices the summary shows already (a context made smaller so that the model fits, experts or weights kept on the CPU).
+  Warnings no longer start with a rule's id.
+- A drafter's file (DFlash, EAGLE-3) opened as a model says that it is a draft model, to give as its model's draft,
+  instead of naming an unsupported architecture.
+- Built on tensmath-cuda 0.2.8, tensmem 0.11.2, tensformats 0.3.4, tenstok 0.3.4 and tenschat 0.4.3 (was 0.2.7,
+  0.11.1, 0.3.3, 0.3.3 and 0.4.2).
+
 ## 0.1.0
 
 The full library, after the early releases: the models themselves (many families, dense and mixtures of experts,

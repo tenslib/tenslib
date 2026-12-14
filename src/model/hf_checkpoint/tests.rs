@@ -5,6 +5,7 @@ use super::*;
 fn dict(config: Value) -> (Map<String, Value>, Converter) {
     let (dict, converter, warnings) = config_dict(&config, Path::new("config.json")).unwrap();
     assert_eq!(warnings.len(), 1, "the missing transformers is one warning");
+    assert!(super::is_defaults_note(&warnings[0]), "which a session shows as a note");
     (dict, converter)
 }
 

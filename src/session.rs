@@ -1096,6 +1096,8 @@ pub struct Session {
     messages: Vec<Message>,
     end_of_generation: Vec<u32>,
     warnings: Vec<String>,
+    /// Things about the model worth knowing that need nothing done ([`Session::notes`]).
+    notes: Vec<String>,
     /// Where the matrix products run, in words for the user: "cpu", or "cuda:0 (NVIDIA ...)".
     device: String,
     /// How the placement was chosen: the ways considered, their predicted speeds, the way taken
@@ -1275,6 +1277,64 @@ fn place_drafter(drafter: &mut Model, device: DeviceChoice, n_ctx: usize, loadin
         Ok(_) => "the CPU: it did not fit wholly on the GPU".to_string(),
         Err(error) => format!("the CPU ({error})"),
     }
+}
+
+/// Messages that need nothing done and change nothing in use, by how they begin: notes ([`Session::notes`]), not
+/// warnings. DECISION (the owner, 2026-12-14): "end users need to be happy things are working, and more experienced
+/// people can turn on verbose messages if they want to know more". Warnings are what is wrong, slower than it could
+/// be, or not as asked; how a file was written, a conversion's caveats and choices made for the user that the summary
+/// shows already (the context, where the weights went) are notes.
+const NOTE_STARTS: &[&str] = &[
+    "config.json was completed from tenslib's table of transformers",
+    "the byte-level vocabulary has no token for",
+    "tokenizer_config.json sets clean_up_tokenization_spaces",
+    "the model has quantised tensors but no general.quantization_version",
+    "general.sampling.sequence: unknown sampler",
+    "the model's generation settings have do_sample false",
+    "the directory has no tokenizer.json: its tokenizer.model is used",
+    "the projector file allows pictures of",
+];
+
+/// As [`NOTE_STARTS`], by a phrase the message holds.
+const NOTE_HOLDS: &[&str] = &[
+    "but the index lists",
+    "but the index does not list it",
+    "but no shard has it",
+    "is not a token of tokenizer.json; it is ignored",
+    "is not one the tokenizers engine has a grammar for",
+    "-token vocabulary, so there is no",
+    "rows: a message that holds one of the last",
+    "so that the whole model and its cache fit on",
+    "are experts' weights that did not fit on",
+    "weight matrices (",
+];
+
+/// `message` without the id of the rule it reports (`hf-byte-vocabulary: ...`): a user needs what happened, not
+/// the rule's name. An id is lower case, digits and hyphens, with at least one hyphen.
+fn without_rule_id(message: &str) -> &str {
+    match message.split_once(": ") {
+        Some((id, rest))
+            if id.contains('-') && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
+        {
+            rest
+        }
+        _ => message,
+    }
+}
+
+/// Sorts the messages of opening a model into warnings (without rule ids) and notes (as they were, for a user who
+/// asks for more).
+fn sort_messages(messages: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let (mut warnings, mut notes) = (Vec::new(), Vec::new());
+    for message in messages {
+        let plain = without_rule_id(&message);
+        if NOTE_STARTS.iter().any(|s| plain.starts_with(s)) || NOTE_HOLDS.iter().any(|h| plain.contains(h)) {
+            notes.push(message);
+        } else {
+            warnings.push(plain.to_string());
+        }
+    }
+    (warnings, notes)
 }
 
 /// Places `model` as `choice` asks and returns where it ended up, in words for the user. Anything
@@ -1814,7 +1874,8 @@ impl Session {
         }
         let tokenizer = Tokenizer::Hf(Box::new(hf_tokenizer));
 
-        let (model, n_ctx) = Self::hf_model(path, &dir, &options, &tokenizer, &mut warnings)?;
+        let mut notes = Vec::new();
+        let (model, n_ctx) = Self::hf_model(path, &dir, &options, &tokenizer, &mut warnings, &mut notes)?;
         let end_of_generation = tokenizer.end_of_generation().to_vec();
         let special = sidecars.special.clone();
         let mut session = Self::assemble(
@@ -1828,6 +1889,7 @@ impl Session {
             warnings,
             &options,
         )?;
+        session.notes.extend(notes);
         session.tool_template = tool_template;
         let round_trip = |text: &str| -> Option<String> {
             let Tokenizer::Hf(hf) = &session.tokenizer else { return None };
@@ -1881,7 +1943,8 @@ impl Session {
             SpecialTokens { bos: text_of(tokenizer.bos()), eos: text_of(tokenizer.eos()), ..SpecialTokens::default() };
 
         let (sampling, listed) = Self::hf_generation(dir, &options, &mut warnings)?;
-        let (model, n_ctx) = Self::hf_model(path, dir, &options, &tokenizer, &mut warnings)?;
+        let mut notes = Vec::new();
+        let (model, n_ctx) = Self::hf_model(path, dir, &options, &tokenizer, &mut warnings, &mut notes)?;
         // DECISION: a reply ends at any token llama.cpp would stop at for the converted file (its
         // end-of-generation tokens) and at any id generation_config.json lists. The first is what the tokenizer is
         // modelled on; the second is what the directory itself says, and costs nothing to honour.
@@ -1900,6 +1963,7 @@ impl Session {
             warnings,
             &options,
         )?;
+        session.notes.extend(notes);
         session.tool_template = tool_template;
         session.find_draft_table(&options, path, None, &|| crate::draft_table::gguf_tokens(&keys));
         Ok(session)
@@ -1944,9 +2008,18 @@ impl Session {
         options: &SessionOptions,
         tokenizer: &Tokenizer,
         warnings: &mut Vec<String>,
+        notes: &mut Vec<String>,
     ) -> Result<(Model, usize)> {
         let checkpoint = HfCheckpoint::load(dir, &options.read)?;
-        warnings.extend(checkpoint.file.provenance.warnings.iter().map(|w| w.to_string()));
+        // The note that config.json was completed from tenslib's table of transformers' defaults changes nothing a
+        // user can see or do: a note, not a warning.
+        for warning in &checkpoint.file.provenance.warnings {
+            if crate::model::hf_checkpoint::is_defaults_note(warning) {
+                notes.push(warning.to_string());
+            } else {
+                warnings.push(warning.to_string());
+            }
+        }
         let n_vocab = Some(checkpoint.n_vocab);
         let n_ctx_train = ModelConfig::from_gguf_with_vocab(&checkpoint.file.metadata, path, n_vocab)?.n_ctx_train;
         let n_ctx = options.n_ctx.unwrap_or(n_ctx_train.min(DEFAULT_CTX_CAP));
@@ -1956,13 +2029,14 @@ impl Session {
         // round also occurs: Gemma 3's text models have a token for images, `<image_soft_token>`, one
         // id past the embedding, which only the vision models have a row for.
         //
-        // DECISION: a tokenizer with more tokens than the embedding has rows is a warning, not a
-        // refusal. transformers loads such a directory, and text that does not hold one of the extra
+        // DECISION: a tokenizer with more tokens than the embedding has rows is a note, not a refusal
+        // or a warning (a note since 2026-12-14: the owner found the warning would make a user think the
+        // model broken). transformers loads such a directory, and text that does not hold one of the extra
         // tokens runs normally. Text that does is refused when it is run ([`Model::forward`]: "token
         // id ... is outside the vocabulary"), so nothing is computed from a row that does not exist.
         let (n_tokens, n_rows) = (tokenizer.n_vocab(), model.config().n_vocab);
         if n_tokens > n_rows {
-            warnings.push(format!(
+            notes.push(format!(
                 "the tokenizer has {n_tokens} tokens and the model's embedding {n_rows} rows: a message that \
                  holds one of the last {} tokens cannot be run",
                 n_tokens - n_rows
@@ -1990,7 +2064,7 @@ impl Session {
         if model.config().pooling != crate::embedding::Pooling::None {
             warnings.push(format!(
                 "this model is made for embeddings (it pools its hidden states, {}): its replies in a chat are not \
-                 meant to be read; Session::embed gives its vectors (a reranker's scores: Session::rerank)",
+                 meant to be read; it gives vectors for texts, or scores for documents if it is a reranker",
                 model.config().pooling.name()
             ));
         }
@@ -2139,7 +2213,7 @@ impl Session {
         if let Some((head, max)) = own {
             let max = max.min(DRAFT_MOST);
             match head {
-                None => warnings.push("the model has no MTP block to draft with (SessionOptions::mtp)".into()),
+                None => warnings.push("the model has no MTP block to draft with".into()),
                 Some(_) if draft.is_some() => {
                     warnings.push("the MTP block does not draft: the draft model proposes".into());
                 }
@@ -2293,6 +2367,7 @@ impl Session {
             }
             _ => None,
         };
+        let (warnings, notes) = sort_messages(warnings);
         Ok(Session {
             model,
             tokenizer,
@@ -2319,6 +2394,7 @@ impl Session {
             messages: Vec::new(),
             end_of_generation,
             warnings,
+            notes,
             device,
             plan,
             draft,
@@ -3472,6 +3548,14 @@ impl Session {
         &self.warnings
     }
 
+    /// Things about the model worth knowing that need nothing done and change nothing in use, for a user who asks
+    /// (tensrun shows them with -v): that a Hugging Face directory's config.json was completed from tenslib's table of
+    /// transformers' defaults, or that its tokenizer has tokens past the embedding's rows (Gemma's text models), which
+    /// ordinary text never holds.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
     /// The model.
     pub fn model(&self) -> &Model {
         &self.model
@@ -4046,7 +4130,7 @@ impl Session {
             }
             match rebuilt {
                 Ok(()) => {
-                    log::warn!("GPU memory is free again: back on {device}");
+                    log::info!("GPU memory is free again: back on {device}");
                     log::info!(
                         "the context of {} tokens computed again on the GPU in {:.1} s",
                         context.len(),
@@ -4637,5 +4721,46 @@ mod tests {
             in_time.accept(token);
         }
         assert_eq!((in_time.state, in_time.forcing()), (GateState::Done, None));
+    }
+}
+
+#[cfg(test)]
+mod sort_messages_tests {
+    use super::*;
+
+    /// What needs nothing done is a note, with its rule id kept for a user who asks; what is wrong, slower or not as
+    /// asked stays a warning, without its rule id.
+    #[test]
+    fn notes_and_warnings_are_told_apart() {
+        let messages = [
+            "hf-byte-vocabulary: the byte-level vocabulary has no token for 21 of the 256 bytes (0x04)",
+            "config.json was completed from tenslib's table of transformers 4.57.6 defaults, not by transformers",
+            "the tokenizer has 262145 tokens and the model's embedding 262144 rows: a message that holds one of the last \
+             1 tokens cannot be run",
+            "the model's generation settings have do_sample false, so replies are greedy",
+            "the context is 4096 tokens rather than 8192, so that the whole model and its cache fit on cuda:0",
+            "3.6 of the model's 17.1 GiB are experts' weights that did not fit on cuda:0 beside the rest",
+            "\"lm_head.weight\" is in model-00002.safetensors, but the index lists model-00001.safetensors",
+            "the GPU is not used (no driver); running on the CPU",
+            "some-rule: tokenizer.ggml.pre is absent or empty: the default pre-tokenizer is used",
+            "the draft small.gguf is not used: another vocabulary",
+        ]
+        .map(String::from)
+        .to_vec();
+        let (warnings, notes) = sort_messages(messages);
+        assert_eq!(notes.len(), 7, "{notes:#?}");
+        assert!(notes[0].starts_with("hf-byte-vocabulary: "), "a note keeps its rule id");
+        assert_eq!(
+            warnings,
+            [
+                "the GPU is not used (no driver); running on the CPU",
+                "tokenizer.ggml.pre is absent or empty: the default pre-tokenizer is used",
+                "the draft small.gguf is not used: another vocabulary",
+            ]
+        );
+        // Only an id (lower case, digits, a hyphen) is taken off: a message that begins with other words before a
+        // colon keeps them.
+        assert_eq!(without_rule_id("cuda:0: out of memory"), "cuda:0: out of memory");
+        assert_eq!(without_rule_id("the KV cache is F16: why"), "the KV cache is F16: why");
     }
 }
