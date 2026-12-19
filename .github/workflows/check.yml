@@ -3,6 +3,7 @@
 # clippy and the tests on Windows.
 #
 # The compiler is the one rust-toolchain.toml names, installed by rustup, which the runners have.
+# (macOS runs for pull requests only, not for the push of main: the matrix below says why.)
 name: check
 on:
   push:
@@ -20,7 +21,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS on pull requests only: the push of main that follows a release's pull request is the same commit, and
+        # its second macOS run waited in GitHub's queue (the macOS make check is also run before a release).
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:

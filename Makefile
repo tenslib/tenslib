@@ -22,10 +22,12 @@ ascii:
 
 # clippy and test run twice: without the `cuda` feature (what a build without GPU support compiles)
 # and with it. The GPU tests skip themselves, with a note, on a machine that has no NVIDIA GPU; the
-# test that the compiled kernels match their source runs everywhere.
+# test that the compiled kernels match their source runs everywhere. clippy runs a third time with the `metal`
+# feature alone (Apple GPUs, being built), which compiles everywhere.
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
+	cargo clippy --workspace --all-targets --features metal -- -D warnings
 
 doc:
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features

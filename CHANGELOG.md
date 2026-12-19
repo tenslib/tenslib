@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.0
+
+- **Apple GPUs** (the feature `metal`, on a Mac with Apple silicon): the whole forward pass on the Mac's GPU through
+  tensmath-metal, for the dense models, mixtures of experts, latent attention, the linear-attention and convolution
+  families (Qwen 3.5, LFM2, Nemotron-H and the rest) and the picture towers. `DeviceChoice::Metal` asks for it; `Auto`
+  takes it in a build with `metal` alone. As on NVIDIA GPUs, the exact mode gives the CPU's bits.
+- **Less GPU memory for Gemma 3 and Gemma 4**: their sliding-window layers keep only the tokens they can see (the
+  window, one call and a margin) in GPU memory, rather than the whole context. Gemma 4 12B at an 8,192-token context
+  takes about 1 GB less (12B Q4_K_M: 8.9 to 7.9 GiB in use). Replies are unchanged, bit for bit: the rows kept stay in
+  order. Going back further than the rows kept (a re-rendered conversation that shares only an early part) runs the
+  prompt again, unless a checkpoint lies before it; sessions take one at the end of each prompt's stable part.
+- **Converting** (`convert`): a Hugging Face directory to a GGUF file in one pass, with no intermediate file.
+  - `convert_with` takes an importance matrix (`convert::imatrix`: the GGUF form and the older `.dat` form), for the
+    formats that use one; `convert_with_keys` adds descriptive `general.*` keys of the caller's own.
+  - `Recipe`: a mix of formats as text, `kind [@ blocks] = FORMAT` lines (the first matching rule wins), a default,
+    and an optional `file_type = NAME` line for the file's `general.file_type`.
+  - `convert::presets`: the standard quantisation presets (Q4_K_M, IQ4_XS and the rest) as rules, each tensor's format
+    in a preset, with per-tensor overrides (`plan_formats`), as a recipe (`preset_recipe`); the formats the rules
+    always set (`forced_format`) stand over any plan, so that a recipe's file is the one the common tools make from
+    the same choices, byte for byte.
+  - `plan_file`: the file `convert` would write (metadata, each tensor's name, dimensions and format) without writing
+    it, in seconds for a large mixture.
+  - The tokenizer keys of a Hugging Face directory for Gemma 4, Phi-3 and Llama 2 style `tokenizer.json` files, beside
+    the byte-level BPE and SentencePiece ones.
+- `DeviceChoice` has the variant `Metal` (a breaking change for an exhaustive `match`).
+- Built on tensmath 0.1.4, tensmath-cuda 0.2.9, tensmath-metal 0.1.0, tensmem 0.11.3, tensformats 0.3.5, tenstok
+  0.3.5 and tenschat 0.4.4.
+
 ## 0.1.1
 
 - `Session::notes`: things about a model worth knowing that need nothing done, apart from `Session::warnings`. That a

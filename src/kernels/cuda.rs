@@ -15,15 +15,19 @@ mod graph;
 
 pub use tensmath_cuda::*;
 
-pub(crate) use graph::{FLASH_FROM, MoeRoute, SavedRecurrent, TopChoice};
+pub(crate) use graph::{FLASH_FROM, SavedRecurrent};
 pub use graph::{GpuKv, MAX_CONV, MAX_HEAD};
+
+/// `out.len()` bytes of `src` from byte `offset`: the device's download, which waits for the kernels queued before.
+///
+/// # Errors
+///
+/// [`crate::error::Error::Mem`] if the range is outside the buffer or the driver fails.
+pub(crate) fn download_bytes(gpu: &Gpu, src: &GpuBuffer, offset: usize, out: &mut [u8]) -> crate::error::Result<()> {
+    Ok(gpu.device().download(src, offset, out)?)
+}
 
 /// The id tensmem gives GPU `ordinal`: `cuda:<ordinal>`, as placements and messages name devices.
 pub fn device_id(ordinal: u32) -> tensmem::DeviceId {
     tensmem::DeviceId::new(tensmem::DeviceKind::Cuda, ordinal)
-}
-
-/// The model's own steps as methods of a [`Gpu`]: brought into scope together, `use kernels::cuda::steps::*`.
-pub(crate) mod steps {
-    pub(crate) use super::graph::{GraphGpu, InklingGpu, KvRope, VisionGpu};
 }

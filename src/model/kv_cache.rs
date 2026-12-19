@@ -37,10 +37,23 @@
 //! Instead, a caller can keep a [`Checkpoint`]: the recurrent states as they were after the first `n`
 //! tokens, and go back to that point with [`KvCache::restore`]. [`crate::session::Session`] keeps one at
 //! the end of each prompt's stable part, so that a re-rendered conversation runs only its new tokens.
+//!
+//! ## Sliding-window layers kept to their window (GPU memory)
+//!
+//! A sliding-window layer (gemma3's and gemma4's) never reads a token more than `n_swa - 1` positions back. In GPU
+//! memory its keys and values are kept for the last tokens only (`WindowRows`): room for the window, one call of
+//! new tokens and a margin to go back by, rather than the whole context (Gemma 4 12B at 8,192 tokens: 1.4 GiB of
+//! cache became about 0.45). Its rows stay in order: row 0 holds the token at index `base`, and every so often the
+//! rows still needed are moved to the front (`KvCache::make_window_room`), so that each token sees the same rows
+//! in the same order as in a whole cache and the results are the same bits. Going back further than the rows kept
+//! is as for a recurrent state: [`KvCache::truncate`] then empties the cache, and a [`Checkpoint`] keeps the rows a
+//! later token needs.
 
 // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-context.cpp llama_context_default_params: type_k and type_v F16.
 // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-memory-recurrent.cpp llama_memory_recurrent::seq_rm: a recurrent
 // state cannot be partly erased at its end.
+// UPSTREAM llama.cpp f6d944f6d5d3 src/llama-kv-cache-iswa.cpp llama_kv_cache_iswa::llama_kv_cache_iswa: the
+// window layers' cache holds n_swa + n_ubatch cells, unless swa_full.
 
 use half::f16;
 
@@ -394,8 +407,10 @@ pub struct Checkpoint {
     /// qwen4exp's extra state (a copy).
     hyper: Option<HyperState>,
     /// The GPU's states, copied (in GPU memory where it has room), when the cache is in GPU memory.
-    #[cfg(feature = "cuda")]
-    gpu: Option<std::sync::Arc<crate::kernels::cuda::SavedRecurrent>>,
+    #[cfg(gpu)]
+    gpu: Option<std::sync::Arc<crate::kernels::gpu::SavedRecurrent>>,
+    /// The window layers' rows a later token needs, where they are kept to their window.
+    window: Option<std::sync::Arc<SavedWindow>>,
 }
 
 impl Checkpoint {
@@ -533,6 +548,43 @@ fn take(input: &mut impl std::io::Read) -> std::io::Result<u64> {
 /// The first bytes of what [`SavedPrefix::write`] writes: the format's name and its version.
 const SAVED_MAGIC: &[u8; 8] = b"TLKVPF01";
 
+/// The tokens a window layer keeps beyond its window and one call: how far a draft's check or a re-rendered
+/// conversation can go back without a checkpoint (`KvCache::make_window_room`).
+pub(crate) const WINDOW_MARGIN: usize = 256;
+
+/// Sliding-window layers whose keys and values are kept for their last tokens only (the module header).
+#[derive(Debug, Clone)]
+#[cfg_attr(not(gpu), allow(dead_code))]
+pub(crate) struct WindowRows {
+    /// Per layer: whether its rows are kept this way (a window layer that stores K and V).
+    pub(crate) layers: Vec<bool>,
+    /// The window: a token sees the cached tokens less than `n_swa` positions back.
+    pub(crate) n_swa: usize,
+    /// The rows each such layer has room for.
+    pub(crate) rows: usize,
+    /// The index of the token in row 0.
+    pub(crate) base: usize,
+    /// A checkpoint asked for inside the next call, after this many tokens ([`KvCache::checkpoint_within`]).
+    within: Option<usize>,
+}
+
+impl WindowRows {
+    /// The rows a window layer needs room for: the window, a call of `call` tokens and [`WINDOW_MARGIN`].
+    pub(crate) fn rows_for(n_swa: usize, call: usize) -> usize {
+        n_swa + call + WINDOW_MARGIN
+    }
+}
+
+/// The rows of the window layers a checkpoint keeps: from token `from` to the checkpoint's length, per layer (keys,
+/// values; empty for the other layers).
+#[derive(Debug, Clone)]
+#[cfg_attr(not(gpu), allow(dead_code))]
+struct SavedWindow {
+    from: usize,
+    k: Vec<Vec<u8>>,
+    v: Vec<Vec<u8>>,
+}
+
 /// The cached keys and values of one sequence.
 #[derive(Debug, Clone)]
 pub struct KvCache {
@@ -550,8 +602,8 @@ pub struct KvCache {
     capacity: usize,
     /// The keys and values in GPU memory instead of `k` and `v`, for the GPU forward pass
     /// (`model::gpu`). Shared, not copied, by a clone of the cache.
-    #[cfg(feature = "cuda")]
-    gpu: Option<std::sync::Arc<std::sync::Mutex<crate::kernels::cuda::GpuKv>>>,
+    #[cfg(gpu)]
+    gpu: Option<std::sync::Arc<std::sync::Mutex<crate::kernels::gpu::GpuKv>>>,
     /// Per layer: the state of a linear-attention block, `None` for an attention block.
     recurrent: Vec<Option<Recurrent>>,
     /// The sizes the states start from, to reset them.
@@ -563,6 +615,8 @@ pub struct KvCache {
     /// The target features a drafter asked for, of the calls since they were last taken; `None` where none is asked.
     /// Behind a lock, as the GPU's keys and values are: the GPU pass holds the cache by shared reference.
     features: Option<std::sync::Arc<std::sync::Mutex<FeatureTaps>>>,
+    /// The window layers kept to their last tokens (GPU memory only); `None` where every layer keeps every token.
+    window: Option<WindowRows>,
 }
 
 /// The features, whatever a panic left of the lock.
@@ -599,6 +653,7 @@ impl KvCache {
             && self.hyper.is_none()
             && self.ds4.is_empty()
             && self.features.is_none()
+            && self.window.as_ref().is_none_or(|w| w.base == 0)
     }
 
     /// The first `n` tokens' keys and values copied to CPU memory (from GPU memory where they are there), with their
@@ -612,11 +667,17 @@ impl KvCache {
             return Ok(None);
         }
         let (mut k, mut v) = (Vec::new(), Vec::new());
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if let Some(kv) = self.gpu_kv() {
             for (layer, &width) in self.widths.iter().enumerate() {
-                k.push(kv.download_rows(layer, true, if width > 0 { n } else { 0 }, kv.types.0.row_bytes(width))?);
-                v.push(kv.download_rows(layer, false, if width > 0 { n } else { 0 }, kv.types.1.row_bytes(width))?);
+                k.push(kv.download_rows(layer, true, 0, if width > 0 { n } else { 0 }, kv.types.0.row_bytes(width))?);
+                v.push(kv.download_rows(
+                    layer,
+                    false,
+                    0,
+                    if width > 0 { n } else { 0 },
+                    kv.types.1.row_bytes(width),
+                )?);
             }
             return Ok(Some(SavedPrefix {
                 widths: self.widths.clone(),
@@ -655,11 +716,12 @@ impl KvCache {
         let fits = self.can_save_prefix()
             && saved.widths == self.widths
             && saved.on_gpu == self.is_on_gpu()
-            && saved.len() <= self.capacity;
+            && saved.len() <= self.capacity
+            && self.window.as_ref().is_none_or(|w| saved.len() <= w.rows);
         if !fits {
             return Ok(false);
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if saved.on_gpu {
             let types_match = self.gpu_kv().is_some_and(|kv| kv.types == saved.types);
             if !types_match {
@@ -668,8 +730,8 @@ impl KvCache {
             self.truncate(0);
             if let Some(mut kv) = self.gpu_kv() {
                 for (layer, (k, v)) in saved.k.iter().zip(&saved.v).enumerate() {
-                    kv.upload_rows(layer, true, k)?;
-                    kv.upload_rows(layer, false, v)?;
+                    kv.upload_rows(layer, true, 0, k)?;
+                    kv.upload_rows(layer, false, 0, v)?;
                 }
             }
             self.positions = saved.positions.clone();
@@ -748,13 +810,14 @@ impl KvCache {
             positions: Vec::new(),
             rope_after: Vec::new(),
             capacity,
-            #[cfg(feature = "cuda")]
+            #[cfg(gpu)]
             gpu: None,
             recurrent: Vec::new(),
             recurrent_sizes: None,
             hyper: None,
             ds4: Vec::new(),
             features: None,
+            window: None,
         }
     }
 
@@ -782,13 +845,13 @@ impl KvCache {
 
     /// qwen4exp's extra state, taken out (to be lent to the GPU pass, which reaches the rest of the cache through a shared
     /// reference) until [`KvCache::put_hyper`].
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     pub(crate) fn take_hyper(&mut self) -> Option<HyperState> {
         self.hyper.take()
     }
 
     /// Gives back what [`KvCache::take_hyper`] took.
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     pub(crate) fn put_hyper(&mut self, state: Option<HyperState>) {
         self.hyper = state;
     }
@@ -813,6 +876,9 @@ impl KvCache {
     /// Empties the cache, recurrent states included (to zero), whatever its length.
     pub fn clear(&mut self) {
         self.reset_recurrent();
+        if let Some(w) = &mut self.window {
+            w.base = 0;
+        }
         self.positions.clear();
         self.rope_after.clear();
         for layer in self.k.iter_mut().chain(self.v.iter_mut()) {
@@ -831,7 +897,7 @@ impl KvCache {
                 *state = Recurrent::zero(sizes);
             }
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if let Some(mut kv) = self.gpu_kv() {
             kv.stale = true;
         }
@@ -852,22 +918,22 @@ impl KvCache {
     }
 
     /// An empty cache whose keys and values live in GPU memory, in `kv`.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn on_gpu(widths: Vec<usize>, capacity: usize, kv: crate::kernels::cuda::GpuKv) -> Self {
+    #[cfg(gpu)]
+    pub(crate) fn on_gpu(widths: Vec<usize>, capacity: usize, kv: crate::kernels::gpu::GpuKv) -> Self {
         KvCache { gpu: Some(std::sync::Arc::new(std::sync::Mutex::new(kv))), ..KvCache::new(widths, capacity) }
     }
 
     /// Whether the keys and values are in GPU memory.
     pub fn is_on_gpu(&self) -> bool {
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         return self.gpu.is_some();
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(gpu))]
         false
     }
 
     /// The GPU copy of the keys and values, locked for the forward pass.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn gpu_kv(&self) -> Option<std::sync::MutexGuard<'_, crate::kernels::cuda::GpuKv>> {
+    #[cfg(gpu)]
+    pub(crate) fn gpu_kv(&self) -> Option<std::sync::MutexGuard<'_, crate::kernels::gpu::GpuKv>> {
         self.gpu.as_ref().map(|kv| kv.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
@@ -894,20 +960,27 @@ impl KvCache {
     /// Keeps only the first `n` tokens (to reuse a shared prefix of a re-rendered conversation), and
     /// returns how many it kept: `n`, or the current length when that is smaller. A cache with a
     /// recurrent state cannot go back to an earlier token (see the module header): asked for fewer
-    /// tokens than it has, it empties itself and returns 0, and the caller runs the tokens again.
+    /// tokens than it has, it empties itself and returns 0, and the caller runs the tokens again; so does a cache
+    /// whose window layers no longer hold the rows the next token would need (`WindowRows`).
     pub fn truncate(&mut self, n: usize) -> usize {
         if n >= self.len() {
             return self.len();
         }
         // qwen4exp's state beside a cache without recurrent states (its MTP head's) is cut back with it.
         let len = self.len();
+        let reaches = self.reaches(n);
         let kept = self.hyper.as_mut().is_none_or(|h| h.truncate(len, n));
-        let n = if self.recurrent_sizes.is_some() || !kept {
+        let n = if self.recurrent_sizes.is_some() || !kept || !reaches {
             self.reset_recurrent();
             0
         } else {
             n
         };
+        if n == 0
+            && let Some(w) = &mut self.window
+        {
+            w.base = 0;
+        }
         self.positions.truncate(n);
         self.rope_after.truncate(n);
         for ((k, v), &width) in self.k.iter_mut().zip(&mut self.v).zip(&self.widths) {
@@ -936,7 +1009,7 @@ impl KvCache {
         if let Some(state) = &mut self.hyper {
             state.spare = tokens + 1;
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if let Some(mut kv) = self.gpu_kv() {
             return kv.prepare_window(tokens + 1);
         }
@@ -952,7 +1025,7 @@ impl KvCache {
     /// [`crate::error::Error::Mem`] if the GPU driver fails.
     pub fn open_rewind(&mut self) -> crate::error::Result<()> {
         let len = self.len();
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if self.recurrent_sizes.is_some()
             && let Some(mut kv) = self.gpu_kv()
         {
@@ -975,18 +1048,18 @@ impl KvCache {
             return Ok(to == self.len());
         }
         if self.recurrent_sizes.is_none() {
-            return Ok(self.truncate(to) == to);
+            return Ok(self.reaches(to) && self.truncate(to) == to);
         }
         let len = self.len();
         if self.hyper.as_ref().is_some_and(|h| !h.reaches(len, to)) {
             return Ok(false);
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         let rewound = match self.gpu_kv() {
             Some(mut kv) => kv.rewind(to)?,
             None => false,
         };
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(gpu))]
         let rewound = false;
         if rewound {
             if let Some(state) = &mut self.hyper {
@@ -1005,12 +1078,17 @@ impl KvCache {
     /// Asks for a checkpoint after the first `at` tokens of the cache, inside the next call (which must take the
     /// cache past `at`): its recurrent steps then run in two parts with the states copied between, so that a
     /// prompt with a checkpoint inside it is one call rather than two (`Session`). True where the cache can (a
-    /// recurrent state in GPU memory); [`KvCache::take_checkpoint_within`] gives the checkpoint after the call.
+    /// recurrent state in GPU memory, or window layers kept to their window, whose rows after the call still reach
+    /// back to `at`'s window); [`KvCache::take_checkpoint_within`] gives the checkpoint after the call.
     pub fn checkpoint_within(&mut self, at: usize) -> bool {
         if self.recurrent_sizes.is_none() {
+            if let Some(w) = &mut self.window {
+                w.within = Some(at);
+                return true;
+            }
             return false;
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if let Some(mut kv) = self.gpu_kv() {
             kv.within = Some(at);
             return true;
@@ -1022,7 +1100,27 @@ impl KvCache {
     /// The checkpoint [`KvCache::checkpoint_within`] asked for, once the call that passed it has run; None where
     /// none was made (no call passed it, or there was no GPU memory for the copies).
     pub fn take_checkpoint_within(&mut self) -> Option<Checkpoint> {
-        #[cfg(feature = "cuda")]
+        if let Some(at) = self.window.as_mut().and_then(|w| w.within.take()) {
+            if at == 0 || at > self.len() {
+                return None;
+            }
+            // The call kept every row from its first token's window on, and `at`'s window starts no earlier.
+            return match self.save_window(at) {
+                Ok(window) => Some(Checkpoint {
+                    len: at,
+                    recurrent: self.recurrent.clone(),
+                    hyper: self.hyper.clone(),
+                    #[cfg(gpu)]
+                    gpu: None,
+                    window: window.map(std::sync::Arc::new),
+                }),
+                Err(error) => {
+                    log::debug!("no checkpoint inside the call: {error}");
+                    None
+                }
+            };
+        }
+        #[cfg(gpu)]
         {
             let made = self.gpu_kv().and_then(|mut kv| {
                 kv.within = None;
@@ -1034,6 +1132,7 @@ impl KvCache {
                     recurrent: self.recurrent.clone(),
                     hyper: self.hyper.clone(),
                     gpu: Some(std::sync::Arc::new(saved)),
+                    window: None,
                 });
             }
         }
@@ -1050,12 +1149,120 @@ impl KvCache {
             len: self.len(),
             recurrent: self.recurrent.clone(),
             hyper: self.hyper.clone(),
-            #[cfg(feature = "cuda")]
+            #[cfg(gpu)]
             gpu: match self.gpu_kv() {
-                Some(kv) => Some(std::sync::Arc::new(kv.save_recurrent()?)),
-                None => None,
+                Some(kv) if self.recurrent_sizes.is_some() => Some(std::sync::Arc::new(kv.save_recurrent()?)),
+                _ => None,
             },
+            window: self.save_window(self.len())?.map(std::sync::Arc::new),
         })
+    }
+
+    /// The window layers' rows the token after the first `at` needs, copied to host memory ([`Checkpoint`]); `None`
+    /// for a cache without window layers kept to their window, or for an empty prefix.
+    fn save_window(&self, at: usize) -> crate::error::Result<Option<SavedWindow>> {
+        let Some(w) = &self.window else { return Ok(None) };
+        if at == 0 {
+            return Ok(None);
+        }
+        let from = self.window_start(at, self.positions[at - 1] + 1, w.n_swa);
+        if from < w.base || at > self.len() {
+            return Err(crate::error::Error::Unsupported {
+                path: Default::default(),
+                detail: format!("a checkpoint after {at} tokens, whose window starts before the rows kept"),
+            });
+        }
+        #[cfg_attr(not(gpu), allow(unused_mut))]
+        let (mut k, mut v) = (Vec::new(), Vec::new());
+        #[cfg(gpu)]
+        if let Some(kv) = self.gpu_kv() {
+            for (layer, &width) in self.widths.iter().enumerate() {
+                let rows = if w.layers[layer] { at - from } else { 0 };
+                let first = from - w.base;
+                k.push(kv.download_rows(layer, true, first, rows, kv.types.0.row_bytes(width))?);
+                v.push(kv.download_rows(layer, false, first, rows, kv.types.1.row_bytes(width))?);
+            }
+        }
+        Ok(Some(SavedWindow { from, k, v }))
+    }
+
+    /// Keeps the window layers of this GPU cache to their last tokens (`WindowRows`): those `layers` marks, each
+    /// with room for `rows` rows (its GPU buffers made that size).
+    #[cfg(gpu)]
+    pub(crate) fn with_window(mut self, layers: Vec<bool>, n_swa: usize, rows: usize) -> Self {
+        self.window = Some(WindowRows { layers, n_swa, rows, base: 0, within: None });
+        self
+    }
+
+    /// The window layers kept to their last tokens, if any.
+    #[cfg_attr(not(gpu), allow(dead_code))]
+    pub(crate) fn window(&self) -> Option<&WindowRows> {
+        self.window.as_ref()
+    }
+
+    /// Whether going back to a point needs a [`Checkpoint`] rather than [`KvCache::truncate`]: a recurrent state, or
+    /// window layers kept to their window.
+    pub fn needs_checkpoints(&self) -> bool {
+        self.recurrent_sizes.is_some() || self.window.is_some()
+    }
+
+    /// Whether [`KvCache::truncate`] can keep the first `n` tokens (rather than empty the cache): no recurrent state,
+    /// and the window layers still hold the rows the token after them needs.
+    pub fn can_truncate_to(&self, n: usize) -> bool {
+        self.recurrent_sizes.is_none() && self.reaches(n)
+    }
+
+    /// The first of the first `n` cached tokens that a token at position `pos` sees in a window of `n_swa`.
+    fn window_start(&self, n: usize, pos: usize, n_swa: usize) -> usize {
+        self.positions[..n].partition_point(|&p| p + n_swa <= pos)
+    }
+
+    /// Whether the window layers still hold, after cutting the cache to its first `n` tokens, every row the next
+    /// token sees: always without window layers kept to their window, and for `n` 0 or the length.
+    fn reaches(&self, n: usize) -> bool {
+        match &self.window {
+            Some(w) if n > 0 && n < self.len() && w.base > 0 => {
+                self.window_start(n, self.positions[n - 1] + 1, w.n_swa) >= w.base
+            }
+            _ => true,
+        }
+    }
+
+    /// Makes room in the window layers for a call of `n` tokens, the first at position `first`, before it is run: where
+    /// they would not fit after the rows kept, the rows from the first one those tokens see (less [`WINDOW_MARGIN`],
+    /// to go back by, where there is room for it) are moved to the front. Nothing without window layers kept to their
+    /// window.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::Error::Unsupported`] for a call too long for the rows (a caller's error: calls are cut to the
+    /// prompt batch), and the GPU's errors copying.
+    #[cfg(gpu)]
+    pub(crate) fn make_window_room(&mut self, n: usize, first: usize) -> crate::error::Result<()> {
+        let len = self.len();
+        let Some(w) = &self.window else { return Ok(()) };
+        if len + n - w.base <= w.rows {
+            return Ok(());
+        }
+        let needed = self.window_start(len, first, w.n_swa);
+        let mut keep = needed.saturating_sub(WINDOW_MARGIN).max(w.base);
+        if len + n - keep > w.rows {
+            keep = needed.max(w.base);
+        }
+        if needed < w.base || len + n - keep > w.rows {
+            return Err(crate::error::Error::Unsupported {
+                path: Default::default(),
+                detail: format!("a call of {n} tokens does not fit the {} rows the sliding-window layers keep", w.rows),
+            });
+        }
+        let (layers, from) = (w.layers.clone(), keep - w.base);
+        if let Some(mut kv) = self.gpu_kv() {
+            kv.move_rows_to_front(&layers, &self.widths, from, len - keep)?;
+        }
+        if let Some(w) = &mut self.window {
+            w.base = keep;
+        }
+        Ok(())
     }
 
     /// Goes back to `checkpoint`: forgets every token after its first `checkpoint.len()` and puts the
@@ -1076,9 +1283,25 @@ impl KvCache {
                 detail: format!("a checkpoint after {n} tokens, and the cache holds {}", self.len()),
             });
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if let (Some(mut kv), Some(saved)) = (self.gpu_kv(), &checkpoint.gpu) {
             kv.load_recurrent(saved)?;
+        }
+        // The window layers' rows: where the cache still holds them, they are where they were; else the saved ones
+        // go to the front.
+        if let Some(saved) = &checkpoint.window
+            && !self.reaches(n)
+        {
+            #[cfg(gpu)]
+            if let Some(mut kv) = self.gpu_kv() {
+                for (layer, (k, v)) in saved.k.iter().zip(&saved.v).enumerate() {
+                    kv.upload_rows(layer, true, 0, k)?;
+                    kv.upload_rows(layer, false, 0, v)?;
+                }
+            }
+            if let Some(w) = &mut self.window {
+                w.base = saved.from;
+            }
         }
         self.recurrent = checkpoint.recurrent.clone();
         self.hyper = checkpoint.hyper.clone();

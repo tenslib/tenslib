@@ -648,6 +648,30 @@ fn fused_experts_split_on_the_second_to_last_axis() {
     assert!(expert_half(root, &f32_tensor("t", &[1.0; 4], vec![4, 1]), false).is_err());
 }
 
+/// A shapes-only load stacks and splits experts to the same shapes and dtypes, with zeros for bytes (nothing
+/// copied), and the flag ends with its guard.
+#[test]
+fn a_shapes_only_load_gives_the_shapes_without_the_experts() {
+    let root = Path::new("dir");
+    let e0 = f32_tensor("e0", &[1.0, 2.0, 3.0, 4.0], vec![2, 2]);
+    let e1 = f32_tensor("e1", &[5.0, 6.0, 7.0, 8.0], vec![2, 2]);
+    let fused = f32_tensor("gate_up", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], vec![2, 4, 1]);
+    {
+        let _shapes = super::tensors::ShapesOnly::set();
+        for spill in [false, true] {
+            let out = stack_experts(root, "s".into(), &[Some(&e0), Some(&e1)], spill).unwrap();
+            assert_eq!((out.shape.as_slice(), out.dtype), (&[2, 2, 2][..], e0.dtype));
+            assert_eq!(f32_values(&out), [0.0; 8]);
+        }
+        let up = expert_half(root, &fused, true).unwrap();
+        assert_eq!((up.shape.as_slice(), f32_values(&up)), (&[2, 2, 1][..], vec![0.0; 4]));
+        // The checks still apply.
+        assert!(stack_experts(root, "x".into(), &[Some(&e0), None], false).is_err());
+    }
+    let up = expert_half(root, &fused, true).unwrap();
+    assert_eq!(f32_values(&up), [3.0, 4.0, 7.0, 8.0]);
+}
+
 #[test]
 fn gemma3_norm_weights_gain_one() {
     let (d, _) = dict(gemma_config());

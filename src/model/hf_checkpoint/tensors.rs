@@ -914,6 +914,68 @@ fn flint_dropped_bias(
     }
 }
 
+thread_local! {
+    /// Set while [`HfCheckpoint::load_shapes`](super::HfCheckpoint::load_shapes) runs on this thread.
+    static SHAPES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread's loading as for shapes only until it is dropped: the expert steps then allocate their tensors
+/// (zeroed pages, which take no memory until written) without copying the experts into them.
+pub(super) struct ShapesOnly;
+
+impl ShapesOnly {
+    pub(super) fn set() -> ShapesOnly {
+        SHAPES_ONLY.with(|f| f.set(true));
+        ShapesOnly
+    }
+
+    fn on() -> bool {
+        SHAPES_ONLY.with(std::cell::Cell::get)
+    }
+}
+
+impl Drop for ShapesOnly {
+    fn drop(&mut self) {
+        SHAPES_ONLY.with(|f| f.set(false));
+    }
+}
+
+/// A zeroed buffer of `len` bytes, for a tensor whose bytes a shapes-only load does not make: a sparse file of the
+/// cache directory, mapped and unlinked, so that it takes neither memory nor disk (an aligned allocation is zeroed by
+/// writing every page, which for a large mixture's experts is more memory than the machine has). In memory where the
+/// cache directory cannot take it.
+fn unfilled(len: usize) -> Result<tensmem::Buffer> {
+    let sparse = (|| {
+        let dir = cache_dir()?;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("shapes-{}-{n}.tmp", std::process::id()));
+        let mapped = std::fs::File::create(&path)
+            .and_then(|f| f.set_len(len as u64))
+            .and_then(|()| tensmem::mmap::map_file(&path).map_err(std::io::Error::other));
+        let removed = std::fs::remove_file(&path);
+        let buffer = mapped?;
+        removed?;
+        Ok::<_, std::io::Error>(buffer)
+    })();
+    match sparse {
+        Ok(buffer) => Ok(buffer),
+        Err(_) => Ok(tensmem::MemoryBackend::allocate(&tensmem::backend::cpu::CpuBackend::new(), len)?),
+    }
+}
+
+/// The directory for tenslib's temporary files: `$XDG_CACHE_HOME/tenslib`, else `~/.cache/tenslib`, made if missing.
+fn cache_dir() -> std::io::Result<std::path::PathBuf> {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
+        .ok_or_else(|| std::io::Error::other("no cache directory (neither XDG_CACHE_HOME nor HOME is set)"))?;
+    let dir = cache.join("tenslib");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 /// One GGUF expert tensor stacked from its per-expert slices, expert 0 first, on a new outermost axis.
 ///
 /// No transpose. A missing expert is a failure, as in the converter, which never writes a block whose experts it
@@ -944,7 +1006,8 @@ pub(super) fn stack_experts(
             ));
         }
     }
-    let buffer = match spill.then(|| stack_to_file(slices)) {
+    let buffer = match (!ShapesOnly::on() && spill).then(|| stack_to_file(slices)) {
+        _ if ShapesOnly::on() => unfilled(each * slices.len())?,
         Some(Ok(buffer)) => buffer,
         other => {
             if let Some(Err(error)) = other {
@@ -969,13 +1032,7 @@ pub(super) fn stack_experts(
 fn stack_to_file(slices: &[Option<&CanonicalTensor>]) -> std::io::Result<tensmem::Buffer> {
     use std::io::Write;
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|d| !d.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
-        .ok_or_else(|| std::io::Error::other("no cache directory (neither XDG_CACHE_HOME nor HOME is set)"))?;
-    let dir = cache.join("tenslib");
-    std::fs::create_dir_all(&dir)?;
+    let dir = cache_dir()?;
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("experts-{}-{n}.tmp", std::process::id()));
     let written = (|| {
@@ -1013,6 +1070,18 @@ pub(super) fn expert_half(root: &Path, tensor: &CanonicalTensor, up: bool) -> Re
     let block = bytes.len() / outer.max(1);
     let half = block / 2;
     debug_assert_eq!(block % rows, 0);
+    if ShapesOnly::on() {
+        let mut shape = tensor.shape.clone();
+        shape[n - 2] /= 2;
+        let data = TensorData::new(Arc::new(unfilled(half * outer)?), 0, half * outer)?;
+        return Ok(CanonicalTensor {
+            name: tensor.name.clone(),
+            dtype: tensor.dtype,
+            shape,
+            data,
+            attrs: tensor.attrs.clone(),
+        });
+    }
     let backend = tensmem::backend::cpu::CpuBackend::new();
     let mut buffer = tensmem::MemoryBackend::allocate(&backend, half * outer)?;
     for o in 0..outer {

@@ -27,8 +27,8 @@
 
 use crate::canonical::{CanonicalFile, Metadata};
 use crate::error::{Error, Result};
-#[cfg(feature = "cuda")]
-use crate::kernels::cuda::steps::*;
+#[cfg(gpu)]
+use crate::kernels::gpu::steps::*;
 use crate::kernels::{self, Matrix, dot, pool};
 
 use super::image::Image;
@@ -121,8 +121,8 @@ struct Block {
 #[derive(Debug)]
 pub struct Tower {
     /// The GPU the blocks run on for a picture of enough patches ([`Tower::set_gpu`]).
-    #[cfg(feature = "cuda")]
-    gpu: Option<std::sync::Arc<crate::kernels::cuda::Gpu>>,
+    #[cfg(gpu)]
+    gpu: Option<std::sync::Arc<crate::kernels::gpu::Gpu>>,
     patch_size: usize,
     pool: usize,
     width: usize,
@@ -244,7 +244,7 @@ impl Tower {
             None => None,
         };
         Ok(Self {
-            #[cfg(feature = "cuda")]
+            #[cfg(gpu)]
             gpu: None,
             sizing: (SizeRule::LlamaCpp, DEFAULT_SOFT_TOKENS),
             patch_size,
@@ -268,8 +268,8 @@ impl Tower {
     }
 
     /// Has the blocks run on `gpu` for pictures of at least [`super::GPU_FROM_PATCHES`] patches (`None`: on the CPU).
-    #[cfg(feature = "cuda")]
-    pub fn set_gpu(&mut self, gpu: Option<std::sync::Arc<crate::kernels::cuda::Gpu>>) {
+    #[cfg(gpu)]
+    pub fn set_gpu(&mut self, gpu: Option<std::sync::Arc<crate::kernels::gpu::Gpu>>) {
         self.gpu = gpu;
     }
 
@@ -280,10 +280,10 @@ impl Tower {
     /// # Errors
     ///
     /// [`Error::Mem`] where the GPU has no room, [`Error::Unsupported`] for weights it has no kernel for.
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     fn blocks_on_gpu(
         &self,
-        gpu: &std::sync::Arc<crate::kernels::cuda::Gpu>,
+        gpu: &std::sync::Arc<crate::kernels::gpu::Gpu>,
         x: &mut [f32],
         n: usize,
         turns: &[(f32, f32)],
@@ -307,9 +307,9 @@ impl Tower {
         // A linear that may clamp what it reads and what it gives (Clamped::apply).
         let clamped = |run: &mut super::gpu::Run,
                        c: &Clamped,
-                       x: &tensmath_cuda::GpuBuffer,
-                       spare: &mut tensmath_cuda::pool::PooledBuffer,
-                       dst: &mut tensmath_cuda::GpuBuffer|
+                       x: &crate::kernels::gpu::GpuBuffer,
+                       spare: &mut crate::kernels::gpu::pool::PooledBuffer,
+                       dst: &mut crate::kernels::gpu::GpuBuffer|
          -> Result<()> {
             let (rows, cols) = (c.weight.rows(), c.weight.cols());
             match c.input {
@@ -518,7 +518,7 @@ impl Tower {
 
         // The blocks: on the GPU for a picture of many patches, where there is one and it has the room; the same
         // bits on either.
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         let on_gpu = match &self.gpu {
             Some(gpu) if n >= super::GPU_FROM_PATCHES => match self.blocks_on_gpu(gpu, &mut x, n, &turns) {
                 Ok(()) => true,
@@ -529,7 +529,7 @@ impl Tower {
             },
             _ => false,
         };
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(gpu))]
         let on_gpu = false;
         for layer in self.blocks.iter().filter(|_| !on_gpu) {
             let mut h = x.clone();

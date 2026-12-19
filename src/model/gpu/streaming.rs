@@ -81,10 +81,10 @@ impl Model {
 /// (`registered`), so that the copies run on their own; without that they still give the same results.
 #[derive(Debug)]
 pub(super) struct Streaming {
-    pub(super) copies: Arc<tensmath_cuda::Stream>,
+    pub(super) copies: Arc<crate::kernels::cuda::Stream>,
     /// Page-locked host memory: one range per buffer that holds streamed weights (a mapped file, usually).
     /// Held for its lifetime, never read.
-    pub(super) _registered: Vec<tensmath_cuda::HostRegistration>,
+    pub(super) _registered: Vec<crate::kernels::cuda::HostRegistration>,
     /// How many bytes of copies may be queued ahead of the matrix in use.
     pub(super) ahead: u64,
     /// From how many tokens a streamed matrix is copied to the GPU rather than computed by the CPU, in the
@@ -152,7 +152,7 @@ pub(super) struct PrefetchState {
     /// The next of `order` to queue.
     pub(super) next: usize,
     /// Queued copies not yet taken, with the event that marks each as done.
-    pub(super) queued: std::collections::VecDeque<(usize, kernels::cuda::GpuWeights, tensmath_cuda::Event, u64)>,
+    pub(super) queued: std::collections::VecDeque<(usize, kernels::cuda::GpuWeights, crate::kernels::cuda::Event, u64)>,
     pub(super) queued_bytes: u64,
 }
 

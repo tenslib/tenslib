@@ -73,13 +73,13 @@
 //!   (`session::place`, its DECISION on Qwen3-30B-A3B; the session's warning says so).
 //! - Heads larger than [`kernels::cuda::MAX_HEAD`] values.
 
-use crate::kernels::cuda::Rewrite;
-use crate::kernels::cuda::steps::*;
+use crate::kernels::gpu::Rewrite;
+use crate::kernels::gpu::steps::*;
 use std::sync::Arc;
 
 use super::{Ffn, KvCache, Linear, Mixer, Model, Qkv};
 use crate::error::{Error, Result};
-use crate::kernels::{self, cuda::Gpu, cuda::GpuVec, cuda::TopChoice};
+use crate::kernels::{self, gpu::Gpu, gpu::GpuVec, gpu::TopChoice};
 use crate::model::config::{Architecture, RopeType};
 
 mod ffn;
@@ -88,12 +88,36 @@ mod inkling;
 mod inputs;
 mod latent;
 mod nemotron;
-// May hold `unsafe` code (see the crate docs, "Unsafe code").
+// May hold `unsafe` code (see the crate docs, "Unsafe code"). Streamed weights cross NVIDIA's PCIe link; an Apple
+// GPU shares the Mac's memory and streams nothing.
 #[allow(unsafe_code)]
+#[cfg(feature = "cuda")]
 mod streaming;
 use inputs::*;
+#[cfg(feature = "cuda")]
 use streaming::*;
+#[cfg(feature = "cuda")]
 pub(super) use streaming::{expert_slices, streaming_ahead};
+
+/// Streamed experts' slices: never asked for on an Apple GPU, to which nothing streams (`streaming.rs` is NVIDIA's).
+#[cfg(not(feature = "cuda"))]
+fn block_slices(_tensors: &[&kernels::Matrix], _n_expert: usize) -> (usize, usize) {
+    unreachable!("nothing streams to an Apple GPU")
+}
+
+#[cfg(not(feature = "cuda"))]
+impl Model {
+    /// A slice of streamed experts: never asked for on an Apple GPU (as [`block_slices`]).
+    fn expert_slice(
+        &self,
+        _gpu: &Arc<Gpu>,
+        _m: &kernels::Matrix,
+        _per: usize,
+        _slice: usize,
+    ) -> Result<kernels::gpu::OnGpu<'_>> {
+        unreachable!("nothing streams to an Apple GPU")
+    }
+}
 
 /// What a [`Linear`] needs on the GPU besides its weights: its bias.
 #[derive(Debug)]
@@ -171,7 +195,7 @@ struct GpuShared {
     /// `ffn_gate_inp_shexp`, `[1, n_embd]` in F32: its product with a row is `kernels::dot` of the two,
     /// since the product kernels compute the defined dot (`kernels::cuda`). `None` for deepseek2's shared
     /// experts, which are added ungated.
-    gate_inp: Option<kernels::cuda::GpuWeights>,
+    gate_inp: Option<kernels::gpu::GpuWeights>,
 }
 
 /// Everything of a model that the GPU forward pass needs besides the weight matrices, which the
@@ -187,6 +211,7 @@ pub(super) struct GpuForward {
     /// gemma4's per-layer inputs: `per_layer_model_proj` and `per_layer_proj_norm`.
     per_layer: Option<(GpuLinear, GpuVec)>,
     /// The means of copying streamed matrices in ahead of their use; `None` when none is streamed.
+    #[cfg(feature = "cuda")]
     streaming: Option<Streaming>,
     /// deepseek2's latent attention: the ids 0, 1, ... of its heads (u32 bits), which its products of one token read as
     /// a mixture's chosen experts (`Model::absorbed_attention_on_gpu`); made once, not for every block of every token.
@@ -200,31 +225,35 @@ pub(super) struct GpuForward {
 }
 
 /// See [`streaming_ahead`].
+#[cfg(feature = "cuda")]
 const AHEAD_MIN_BYTES: u64 = 64 << 20;
 
 /// The bytes of a slice of a streamed expert tensor at most: copied and computed a slice at a time, a block's
 /// experts need room for a few slices on the GPU rather than three whole tensors (Qwen3-30B-A3B: 113 MB each,
 /// whose room cost generation 11% in experts kept on the CPU).
+#[cfg(feature = "cuda")]
 const EXPERT_SLICE_BYTES: usize = 16 << 20;
 
 /// The largest switch point [`Streaming::new`] sets for a mixture's experts, whose CPU products for one token
 /// touch a share of the block's experts only.
+#[cfg(feature = "cuda")]
 const EXPERTS_COPY_FROM_MAX: usize = 4096;
 
 /// The largest switch point [`Streaming::new`] sets: a CPU so fast or a link so slow that the CPU should take
 /// prompts of hundreds of tokens is outside what the rates were fitted on, so a call of that size copies.
+#[cfg(feature = "cuda")]
 const PROMPT_COPY_FROM_MAX: usize = 256;
 
 /// A call's logits, still in the GPU's scratch memory ([`super::Logits`]).
 #[derive(Debug)]
 pub(crate) struct GpuLogits {
     gpu: Arc<Gpu>,
-    buffer: tensmath_cuda::pool::PooledBuffer,
+    buffer: crate::kernels::gpu::pool::PooledBuffer,
 }
 
 impl GpuLogits {
     /// The logits at the start of `buffer`, a scratch buffer of `gpu`.
-    pub(super) fn new(gpu: Arc<Gpu>, buffer: tensmath_cuda::pool::PooledBuffer) -> Self {
+    pub(super) fn new(gpu: Arc<Gpu>, buffer: crate::kernels::gpu::pool::PooledBuffer) -> Self {
         GpuLogits { gpu, buffer }
     }
 
@@ -247,6 +276,10 @@ impl GpuLogits {
 /// Whether a quantised cache's rotations and stores are one launch (`GraphGpu::kv_rotate_store`): yes unless the
 /// environment sets TENSLIB_ONE_STORE to 0 (to compare with the separate kernels; the same bits).
 fn one_store() -> bool {
+    // NVIDIA's launch alone: an Apple GPU takes the separate kernels (RoPE, the rotations, the stores; the same bits).
+    if cfg!(not(feature = "cuda")) {
+        return false;
+    }
     static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ONE.get_or_init(|| std::env::var_os("TENSLIB_ONE_STORE").is_none_or(|v| v != "0"))
 }
@@ -404,7 +437,7 @@ impl GpuForward {
                         Some(values) => {
                             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
                             let dtype = crate::dtype::DTypeId::Float32;
-                            match kernels::cuda::GpuWeights::upload(gpu, dtype, &bytes, 4 * embd, embd)? {
+                            match kernels::gpu::GpuWeights::upload(gpu, dtype, &bytes, 4 * embd, embd)? {
                                 Some(w) => Some(w),
                                 None => return Ok(None),
                             }
@@ -485,13 +518,17 @@ impl GpuForward {
             Some(pli) => Some((fit_linear!(&pli.model_proj), fit!(&pli.proj_norm))),
             None => None,
         };
-        let streamed = model.streamed_in_order();
-        let measured = model.measured_rates.clone();
-        // A mixture streams its experts only (`Model::stream_rest_to`); their switch point counts the share of
-        // them a token uses.
+        #[cfg(feature = "cuda")]
+        let streaming = {
+            let streamed = model.streamed_in_order();
+            let measured = model.measured_rates.clone();
+            // A mixture streams its experts only (`Model::stream_rest_to`); their switch point counts the share of
+            // them a token uses.
+            let c = &model.config;
+            let share = (c.n_expert > 0).then(|| (c.n_expert_used as f64 / c.n_expert as f64, c.n_expert));
+            if streamed.is_empty() { None } else { Some(Streaming::new(gpu, &streamed, measured, share)?) }
+        };
         let c = &model.config;
-        let share = (c.n_expert > 0).then(|| (c.n_expert_used as f64 / c.n_expert as f64, c.n_expert));
-        let streaming = if streamed.is_empty() { None } else { Some(Streaming::new(gpu, &streamed, measured, share)?) };
         let head_ids = match c.mla {
             Some(_) => Some(fit!(&(0..c.n_head as u32).map(f32::from_bits).collect::<Vec<_>>())),
             None => None,
@@ -527,13 +564,14 @@ impl GpuForward {
             output: fit_linear!(&model.output),
             ones,
             per_layer,
+            #[cfg(feature = "cuda")]
             streaming,
             head_ids,
         }))
     }
 
     /// The GPU this runs on.
-    pub(super) fn gpu(&self) -> &Arc<Gpu> {
+    pub(crate) fn gpu(&self) -> &Arc<Gpu> {
         &self.gpu
     }
 }
@@ -551,7 +589,7 @@ impl GpuForward {
 /// In the exact mode all three give the same bits.
 struct Weights<'a> {
     matrix: &'a kernels::Matrix,
-    gpu: Option<kernels::cuda::OnGpu<'a>>,
+    gpu: Option<kernels::gpu::OnGpu<'a>>,
 }
 
 impl Model {
@@ -566,6 +604,19 @@ impl Model {
         let Some(gpu) = l.w.streamed_to() else {
             return Ok(Weights { matrix: &l.w, gpu: Some(l.w.on_gpu()?.expect("every matrix is on the GPU")) });
         };
+        // Nothing streams to an Apple GPU (the matrix stays with the CPU's products).
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (gpu, n);
+            Ok(Weights { matrix: &l.w, gpu: None })
+        }
+        #[cfg(feature = "cuda")]
+        self.weights_streamed(l, n, gpu)
+    }
+
+    /// [`Model::weights`] of a streamed matrix: copied in ahead or now for a prompt, else the CPU's products.
+    #[cfg(feature = "cuda")]
+    fn weights_streamed<'a>(&'a self, l: &'a Linear, n: usize, gpu: &Arc<Gpu>) -> Result<Weights<'a>> {
         let streaming = self.gpu_forward.as_deref().and_then(|g| g.streaming.as_ref());
         if streaming.is_none_or(|s| n < s.copy_from(l.w.precision())) {
             return Ok(Weights { matrix: &l.w, gpu: None });
@@ -575,11 +626,11 @@ impl Model {
         if let Some(s) = streaming {
             let key = std::ptr::from_ref(&l.w) as usize;
             if let Some(prefetched) = s.take(gpu, key)? {
-                return Ok(Weights { matrix: &l.w, gpu: Some(kernels::cuda::OnGpu::Prefetched(prefetched)) });
+                return Ok(Weights { matrix: &l.w, gpu: Some(kernels::gpu::OnGpu::Prefetched(prefetched)) });
             }
-            if let Some(kernels::cuda::OnGpu::Staged(weights)) = l.w.on_gpu()? {
-                let prefetched = kernels::cuda::Prefetched { weights, copies: Arc::clone(&s.copies) };
-                return Ok(Weights { matrix: &l.w, gpu: Some(kernels::cuda::OnGpu::Prefetched(prefetched)) });
+            if let Some(kernels::gpu::OnGpu::Staged(weights)) = l.w.on_gpu()? {
+                let prefetched = kernels::gpu::Prefetched { weights, copies: Arc::clone(&s.copies) };
+                return Ok(Weights { matrix: &l.w, gpu: Some(kernels::gpu::OnGpu::Prefetched(prefetched)) });
             }
         }
         Ok(Weights { matrix: &l.w, gpu: Some(l.w.on_gpu()?.expect("streamed matrices have a GPU kernel")) })
@@ -650,6 +701,11 @@ impl Model {
         if self.pass_on_cpu_only() {
             return Ok(false);
         }
+        // On an Apple GPU, the families whose every step is ported (`kernels::metal`) alone.
+        #[cfg(not(feature = "cuda"))]
+        if !self.metal_covers() {
+            return Ok(false);
+        }
         let output = &self.output.w;
         let Some(gpu) = output.gpu_weights().map(|w| w.gpu()).or(output.streamed_to()).map(Arc::clone) else {
             return Ok(false);
@@ -666,11 +722,24 @@ impl Model {
             (None, Some(s)) => s.d_conv,
             (None, None) => self.config.l_cache,
         };
-        if !all_on_gpu || widest_head > kernels::cuda::MAX_HEAD || taps > kernels::cuda::MAX_CONV {
+        if !all_on_gpu || widest_head > kernels::gpu::MAX_HEAD || taps > kernels::gpu::MAX_CONV {
             return Ok(false);
         }
         self.gpu_forward = GpuForward::new(self, &gpu)?.map(Arc::new);
         Ok(self.gpu_forward.is_some())
+    }
+
+    /// Whether every step of this model's pass is on an Apple GPU yet (`kernels::metal`): blocks of attention (no
+    /// per-head gate) and dense feed-forwards, none of the families with parts of their own.
+    #[cfg(not(feature = "cuda"))]
+    fn metal_covers(&self) -> bool {
+        use super::{Ffn, Mixer};
+        self.blocks.iter().all(|b| {
+            matches!(
+                &b.mixer,
+                Mixer::Attention { .. } | Mixer::ShortConv(_) | Mixer::Linear(_) | Mixer::Kda(_) | Mixer::Mla(_)
+            ) && matches!(b.ffn, Ffn::Dense { .. } | Ffn::Split { .. } | Ffn::Experts { .. })
+        })
     }
 
     /// [`Model::forward`] on the GPU, with the cache's keys and values in GPU memory. The caller has
@@ -738,11 +807,13 @@ impl Model {
         let embd = c.n_embd;
         // A prompt's streamed matrices are copied in ahead of their use ([`Streaming`]); `_call` ends the
         // copies however this call ends.
+        #[cfg(feature = "cuda")]
         if let Some(s) = &g.streaming
             && n >= REFINE_FROM_TOKENS
         {
             s.refine(self.precision)?;
         }
+        #[cfg(feature = "cuda")]
         let _call = match &g.streaming {
             Some(s) if n >= s.copy_from(self.precision) => {
                 let order = self.streamed_sources()?;
@@ -852,6 +923,29 @@ impl Model {
             Vec::new()
         } else {
             visible_runs(&cpos, pos.iter().copied(), Some(c.n_swa), block_end)?
+        };
+        // Window layers kept to their window (`kv_cache::WindowRows`): their row 0 holds token `window_base`, so their
+        // runs and their new rows count from there. Every window block reads such a layer (`Model::window_rows`).
+        let (window_base, windowed) = match cache.window() {
+            Some(w) => (w.base, w.layers.clone()),
+            None => (0, Vec::new()),
+        };
+        let ranges_swa = if window_base == 0 {
+            ranges_swa
+        } else {
+            ranges_swa
+                .into_iter()
+                .map(|(lo, hi)| match (lo < hi, lo >= window_base) {
+                    (false, _) => Ok((0, 0)),
+                    (true, true) => Ok((lo - window_base, hi - window_base)),
+                    (true, false) => Err(Error::Unsupported {
+                        path: Default::default(),
+                        detail: format!(
+                            "a window layer's run from token {lo}, before its first row kept ({window_base})"
+                        ),
+                    }),
+                })
+                .collect::<Result<Vec<_>>>()?
         };
 
         // Working memory. `by` holds the products in the matrix kernels' layout before `finish`
@@ -1008,6 +1102,8 @@ impl Model {
             let (qw, kvw, d) = (shape.q_width(), shape.kv_width(), shape.d);
             let stores_kv = il < c.n_layer_kv;
             let source = c.kv_layer(il);
+            // Where this block's new rows go: after the cache's, counted from the window's first row kept.
+            let store_at = if windowed.get(il).copied().unwrap_or(false) { start - window_base } else { start };
             // The tables of this block's kind (cos and sin, the tokens' visible runs and their bounds), from
             // the first token still in the pass.
             let (cs_at, block_ranges, bounds_at) = if window {
@@ -1154,12 +1250,16 @@ impl Model {
                     // apply_group, so linear_group: always `v * s + b`. Q, K and V side by side in `mixed` (rows
                     // of cw); the decay projection in `kda_decay`, beta in `beta`, the output gate in `z`.
                     let mut hin = FastInput::new(self, h.buffer(), 0, embd, n);
-                    let mut product =
-                        |l: &Linear, gl: &GpuLinear, dst: &mut tensmath_cuda::GpuBuffer, at: usize, rows: usize, ld| {
-                            let s = l.scale.as_ref().map_or(1.0, |s| s[0]);
-                            let w = self.weights(l, n)?;
-                            product_into(gpu, &mut hin, &w, 0, rows, dst, at, ld, gl.bias.as_ref(), true, s)
-                        };
+                    let mut product = |l: &Linear,
+                                       gl: &GpuLinear,
+                                       dst: &mut crate::kernels::gpu::GpuBuffer,
+                                       at: usize,
+                                       rows: usize,
+                                       ld| {
+                        let s = l.scale.as_ref().map_or(1.0, |s| s[0]);
+                        let w = self.weights(l, n)?;
+                        product_into(gpu, &mut hin, &w, 0, rows, dst, at, ld, gl.bias.as_ref(), true, s)
+                    };
                     for (i, l) in [&kda.q, &kda.k, &kda.v].into_iter().enumerate() {
                         product(l, &gb.qkv[i], mixed.buffer_mut(), i * hs, hs, cw)?;
                     }
@@ -1368,7 +1468,7 @@ impl Model {
                     self.products_parts(gpu, &parts, h.buffer(), 0, n * embd, n, by.buffer_mut())?;
                     // linear_group: always `v * s + b`.
                     let finish =
-                        |gpu: &Gpu, l: &Linear, gl: &GpuLinear, at: usize, dst: &mut tensmath_cuda::GpuBuffer| {
+                        |gpu: &Gpu, l: &Linear, gl: &GpuLinear, at: usize, dst: &mut crate::kernels::gpu::GpuBuffer| {
                             let s = l.scale.as_ref().map_or(1.0, |s| s[0]);
                             gpu.finish(by.buffer(), at, dst, 0, gl.bias.as_ref(), n, kvw, 0, kvw, true, s)
                         };
@@ -1464,7 +1564,7 @@ impl Model {
             // gemma4: V divided by its RMS per head, with no weight. Then the query's and the keys' norms; all of
             // them in one launch (`Gpu::rms_norm_parts`).
             // UPSTREAM llama.cpp f6d944f6d5d3 src/models/gemma4.cpp llama_model_gemma4::graph::graph
-            let mut norms: Vec<(&mut tensmath_cuda::GpuBuffer, usize, &GpuVec)> = Vec::new();
+            let mut norms: Vec<(&mut crate::kernels::gpu::GpuBuffer, usize, &GpuVec)> = Vec::new();
             if gemma4 && stores_kv {
                 let ones = &g.ones.iter().find(|(size, _)| *size == d).expect("ones for every head size").1;
                 norms.push((v.buffer_mut(), n * shape.n_head_kv, ones));
@@ -1514,7 +1614,7 @@ impl Model {
             // hunyuan-dense normalises K and Q after RoPE, not before, as in `forward`.
             // UPSTREAM llama.cpp f6d944f6d5d3 src/models/hunyuan-vl.cpp llama_model_hunyuan_vl::graph::graph
             if norm_after_rope {
-                let mut norms: Vec<(&mut tensmath_cuda::GpuBuffer, usize, &GpuVec)> = Vec::new();
+                let mut norms: Vec<(&mut crate::kernels::gpu::GpuBuffer, usize, &GpuVec)> = Vec::new();
                 if let Some(kn) = &gb.k_norm {
                     norms.push((k.buffer_mut(), n * shape.n_head_kv, kn));
                 }
@@ -1532,7 +1632,7 @@ impl Model {
                 let kvs = &mut *kv;
                 let stores = (&mut kvs.k[il], &mut kvs.v[il]);
                 let (widths, rotations) = ((qw, kvw), (rot_k, rot_v));
-                let rope = rope_in_store.then_some(crate::kernels::cuda::steps::KvRope {
+                let rope = rope_in_store.then_some(crate::kernels::gpu::steps::KvRope {
                     cs: cs.buffer(),
                     cs_at,
                     n_rot: shape.n_rot,
@@ -1544,7 +1644,7 @@ impl Model {
                     k.buffer(),
                     v.buffer(),
                     stores,
-                    start,
+                    store_at,
                     n,
                     widths,
                     rotations,
@@ -1567,13 +1667,13 @@ impl Model {
                 if kt.is_quantised() || vt.is_quantised() {
                     for (x, dst, ty) in [(k.buffer(), kd, kt), (v.buffer(), vd, vt)] {
                         if ty.is_quantised() {
-                            gpu.kv_store_quant(x, dst, start, n, kvw, ty)?;
+                            gpu.kv_store_quant(x, dst, store_at, n, kvw, ty)?;
                         } else {
-                            gpu.kv_store(x, 0, dst, start * kvw, n * kvw)?;
+                            gpu.kv_store(x, 0, dst, store_at * kvw, n * kvw)?;
                         }
                     }
                 } else {
-                    gpu.kv_store2(k.buffer(), v.buffer(), kd, vd, start * kvw, n * kvw)?;
+                    gpu.kv_store2(k.buffer(), v.buffer(), kd, vd, store_at * kvw, n * kvw)?;
                 }
             }
             let source_kvw = c.kv_source_shape(il).kv_width();
@@ -1796,11 +1896,11 @@ impl Model {
         &self,
         gpu: &Gpu,
         parts: &[(&Weights, usize, usize)],
-        x: &tensmath_cuda::GpuBuffer,
+        x: &crate::kernels::gpu::GpuBuffer,
         x_at: usize,
         x_len: usize,
         n: usize,
-        y: &mut tensmath_cuda::GpuBuffer,
+        y: &mut crate::kernels::gpu::GpuBuffer,
     ) -> Result<()> {
         let on_gpu: Option<Vec<_>> =
             parts.iter().map(|(w, first, rows)| Some((w.gpu.as_deref()?, *first, *rows))).collect();
@@ -1818,16 +1918,16 @@ impl Model {
 
     fn launch_products(
         &self,
-        parts: &[(&kernels::cuda::GpuWeights, usize, usize)],
-        x: &tensmath_cuda::GpuBuffer,
+        parts: &[(&kernels::gpu::GpuWeights, usize, usize)],
+        x: &crate::kernels::gpu::GpuBuffer,
         x_at: usize,
         x_len: usize,
         n: usize,
-        y: &mut tensmath_cuda::GpuBuffer,
+        y: &mut crate::kernels::gpu::GpuBuffer,
     ) -> Result<()> {
         match self.precision {
-            super::Precision::Fast => Ok(kernels::cuda::launch_products_fast(parts, x, x_at, x_len, n, y)?),
-            super::Precision::Exact => Ok(kernels::cuda::launch_products(parts, x, x_at, x_len, n, y)?),
+            super::Precision::Fast => Ok(kernels::gpu::launch_products_fast(parts, x, x_at, x_len, n, y)?),
+            super::Precision::Exact => Ok(kernels::gpu::launch_products(parts, x, x_at, x_len, n, y)?),
         }
     }
 
@@ -1840,9 +1940,9 @@ impl Model {
         gpu: &Gpu,
         l: &Linear,
         gl: &GpuLinear,
-        x: &tensmath_cuda::GpuBuffer,
+        x: &crate::kernels::gpu::GpuBuffer,
         n: usize,
-        dst: &mut tensmath_cuda::GpuBuffer,
+        dst: &mut crate::kernels::gpu::GpuBuffer,
         dst_at: usize,
         x_at: usize,
     ) -> Result<()> {
@@ -1858,7 +1958,7 @@ impl Model {
         l: &Linear,
         gl: &GpuLinear,
         input: &mut FastInput,
-        dst: &mut tensmath_cuda::GpuBuffer,
+        dst: &mut crate::kernels::gpu::GpuBuffer,
         dst_at: usize,
     ) -> Result<()> {
         let held = self.weights(l, input.n)?;

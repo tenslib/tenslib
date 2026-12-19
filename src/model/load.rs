@@ -822,7 +822,7 @@ impl Model {
             deepseek4,
             glm5,
             nemotron,
-            #[cfg(feature = "cuda")]
+            #[cfg(gpu)]
             gpu_forward: None,
             #[cfg(feature = "cuda")]
             measured_rates: None,

@@ -97,8 +97,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if whole { "the whole forward pass on the GPU" } else { "only the products on the GPU" }
             );
         }
-        #[cfg(not(feature = "cuda"))]
-        return Err(format!("CHECK_DEVICE={device} needs a build with --features cuda").into());
+        // CHECK_DEVICE=metal: the Mac's GPU (a build with the `metal` feature and without `cuda`).
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        {
+            let gpu = std::sync::Arc::new(tenslib::kernels::metal::Gpu::open()?);
+            let placement = model.place_on_gpu(&gpu, None)?;
+            let whole = std::env::var_os("CHECK_GPU_PRODUCTS_ONLY").is_none() && model.enable_gpu_forward()?;
+            eprintln!(
+                "{} matrices on {}, {} on the CPU; {}",
+                placement.on_gpu,
+                placement.device,
+                placement.on_cpu,
+                if whole { "the whole forward pass on the GPU" } else { "only the products on the GPU" }
+            );
+        }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        return Err(format!("CHECK_DEVICE={device} needs a build with --features cuda or metal").into());
     }
     // CHECK_FP4=1: the 4-bit prompt mode (Model::set_fp4_prompts) on top of CHECK_MODE=fast, where the GPU has it.
     if std::env::var_os("CHECK_FP4").is_some() {
@@ -182,10 +196,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::io::stdout().write_all(&bytes)?;
         return Ok(());
     }
+    // CHECK_BATCH=b runs the ids in calls of b tokens, as a session feeds a long prompt (`Model::gpu_prompt_plan`
+    // bounds a call's working memory, the attention's scores among it), each call reading the earlier ones' keys and
+    // values from the cache; the logits after the last id.
     // CHECK_SPLIT=k runs the first k ids as one call and the rest as a second, which reads the first
     // call's keys and values from the cache, as a reply does.
-    let mut logits = match std::env::var("CHECK_SPLIT") {
-        Ok(k) => {
+    let batch = std::env::var("CHECK_BATCH").ok().map(|b| b.parse::<usize>()).transpose()?;
+    let mut logits = match (batch, std::env::var("CHECK_SPLIT")) {
+        (Some(b), _) => {
+            let mut last = None;
+            for part in tokens.chunks(b.max(1)) {
+                last = Some(model.forward(part, &mut cache)?);
+            }
+            last.ok_or("CHECK_BATCH needs ids")?
+        }
+        (None, Ok(k)) => {
             let k: usize = k.parse()?;
             model.forward(&tokens[..k], &mut cache)?;
             let started = std::time::Instant::now();
@@ -193,7 +218,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("the ids after the first {k} took {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
             last
         }
-        Err(_) => model.forward(&tokens, &mut cache)?,
+        (None, Err(_)) => model.forward(&tokens, &mut cache)?,
     };
     let Some(count) = greedy else {
         let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();

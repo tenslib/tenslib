@@ -12,17 +12,17 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn latent_attention_on_gpu(
         &self,
-        gpu: &kernels::cuda::Gpu,
+        gpu: &kernels::gpu::Gpu,
         m: &crate::model::Mla,
         gb: &GpuBlock,
-        h: &tensmath_cuda::GpuBuffer,
-        out: &mut tensmath_cuda::pool::PooledBuffer,
+        h: &crate::kernels::gpu::GpuBuffer,
+        out: &mut crate::kernels::gpu::pool::PooledBuffer,
         n: usize,
         il: usize,
         start: usize,
-        kv: &mut kernels::cuda::GpuKv,
+        kv: &mut kernels::gpu::GpuKv,
         kq_scale: f32,
-        rope: (&tensmath_cuda::GpuBuffer, usize, &[(usize, usize)], usize),
+        rope: (&crate::kernels::gpu::GpuBuffer, usize, &[(usize, usize)], usize),
     ) -> Result<()> {
         let c = &self.config;
         let ml = c.mla.expect("a latent-attention block has its sizes");
@@ -114,17 +114,17 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn absorbed_attention_on_gpu(
         &self,
-        gpu: &kernels::cuda::Gpu,
+        gpu: &kernels::gpu::Gpu,
         k_b: &kernels::Matrix,
         v_b: &kernels::Matrix,
-        parts: (&tensmath_cuda::GpuBuffer, &tensmath_cuda::GpuBuffer, &tensmath_cuda::GpuBuffer),
-        out: &mut tensmath_cuda::pool::PooledBuffer,
+        parts: (&crate::kernels::gpu::GpuBuffer, &crate::kernels::gpu::GpuBuffer, &crate::kernels::gpu::GpuBuffer),
+        out: &mut crate::kernels::gpu::pool::PooledBuffer,
         n: usize,
         il: usize,
         start: usize,
-        kv: &mut kernels::cuda::GpuKv,
+        kv: &mut kernels::gpu::GpuKv,
         kq_scale: f32,
-        rope: (&tensmath_cuda::GpuBuffer, usize, &[(usize, usize)], usize),
+        rope: (&crate::kernels::gpu::GpuBuffer, usize, &[(usize, usize)], usize),
     ) -> Result<()> {
         let c = &self.config;
         let ml = c.mla.expect("a latent-attention block has its sizes");
@@ -143,11 +143,11 @@ impl Model {
         let fast = self.precision == crate::model::Precision::Fast;
         let ids = self.gpu_forward.as_deref().and_then(|g| g.head_ids.as_ref()).map(|v| v.buffer());
         let one = n == 1 && kb.gpu.is_some() && vb.gpu.is_some() && ids.is_some();
-        let heads_product = |w: &kernels::cuda::GpuWeights,
+        let heads_product = |w: &kernels::gpu::GpuWeights,
                              expert_rows: usize,
-                             x: &tensmath_cuda::GpuBuffer,
+                             x: &crate::kernels::gpu::GpuBuffer,
                              cols: usize,
-                             dst: &mut tensmath_cuda::GpuBuffer|
+                             dst: &mut crate::kernels::gpu::GpuBuffer|
          -> Result<()> {
             let ids = ids.expect("one token");
             if fast && let Some(packing) = w.fast_packing() {

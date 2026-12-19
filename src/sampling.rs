@@ -1694,10 +1694,10 @@ mod tests {
     /// `sample_from` logits on a GPU against `sample` of the same logits on the host: the same tokens, step
     /// after step (so the same history and the same draws), for chains that take the best logits from the
     /// GPU and chains that do not.
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     #[test]
     fn sampling_from_logits_on_the_gpu_draws_the_same_tokens() {
-        let Some((gpu, _guard)) = crate::kernels::cuda::testing::gpu() else { return };
+        let Some((gpu, _guard)) = crate::kernels::gpu::testing::gpu() else { return };
         const N: usize = 50_000;
         let logits_at = |step: u32| -> Vec<f32> {
             let mut logits: Vec<f32> = (0..N as u32)
@@ -1737,7 +1737,11 @@ mod tests {
                 let mut there = Logits::on_gpu(std::sync::Arc::clone(&gpu), buffer, N);
                 let (a, b) = (host.sample(&logits), device.sample_from(&mut there).unwrap());
                 assert_eq!(a, b, "step {step} with {params:?}");
-                assert_eq!(there.is_on_host(), !from_gpu, "step {step} with {params:?}");
+                // An Apple GPU chooses no best logits yet (`GraphGpu::top_logits` says None): the logits come back
+                // whole, and the tokens are the same.
+                if cfg!(feature = "cuda") {
+                    assert_eq!(there.is_on_host(), !from_gpu, "step {step} with {params:?}");
+                }
                 host.accept(a);
                 device.accept(b);
             }

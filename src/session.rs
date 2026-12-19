@@ -551,17 +551,19 @@ struct Draft {
 /// Where a model's matrix products are computed. The reply is the same on every device: the GPU
 /// kernels return the bits of the CPU code (`kernels::cuda`).
 ///
-/// Parsed from `auto`, `cpu`, `cuda` (the first GPU) or `cuda:N`.
+/// Parsed from `auto`, `cpu`, `cuda` (the first GPU), `cuda:N` or `metal` (a Mac's GPU).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceChoice {
-    /// The first NVIDIA GPU if this build supports GPUs and the machine has one that can be used;
-    /// the CPU otherwise. A machine without a GPU is not told so.
+    /// The GPU this build drives if the machine has one that can be used (the first NVIDIA GPU; on a Mac built for
+    /// it, its own GPU); the CPU otherwise. A machine without a GPU is not told so.
     #[default]
     Auto,
     /// The CPU, also on a machine with a GPU.
     Cpu,
     /// The NVIDIA GPU with this ordinal. An error if it cannot be used.
     Cuda(u32),
+    /// The Mac's GPU, through Metal (a build with the `metal` feature). An error if it cannot be used.
+    Metal,
 }
 
 impl std::str::FromStr for DeviceChoice {
@@ -573,10 +575,11 @@ impl std::str::FromStr for DeviceChoice {
         }
         let device: tensmem::DeviceId = text.parse().map_err(|_| Error::Unsupported {
             path: Default::default(),
-            detail: format!("{text:?} is not a device; give auto, cpu, cuda or cuda:N"),
+            detail: format!("{text:?} is not a device; give auto, cpu, cuda, cuda:N or metal"),
         })?;
         Ok(match device.kind() {
             tensmem::DeviceKind::Cuda => DeviceChoice::Cuda(device.ordinal()),
+            tensmem::DeviceKind::Metal => DeviceChoice::Metal,
             _ => DeviceChoice::Cpu,
         })
     }
@@ -1264,8 +1267,10 @@ fn most_likely(logits: &mut Logits) -> Result<u32> {
 /// Places a drafter that runs beside the model (an MTP block, an assistant) on the GPU of `device` (the first, for any
 /// choice but a given one), wholly or not at all; says where it runs.
 fn place_drafter(drafter: &mut Model, device: DeviceChoice, n_ctx: usize, loading: &mut Loading) -> String {
+    // The build's GPU: a given NVIDIA GPU or the first; the Mac's in a build for Apple GPUs.
     let choice = match device {
         DeviceChoice::Cuda(n) => DeviceChoice::Cuda(n),
+        _ if cfg!(all(feature = "metal", not(feature = "cuda"))) => DeviceChoice::Metal,
         _ => DeviceChoice::Cuda(0),
     };
     let (mut ctx, mut notes, mut plan) = (n_ctx, Vec::new(), None);
@@ -1360,13 +1365,13 @@ fn place(
 ) -> Result<String> {
     let ordinal = match choice {
         DeviceChoice::Cpu => return Ok("cpu".to_string()),
-        DeviceChoice::Auto => 0,
+        DeviceChoice::Auto | DeviceChoice::Metal => 0,
         DeviceChoice::Cuda(ordinal) => ordinal,
     };
     // A Hadamard-folded weight needs its input transformed first, which the CPU pass does (`kernels::linear_rows`,
     // `linear_group`) and the GPU pass does not: such a model runs the CPU pass with its matrix products on the GPU.
     let folded = model.hadamard_folded();
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
     {
         // Nothing to place: this build has no GPU code.
         let _ = (&model, &warnings, max_bytes, reserve, &n_ctx, may_shrink, &plan, &placed, folded);
@@ -1378,8 +1383,19 @@ fn place(
                      `cuda` feature)"
                 ),
             }),
+            DeviceChoice::Metal => Err(Error::Unsupported {
+                path: Default::default(),
+                detail: "metal was asked for, and this program was built without Apple GPU support (the `metal` \
+                         feature)"
+                    .into(),
+            }),
             _ => Ok("cpu".to_string()),
         }
+    }
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    {
+        let _ = (reserve, &plan, ordinal);
+        place_on_metal(model, choice, max_bytes, n_ctx, may_shrink, warnings, folded, placed)
     }
     #[cfg(feature = "cuda")]
     {
@@ -1641,6 +1657,107 @@ fn place(
             Ok(format!("{} ({name}; matrix products only)", placement.device))
         }
     }
+}
+
+/// [`place`] on a Mac's GPU (`kernels::metal`). The GPU shares the Mac's memory: the room is what Metal recommends a
+/// program use at most (its working set), and nothing is streamed. The whole pass runs there where the model's
+/// families are ported (`Model::enable_gpu_forward`) and the weights and the cache fit (the default context made
+/// smaller where that lets them, as on an NVIDIA GPU); otherwise the matrix products of as many matrices as fit.
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+#[allow(clippy::too_many_arguments)]
+fn place_on_metal(
+    model: &mut Model,
+    choice: DeviceChoice,
+    max_bytes: Option<u64>,
+    n_ctx: &mut usize,
+    may_shrink: bool,
+    warnings: &mut Vec<String>,
+    folded: bool,
+    placed: &mut dyn FnMut(tensmem::DeviceId, u64),
+) -> Result<String> {
+    if let DeviceChoice::Cuda(ordinal) = choice {
+        return Err(Error::Unsupported {
+            path: Default::default(),
+            detail: format!(
+                "cuda:{ordinal} was asked for, and this program drives Apple GPUs (the `metal` feature), not NVIDIA's"
+            ),
+        });
+    }
+    let gpu = match crate::kernels::metal::Gpu::open() {
+        Ok(gpu) => std::sync::Arc::new(gpu),
+        Err(crate::kernels::metal::Error::NoDevice(_)) if choice == DeviceChoice::Auto => return Ok("cpu".into()),
+        Err(error) if choice == DeviceChoice::Auto => {
+            warnings.push(format!("the GPU is not used ({error}); running on the CPU"));
+            return Ok("cpu".to_string());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // The norm weights and biases: a few megabytes at most; this is a generous bound.
+    const SMALL_TENSORS: u64 = 64 << 20;
+    let room = max_bytes.map_or(gpu.working_set(), |limit| limit.min(gpu.working_set()));
+    let weights = model.weight_bytes();
+    let mut whole_fits = !folded && weights + model.kv_cache_bytes(*n_ctx) + SMALL_TENSORS <= room;
+    // The largest context whose cache fits beside the weights, as on an NVIDIA GPU (`place`).
+    let fitting = {
+        let (fixed, per_token) = (model.kv_cache_bytes(0), model.kv_cache_bytes(1) - model.kv_cache_bytes(0));
+        let spare = room.saturating_sub(weights + SMALL_TENSORS + fixed);
+        let n = (spare / per_token.max(1)) as usize / 256 * 256;
+        let floor = match model.context_boundary() {
+            Some(boundary) if *n_ctx > boundary => (boundary + 1).max(MIN_FITTED_CTX),
+            _ => MIN_FITTED_CTX,
+        };
+        (n >= floor && n < *n_ctx).then_some(n)
+    };
+    let device = crate::kernels::metal::device_id(0);
+    if !folded
+        && !whole_fits
+        && let Some(n) = fitting
+        && may_shrink
+    {
+        warnings.push(format!(
+            "the context is {n} tokens rather than {}, so that the whole model and its cache fit on {device}; set the \
+             context size to choose another (a larger one runs with only the matrix products on the GPU)",
+            *n_ctx
+        ));
+        *n_ctx = n;
+        whole_fits = true;
+    }
+    let limit =
+        if whole_fits { max_bytes } else { Some(room.saturating_sub(model.kv_cache_bytes(*n_ctx) + SMALL_TENSORS)) };
+    let placement = model.place_on_gpu_reporting(&gpu, limit, &mut |bytes| placed(device, bytes))?;
+    let whole = !folded && whole_fits && placement.on_cpu == 0 && model.enable_gpu_forward()?;
+    let name = gpu.name();
+    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    if placement.on_gpu == 0 {
+        let detail = format!(
+            "none of the model's weights fit on {device} ({name}): they need {:.1} GiB and {:.1} GiB can be used",
+            gib(placement.cpu_bytes),
+            gib(room)
+        );
+        if choice == DeviceChoice::Auto {
+            warnings.push(format!("{detail}; running on the CPU"));
+            return Ok("cpu".to_string());
+        }
+        return Err(Error::Unsupported { path: Default::default(), detail });
+    }
+    if placement.on_cpu > 0 {
+        warnings.push(format!(
+            "{} of the model's {} weight matrices ({:.1} of {:.1} GiB) are on {device}; the rest did not fit or have a \
+             format the GPU code does not handle, and run on the CPU",
+            placement.on_gpu,
+            placement.on_gpu + placement.on_cpu,
+            gib(placement.gpu_bytes),
+            gib(placement.gpu_bytes + placement.cpu_bytes)
+        ));
+    }
+    log::info!(
+        "placed on {device}: {:.1} GiB of weights there, {:.1} GiB on the CPU, context {} tokens, {}",
+        gib(placement.gpu_bytes),
+        gib(placement.cpu_bytes),
+        *n_ctx,
+        if whole { "the whole forward pass on the GPU" } else { "the matrix products on the GPU" }
+    );
+    Ok(if whole { format!("{device} ({name})") } else { format!("{device} ({name}; matrix products only)") })
 }
 
 /// How many tokens of a prompt the GPU pass of `model` takes in one call, with `cached` tokens in the cache and
@@ -2490,7 +2607,7 @@ impl Session {
         #[cfg(feature = "cuda")]
         {
             let ordinal = match options.device {
-                DeviceChoice::Cpu => None,
+                DeviceChoice::Cpu | DeviceChoice::Metal => None,
                 DeviceChoice::Auto => Some(0),
                 DeviceChoice::Cuda(n) => Some(n),
             };
@@ -3425,6 +3542,15 @@ impl Session {
                 .and_then(|digits| digits.parse::<u32>().ok());
             projector.set_gpu(ordinal.and_then(|ordinal| crate::kernels::cuda::Gpu::open(ordinal).ok()));
         }
+        // On a Mac's GPU: the pass's own GPU (its kernels compiled once), or the GPU opened for the tower alone.
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        if let Some(projector) = self.projector.as_mut()
+            && self.device.starts_with("metal")
+        {
+            let gpu =
+                self.model.pass_gpu().or_else(|| crate::kernels::metal::Gpu::open().ok().map(std::sync::Arc::new));
+            projector.set_gpu(gpu);
+        }
         let projector = (self.projector.as_ref())
             .ok_or_else(|| unsupported("the request has pictures, and this session was opened without a projector"))?;
         let token = |text: &str| {
@@ -4248,10 +4374,13 @@ impl Session {
         let shared = self.cached.iter().zip(&prompt).take_while(|(a, b)| a == b).count();
         // At least one token must be run to get logits.
         let mut shared = shared.min(prompt.len().saturating_sub(1));
-        let recurrent = self.cache.has_recurrent_state();
-        if recurrent && shared < self.cached.len() {
-            // A recurrent state cannot be cut back to `shared`; go back to the checkpoint if it lies
-            // within the shared prefix, else start again from nothing (`KvCache::truncate`).
+        // A recurrent state, or window layers kept to their window (`KvCache::needs_checkpoints`): checkpoints are taken
+        // at the end of each prompt's stable part.
+        let recurrent = self.cache.needs_checkpoints();
+        if recurrent && shared < self.cached.len() && !self.cache.can_truncate_to(shared) {
+            // A recurrent state cannot be cut back to `shared` (nor window layers whose rows from its window on are
+            // gone); go back to the checkpoint if it lies within the shared prefix, else start again from nothing
+            // (`KvCache::truncate`).
             match self.checkpoint.take() {
                 Some(checkpoint) if checkpoint.len() <= shared => {
                     shared = self.cache.restore(&checkpoint)?;

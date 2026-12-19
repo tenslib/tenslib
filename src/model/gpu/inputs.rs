@@ -8,7 +8,7 @@ use super::*;
 /// fast mode its packings (`kernels::cuda::fast`) and, for BF16 weights, its rounding to bfloat16; for many
 /// tokens its rows in the order `linear_exact_f32` reads them.
 pub(super) struct FastInput<'a> {
-    pub(super) x: &'a tensmath_cuda::GpuBuffer,
+    pub(super) x: &'a crate::kernels::gpu::GpuBuffer,
     pub(super) at: usize,
     pub(super) cols: usize,
     pub(super) n: usize,
@@ -17,22 +17,22 @@ pub(super) struct FastInput<'a> {
     /// The 4-bit prompt mode applies to this input's NVFP4 and MXFP4 products (`Model::set_fp4_prompts`), and its
     /// packings, each made once.
     pub(super) fp4: bool,
-    pub(super) fp4_packed: Vec<tensmath_cuda::PackedFp4>,
-    pub(super) q8_0: Option<kernels::cuda::Packed>,
-    pub(super) q8k: Option<kernels::cuda::Packed>,
+    pub(super) fp4_packed: Vec<crate::kernels::gpu::PackedFp4>,
+    pub(super) q8_0: Option<kernels::gpu::Packed>,
+    pub(super) q8k: Option<kernels::gpu::Packed>,
     /// The input as the fast mode's exact products read it for some formats (rounded to bfloat16 for BF16
     /// weights, packed and dequantised for the formats packed without integer kernels), each made once.
     // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-cpu/ggml-cpu.c type_traits_cpu: each format's vec_dot_type
-    pub(super) rewritten: Vec<(Rewrite, tensmath_cuda::pool::PooledBuffer)>,
+    pub(super) rewritten: Vec<(Rewrite, crate::kernels::gpu::pool::PooledBuffer)>,
     /// The input rounded to bfloat16 as 16 bits, for the tensor cores (`kernels/cuda/bf16.cu`).
-    pub(super) halves: Option<tensmath_cuda::pool::PooledBuffer>,
+    pub(super) halves: Option<crate::kernels::gpu::pool::PooledBuffer>,
     /// The input, and its rewritten forms, in lane order (`kernels::cuda::in_lanes`).
-    pub(super) lanes: Option<tensmath_cuda::pool::PooledBuffer>,
-    pub(super) rewritten_lanes: Vec<(Rewrite, tensmath_cuda::pool::PooledBuffer)>,
+    pub(super) lanes: Option<crate::kernels::gpu::pool::PooledBuffer>,
+    pub(super) rewritten_lanes: Vec<(Rewrite, crate::kernels::gpu::pool::PooledBuffer)>,
 }
 
 impl<'a> FastInput<'a> {
-    pub(super) fn new(model: &Model, x: &'a tensmath_cuda::GpuBuffer, at: usize, cols: usize, n: usize) -> Self {
+    pub(super) fn new(model: &Model, x: &'a crate::kernels::gpu::GpuBuffer, at: usize, cols: usize, n: usize) -> Self {
         let on = model.precision == crate::model::Precision::Fast;
         let fp4 = on && model.fp4_prompts && n >= crate::model::FP4_FROM_TOKENS;
         FastInput {
@@ -54,15 +54,15 @@ impl<'a> FastInput<'a> {
 
     /// What the exact products with `w` read in place of this input ([`GpuWeights::fast_rewrite`] in the fast
     /// mode; None in the exact mode).
-    pub(super) fn rewrite_for(&self, w: &kernels::cuda::GpuWeights) -> Option<Rewrite> {
+    pub(super) fn rewrite_for(&self, w: &kernels::gpu::GpuWeights) -> Option<Rewrite> {
         if self.on { w.fast_rewrite() } else { None }
     }
 
     /// The input packed as `packing`, packed now if it was not yet.
-    pub(super) fn packed(&mut self, gpu: &Gpu, packing: kernels::cuda::Packing) -> Result<&kernels::cuda::Packed> {
+    pub(super) fn packed(&mut self, gpu: &Gpu, packing: kernels::gpu::Packing) -> Result<&kernels::gpu::Packed> {
         let slot = match packing {
-            kernels::cuda::Packing::Q8_0 => &mut self.q8_0,
-            kernels::cuda::Packing::Q8K => &mut self.q8k,
+            kernels::gpu::Packing::Q8_0 => &mut self.q8_0,
+            kernels::gpu::Packing::Q8K => &mut self.q8k,
         };
         if slot.is_none() {
             *slot = Some(gpu.pack(self.x, self.at, self.n, self.cols, packing)?);
@@ -83,16 +83,16 @@ impl<'a> FastInput<'a> {
             return true;
         }
         if self.on && Gpu::products_fast_cover(&[(w, 0, 0)], self.n).is_some() {
-            return self.n >= kernels::cuda::FAST_TOKENS;
+            return self.n >= kernels::gpu::FAST_TOKENS;
         }
         if self.on && gpu.bf16_mma_covers(w, self.n) {
             return true;
         }
-        self.n > 1 && kernels::cuda::exact_lays_out(gpu, self.n, self.cols)
+        self.n > 1 && kernels::gpu::exact_lays_out(gpu, self.n, self.cols)
     }
 
     /// The input rewritten as `rewrite` says, made now if it was not yet.
-    pub(super) fn rewritten(&mut self, gpu: &Gpu, rewrite: Rewrite) -> Result<&tensmath_cuda::GpuBuffer> {
+    pub(super) fn rewritten(&mut self, gpu: &Gpu, rewrite: Rewrite) -> Result<&crate::kernels::gpu::GpuBuffer> {
         if !self.rewritten.iter().any(|(r, _)| *r == rewrite) {
             let made = gpu.rewrite(self.x, self.at, self.n, self.cols, rewrite)?;
             self.rewritten.push((rewrite, made));
@@ -101,7 +101,11 @@ impl<'a> FastInput<'a> {
     }
 
     /// The input packed for the 4-bit products of `dtype` weights, packed now if it was not yet.
-    pub(super) fn fp4_packed(&mut self, gpu: &Gpu, dtype: tensmath::DTypeId) -> Result<&tensmath_cuda::PackedFp4> {
+    pub(super) fn fp4_packed(
+        &mut self,
+        gpu: &Gpu,
+        dtype: tensmath::DTypeId,
+    ) -> Result<&crate::kernels::gpu::PackedFp4> {
         if !self.fp4_packed.iter().any(|p| p.dtype() == dtype) {
             let packed = gpu.pack_fp4(self.x, self.at, self.n, self.cols, dtype)?;
             self.fp4_packed.push(packed);
@@ -110,7 +114,7 @@ impl<'a> FastInput<'a> {
     }
 
     /// The input rounded to bfloat16 as 16 bits, made now if it was not yet.
-    pub(super) fn halves(&mut self, gpu: &Gpu) -> Result<&tensmath_cuda::GpuBuffer> {
+    pub(super) fn halves(&mut self, gpu: &Gpu) -> Result<&crate::kernels::gpu::GpuBuffer> {
         if self.halves.is_none() {
             self.halves = Some(gpu.pack_bf16(self.x, self.at, self.n * self.cols)?);
         }
@@ -118,17 +122,17 @@ impl<'a> FastInput<'a> {
     }
 
     /// The input in lane order, or with `rewrite` the rewritten input, reordered now if it was not yet.
-    pub(super) fn in_lanes(&mut self, gpu: &Gpu, rewrite: Option<Rewrite>) -> Result<&tensmath_cuda::GpuBuffer> {
+    pub(super) fn in_lanes(&mut self, gpu: &Gpu, rewrite: Option<Rewrite>) -> Result<&crate::kernels::gpu::GpuBuffer> {
         let (n, cols) = (self.n, self.cols);
         if let Some(rewrite) = rewrite {
             if !self.rewritten_lanes.iter().any(|(r, _)| *r == rewrite) {
-                let lanes = kernels::cuda::in_lanes(gpu, self.rewritten(gpu, rewrite)?, 0, n, cols)?;
+                let lanes = kernels::gpu::in_lanes(gpu, self.rewritten(gpu, rewrite)?, 0, n, cols)?;
                 self.rewritten_lanes.push((rewrite, lanes));
             }
             return Ok(self.rewritten_lanes.iter().find(|(r, _)| *r == rewrite).expect("made above").1.buffer());
         }
         if self.lanes.is_none() {
-            self.lanes = Some(kernels::cuda::in_lanes(gpu, self.x, self.at, n, cols)?);
+            self.lanes = Some(kernels::gpu::in_lanes(gpu, self.x, self.at, n, cols)?);
         }
         Ok(self.lanes.as_ref().expect("reordered above").buffer())
     }
@@ -149,7 +153,7 @@ pub(super) fn product_into(
     w: &Weights,
     first: usize,
     rows: usize,
-    dst: &mut tensmath_cuda::GpuBuffer,
+    dst: &mut crate::kernels::gpu::GpuBuffer,
     dst_at: usize,
     stride: usize,
     bias: Option<&GpuVec>,
@@ -161,7 +165,7 @@ pub(super) fn product_into(
         return product_on_cpu_into(gpu, input, w.matrix, first, rows, dst, dst_at, stride, bias, affine, scale);
     };
     let (n, cols) = (input.n, input.cols);
-    let laid = kernels::cuda::Laid { at: dst_at, stride, bias, affine, scale };
+    let laid = kernels::gpu::Laid { at: dst_at, stride, bias, affine, scale };
     // The 4-bit prompt mode's products (`Model::set_fp4_prompts`): NVFP4 weights, the input packed to NVFP4.
     if input.fp4 && gpu.fp4_covers(w) && a4 {
         let packed = input.fp4_packed(gpu, w.dtype())?;
@@ -175,7 +179,7 @@ pub(super) fn product_into(
         if n == 1 {
             return Ok(gpu.product_fast_into(w, first, rows, packed, dst, dst_at, bias, affine, scale)?);
         }
-        if n >= kernels::cuda::FAST_TOKENS {
+        if n >= kernels::gpu::FAST_TOKENS {
             return Ok(gpu.product_mma_laid(w, first, rows, packed, dst, laid)?);
         }
         let mut by = gpu.scratch(rows * n)?;
@@ -193,9 +197,9 @@ pub(super) fn product_into(
     // formats packed without integer kernels here packed and dequantised.
     // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-cpu/ggml-cpu.c type_traits_cpu
     let rewrite = input.rewrite_for(w);
-    if n > 1 && kernels::cuda::exact_lays_out(gpu, n, cols) {
+    if n > 1 && kernels::gpu::exact_lays_out(gpu, n, cols) {
         let lanes = input.in_lanes(gpu, rewrite)?;
-        return Ok(kernels::cuda::launch_exact_laid(w, first, rows, lanes, n, dst, laid)?);
+        return Ok(kernels::gpu::launch_exact_laid(w, first, rows, lanes, n, dst, laid)?);
     }
     let (x, x_at) = match rewrite {
         Some(r) => (input.rewritten(gpu, r)?, 0),
@@ -205,7 +209,7 @@ pub(super) fn product_into(
         return Ok(gpu.product_one_into(w, first, rows, x, x_at, dst, dst_at, bias, affine, scale)?);
     }
     let mut by = gpu.scratch(rows * n)?;
-    kernels::cuda::launch_products(&part, x, x_at, n * cols, n, by.buffer_mut())?;
+    kernels::gpu::launch_products(&part, x, x_at, n * cols, n, by.buffer_mut())?;
     Ok(gpu.finish_rows(by.buffer(), 0, dst, dst_at, bias, first, n, rows, stride, affine, scale)?)
 }
 
@@ -219,7 +223,7 @@ pub(super) fn product_into(
 pub(super) fn products_one_merged(
     gpu: &Gpu,
     input: &mut FastInput,
-    parts: Vec<(&Weights, usize, usize, &mut tensmath_cuda::GpuBuffer, Option<&GpuVec>, bool, f32)>,
+    parts: Vec<(&Weights, usize, usize, &mut crate::kernels::gpu::GpuBuffer, Option<&GpuVec>, bool, f32)>,
 ) -> Result<bool> {
     if input.n != 1 {
         return Ok(false);
@@ -229,10 +233,10 @@ pub(super) fn products_one_merged(
     };
     let covered: Vec<_> = on_gpu.iter().zip(&parts).map(|(w, (_, first, rows, ..))| (*w, *first, *rows)).collect();
     let fast = if input.on { Gpu::products_fast_cover(&covered, 1) } else { None };
-    let mut ones: Vec<kernels::cuda::OnePart> = on_gpu
+    let mut ones: Vec<kernels::gpu::OnePart> = on_gpu
         .iter()
         .zip(parts)
-        .map(|(w, (_, first_row, rows, dst, bias, affine, scale))| kernels::cuda::OnePart {
+        .map(|(w, (_, first_row, rows, dst, bias, affine, scale))| kernels::gpu::OnePart {
             weights: w,
             first_row,
             rows,
@@ -246,6 +250,16 @@ pub(super) fn products_one_merged(
     if let Some(packing) = fast {
         let packed = input.packed(gpu, packing)?;
         return Ok(gpu.product_fast_parts(&mut ones, packed)?);
+    }
+    // In the fast mode the exact kernels serve only parts that `product_into` would give to them, all with the same
+    // input: none with fast products of its own, each reading the input rewritten alike. Parts of packings that
+    // differ (an IQ4_NL file's Q and K, packed as Q8_0, beside its V of Q5_K, packed as Q8_K) are left to the
+    // caller, a part at a time; the exact kernels would give them the exact mode's values.
+    if input.on {
+        let rewrite = input.rewrite_for(on_gpu[0]);
+        if on_gpu.iter().any(|w| w.fast_packing().is_some() || input.rewrite_for(w) != rewrite) {
+            return Ok(false);
+        }
     }
     // The exact kernels, which in the fast mode read some formats' input rewritten, as in `product_into`.
     if let Some(rewrite) = input.rewrite_for(on_gpu[0]) {
@@ -262,21 +276,21 @@ pub(super) fn products_one_merged(
 /// NVFP4 or MXFP4 experts. In the exact mode, and for weights the fast mode does not pack (F32, F16), the
 /// products read it as it is.
 pub(super) struct MoeInput<'a> {
-    pub(super) x: &'a tensmath_cuda::GpuBuffer,
+    pub(super) x: &'a crate::kernels::gpu::GpuBuffer,
     pub(super) rows: usize,
     pub(super) cols: usize,
     pub(super) fast: bool,
     /// The 4-bit prompt mode applies to this input's products of NVFP4 and MXFP4 experts allowed it.
     pub(super) fp4: bool,
-    pub(super) fp4_packed: Vec<tensmath_cuda::PackedFp4>,
-    pub(super) q8_0: Option<kernels::cuda::Packed>,
-    pub(super) q8k: Option<kernels::cuda::Packed>,
+    pub(super) fp4_packed: Vec<crate::kernels::gpu::PackedFp4>,
+    pub(super) q8_0: Option<kernels::gpu::Packed>,
+    pub(super) q8k: Option<kernels::gpu::Packed>,
     /// The input rewritten for the fast mode's exact products ([`GpuWeights::fast_rewrite`]), each made once.
-    pub(super) rewritten: Vec<(Rewrite, tensmath_cuda::pool::PooledBuffer)>,
+    pub(super) rewritten: Vec<(Rewrite, crate::kernels::gpu::pool::PooledBuffer)>,
 }
 
 impl<'a> MoeInput<'a> {
-    pub(super) fn new(x: &'a tensmath_cuda::GpuBuffer, rows: usize, cols: usize, fast: bool, fp4: bool) -> Self {
+    pub(super) fn new(x: &'a crate::kernels::gpu::GpuBuffer, rows: usize, cols: usize, fast: bool, fp4: bool) -> Self {
         MoeInput { x, rows, cols, fast, fp4, fp4_packed: Vec::new(), q8_0: None, q8k: None, rewritten: Vec::new() }
     }
 
@@ -287,16 +301,16 @@ impl<'a> MoeInput<'a> {
     pub(super) fn product(
         &mut self,
         gpu: &Gpu,
-        w: &kernels::cuda::GpuWeights,
+        w: &kernels::gpu::GpuWeights,
         a4: bool,
         n_expert: usize,
         expert_rows: usize,
         row_offset: usize,
         rows: usize,
         runs: &[(usize, usize, usize)],
-        table: &tensmath_cuda::GpuBuffer,
+        table: &crate::kernels::gpu::GpuBuffer,
         runs_at: usize,
-        dst: &mut tensmath_cuda::GpuBuffer,
+        dst: &mut crate::kernels::gpu::GpuBuffer,
         scales: Option<&GpuVec>,
         affine: bool,
     ) -> Result<()> {
@@ -328,8 +342,8 @@ impl<'a> MoeInput<'a> {
             && let Some(packing) = w.fast_packing()
         {
             let slot = match packing {
-                kernels::cuda::Packing::Q8_0 => &mut self.q8_0,
-                kernels::cuda::Packing::Q8K => &mut self.q8k,
+                kernels::gpu::Packing::Q8_0 => &mut self.q8_0,
+                kernels::gpu::Packing::Q8K => &mut self.q8k,
             };
             if slot.is_none() {
                 *slot = Some(gpu.pack(self.x, 0, self.rows, self.cols, packing)?);
@@ -404,7 +418,7 @@ pub(super) fn product_on_cpu_into(
     w: &kernels::Matrix,
     first: usize,
     rows: usize,
-    dst: &mut tensmath_cuda::GpuBuffer,
+    dst: &mut crate::kernels::gpu::GpuBuffer,
     dst_at: usize,
     stride: usize,
     bias: Option<&GpuVec>,

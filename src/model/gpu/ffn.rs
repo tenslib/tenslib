@@ -20,13 +20,13 @@ impl Model {
     fn gated_down(
         &self,
         gpu: &Gpu,
-        gt: &mut tensmath_cuda::pool::PooledBuffer,
-        up: &tensmath_cuda::pool::PooledBuffer,
+        gt: &mut crate::kernels::gpu::pool::PooledBuffer,
+        up: &crate::kernels::gpu::pool::PooledBuffer,
         m: usize,
         ff: usize,
         gelu: Option<f32>,
         down: (&Weights, Option<&GpuVec>, bool, f32),
-        o: &mut tensmath_cuda::GpuBuffer,
+        o: &mut crate::kernels::gpu::GpuBuffer,
         o_at: usize,
         embd: usize,
     ) -> Result<()> {
@@ -51,8 +51,8 @@ impl Model {
         let mut gated = FastInput::new(self, gt.buffer(), 0, ff, m);
         if let Some(packed) = packed {
             match packed.packing() {
-                kernels::cuda::Packing::Q8_0 => gated.q8_0 = Some(packed),
-                kernels::cuda::Packing::Q8K => gated.q8k = Some(packed),
+                kernels::gpu::Packing::Q8_0 => gated.q8_0 = Some(packed),
+                kernels::gpu::Packing::Q8K => gated.q8k = Some(packed),
             }
         }
         product_into(gpu, &mut gated, wd, 0, embd, o, o_at, embd, bd, affine, sd)
@@ -67,12 +67,12 @@ impl Model {
         gpu: &Gpu,
         block: &crate::model::Block,
         gb: &GpuBlock,
-        x_gpu: &mut tensmath_cuda::pool::PooledBuffer,
-        h: &mut tensmath_cuda::pool::PooledBuffer,
-        by: &mut tensmath_cuda::pool::PooledBuffer,
-        gt: &mut tensmath_cuda::pool::PooledBuffer,
-        up: &mut tensmath_cuda::pool::PooledBuffer,
-        o: &mut tensmath_cuda::pool::PooledBuffer,
+        x_gpu: &mut crate::kernels::gpu::pool::PooledBuffer,
+        h: &mut crate::kernels::gpu::pool::PooledBuffer,
+        by: &mut crate::kernels::gpu::pool::PooledBuffer,
+        gt: &mut crate::kernels::gpu::pool::PooledBuffer,
+        up: &mut crate::kernels::gpu::pool::PooledBuffer,
+        o: &mut crate::kernels::gpu::pool::PooledBuffer,
         n: usize,
         il: usize,
         normed: bool,
@@ -291,9 +291,9 @@ impl Model {
         down: &Linear,
         fused: bool,
         selection_bias: Option<&[f32]>,
-        h: &tensmath_cuda::GpuBuffer,
-        router_input: Option<&tensmath_cuda::GpuBuffer>,
-        o: &mut tensmath_cuda::GpuBuffer,
+        h: &crate::kernels::gpu::GpuBuffer,
+        router_input: Option<&crate::kernels::gpu::GpuBuffer>,
+        o: &mut crate::kernels::gpu::GpuBuffer,
         n: usize,
         gelu: bool,
         extra: Option<&GpuExperts>,
@@ -303,18 +303,22 @@ impl Model {
         let (embd, ff, k, n_expert) = (c.n_embd, c.n_ff_exp, c.n_expert_used, c.n_expert);
         // Streamed experts (`Model::stream_rest_to`), for a prompt long enough that copying them in beats the
         // CPU (`Streaming::new`): the copies queued ahead, then the GPU's path below, which gives the CPU's bits.
+        #[cfg(feature = "cuda")]
         let streamed = up.w.streamed_to().is_some_and(|g| std::ptr::eq(&**g, gpu))
             && self
                 .gpu_forward
                 .as_deref()
                 .and_then(|g| g.streaming.as_ref())
                 .is_some_and(|s| n >= s.copy_from(self.precision));
+        // Nothing streams to an Apple GPU.
+        #[cfg(not(feature = "cuda"))]
+        let streamed = false;
         // Slices of streamed experts carry no per-expert scales or biases (`Model::experts_on_gpu`).
         let streamed = streamed
             && extra.is_some_and(|x| {
                 x.gate_scales.is_none() && x.up_scales.is_none() && x.down_scales.is_none() && x.gate_bias.is_none()
             });
-        fn weights(l: &Linear) -> &kernels::cuda::GpuWeights {
+        fn weights(l: &Linear) -> &kernels::gpu::GpuWeights {
             l.w.gpu_weights().expect("the experts are on the GPU")
         }
         // Experts whose weights stayed on the CPU ([`Model::place_on_gpu`] places them last): the rows go
@@ -505,7 +509,7 @@ impl Model {
                     let lo = s * per;
                     runs.iter().filter(|&&(e, ..)| e >= lo && e < lo + per).map(|&(e, f, m)| (e - lo, f, m)).collect()
                 };
-                let upload_runs = |r: &[(usize, usize, usize)]| -> Result<tensmath_cuda::pool::PooledBuffer> {
+                let upload_runs = |r: &[(usize, usize, usize)]| -> Result<crate::kernels::gpu::pool::PooledBuffer> {
                     let bits: Vec<f32> =
                         r.iter().flat_map(|&(e, f, m)| [e, f, m]).map(|v| f32::from_bits(v as u32)).collect();
                     let mut b = gpu.scratch(bits.len().max(1))?;
@@ -845,9 +849,9 @@ impl Model {
         gpu: &Gpu,
         router: &kernels::Matrix,
         extra: Option<&GpuExperts>,
-        x: &tensmath_cuda::GpuBuffer,
+        x: &crate::kernels::gpu::GpuBuffer,
         n: usize,
-    ) -> Result<tensmath_cuda::pool::PooledBuffer> {
+    ) -> Result<crate::kernels::gpu::pool::PooledBuffer> {
         let (embd, n_expert) = (self.config.n_embd, self.config.n_expert);
         let rw = router.gpu_weights().expect("the router is on the GPU");
         let rb = extra.and_then(|x| x.router_bias.as_ref());
@@ -874,12 +878,12 @@ impl Model {
         &self,
         gpu: &Gpu,
         extra: &GpuExperts,
-        logits: &mut tensmath_cuda::pool::PooledBuffer,
+        logits: &mut crate::kernels::gpu::pool::PooledBuffer,
         n: usize,
-        table: &mut tensmath_cuda::GpuBuffer,
+        table: &mut crate::kernels::gpu::GpuBuffer,
         rows_at: usize,
         weights_at: usize,
-    ) -> Result<tensmath_cuda::pool::PooledBuffer> {
+    ) -> Result<crate::kernels::gpu::pool::PooledBuffer> {
         let (k, n_expert) = (self.config.n_expert_used, self.config.n_expert);
         let mut ids = gpu.scratch(n * k)?;
         gpu.moe_route(
@@ -919,16 +923,16 @@ impl Model {
         up: &Linear,
         down: &Linear,
         fused: bool,
-        h: &tensmath_cuda::GpuBuffer,
-        router_input: Option<&tensmath_cuda::GpuBuffer>,
-        o: &mut tensmath_cuda::GpuBuffer,
+        h: &crate::kernels::gpu::GpuBuffer,
+        router_input: Option<&crate::kernels::gpu::GpuBuffer>,
+        o: &mut crate::kernels::gpu::GpuBuffer,
         n: usize,
         gelu: bool,
     ) -> Result<()> {
         let c = &self.config;
         let (embd, ff, k, n_expert) = (c.n_embd, c.n_ff_exp, c.n_expert_used, c.n_expert);
         let slots = n * k;
-        fn weights(l: &Linear) -> &kernels::cuda::GpuWeights {
+        fn weights(l: &Linear) -> &kernels::gpu::GpuWeights {
             l.w.gpu_weights().expect("the experts are on the GPU")
         }
         let mut logits = self.router_logits_on_gpu(gpu, router, Some(extra), router_input.unwrap_or(h), n)?;
@@ -941,21 +945,21 @@ impl Model {
         // Each token's row packed once, in the fast mode, for the products that read it (gate and up; their weights
         // usually share a packing); a product whose weights take another packs its own.
         let packed_rows = match up.w.gpu_weights().and_then(|w| w.fast_packing()).filter(|_| fast) {
-            Some(packing) => {
-                (0..n).map(|t| gpu.pack(h, t * embd, 1, embd, packing)).collect::<tensmath_cuda::Result<Vec<_>>>()?
-            }
+            Some(packing) => (0..n)
+                .map(|t| gpu.pack(h, t * embd, 1, embd, packing))
+                .collect::<crate::kernels::gpu::Result<Vec<_>>>()?,
             None => Vec::new(),
         };
         // Rows `row_offset .. + rows` of each chosen expert's `expert_rows`, as the general path's products compute
         // them, into `dst` slot after slot: for gate and up a launch for each token (its row of `x` for its `k`
         // slots), for down one launch for all the slots (a row of `x` each).
-        let product = |w: &kernels::cuda::GpuWeights,
+        let product = |w: &kernels::gpu::GpuWeights,
                        expert_rows: usize,
                        row_offset: usize,
                        rows: usize,
-                       x: &tensmath_cuda::GpuBuffer,
+                       x: &crate::kernels::gpu::GpuBuffer,
                        per_slot: bool,
-                       dst: &mut tensmath_cuda::GpuBuffer,
+                       dst: &mut crate::kernels::gpu::GpuBuffer,
                        scales: Option<&GpuVec>,
                        affine: bool|
          -> Result<()> {
@@ -1076,8 +1080,8 @@ impl Model {
     fn expert_gate(
         &self,
         gpu: &Gpu,
-        g: &mut tensmath_cuda::GpuBuffer,
-        u: &tensmath_cuda::GpuBuffer,
+        g: &mut crate::kernels::gpu::GpuBuffer,
+        u: &crate::kernels::gpu::GpuBuffer,
         count: usize,
         gelu_k: Option<f32>,
     ) -> Result<()> {
@@ -1091,9 +1095,9 @@ impl Model {
         }
     }
 
-    pub(super) fn route_rule(&self) -> kernels::cuda::MoeRoute {
+    pub(super) fn route_rule(&self) -> kernels::gpu::MoeRoute {
         let c = &self.config;
-        kernels::cuda::MoeRoute {
+        kernels::gpu::MoeRoute {
             gating: match c.gating {
                 crate::model::config::MoeGating::Softmax => 0,
                 crate::model::config::MoeGating::Sigmoid => 1,

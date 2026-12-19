@@ -33,8 +33,8 @@
 
 use crate::canonical::CanonicalFile;
 use crate::error::{Error, Result};
-#[cfg(feature = "cuda")]
-use crate::kernels::cuda::steps::*;
+#[cfg(gpu)]
+use crate::kernels::gpu::steps::*;
 use crate::kernels::{self, Matrix, dot, pool};
 
 /// The most embeddings a picture gives by the projector-file rule unless asked for more: 46 x 46.
@@ -147,8 +147,8 @@ struct DeepStack {
 #[derive(Debug)]
 pub struct Tower {
     /// The GPU the blocks run on for a picture of enough patches ([`Tower::set_gpu`]).
-    #[cfg(feature = "cuda")]
-    gpu: Option<std::sync::Arc<crate::kernels::cuda::Gpu>>,
+    #[cfg(gpu)]
+    gpu: Option<std::sync::Arc<crate::kernels::gpu::Gpu>>,
     patch_size: usize,
     merge: usize,
     width: usize,
@@ -282,7 +282,7 @@ impl Tower {
             },
         };
         Ok(Self {
-            #[cfg(feature = "cuda")]
+            #[cfg(gpu)]
             gpu: None,
             sizing: (SizeRule::LlamaCpp, llama),
             patch_size,
@@ -444,7 +444,7 @@ impl Tower {
         // bits on either.
         // The DeepStack features, in block order, each `merged` rows of `out_width`.
         let mut features: Vec<Vec<f32>> = Vec::new();
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         let on_gpu = match &self.gpu {
             Some(gpu) if n >= super::GPU_FROM_PATCHES => {
                 match self.blocks_on_gpu(gpu, &mut x, n, &turns, &mut |ds, state| {
@@ -461,7 +461,7 @@ impl Tower {
             }
             _ => false,
         };
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(gpu))]
         let on_gpu = false;
         for layer in self.blocks.iter().filter(|_| !on_gpu) {
             let mut h = x.clone();
@@ -526,8 +526,8 @@ impl Tower {
     }
 
     /// Has the blocks run on `gpu` for pictures of at least [`super::GPU_FROM_PATCHES`] patches (`None`: on the CPU).
-    #[cfg(feature = "cuda")]
-    pub fn set_gpu(&mut self, gpu: Option<std::sync::Arc<crate::kernels::cuda::Gpu>>) {
+    #[cfg(gpu)]
+    pub fn set_gpu(&mut self, gpu: Option<std::sync::Arc<crate::kernels::gpu::Gpu>>) {
         self.gpu = gpu;
     }
 
@@ -539,10 +539,10 @@ impl Tower {
     ///
     /// [`Error::Mem`] where the GPU has no room, [`Error::Unsupported`] for weights it has no kernel for; `x` is
     /// then as it was.
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     fn blocks_on_gpu(
         &self,
-        gpu: &std::sync::Arc<crate::kernels::cuda::Gpu>,
+        gpu: &std::sync::Arc<crate::kernels::gpu::Gpu>,
         x: &mut [f32],
         n: usize,
         turns: &[(f32, f32)],

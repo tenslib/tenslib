@@ -28,6 +28,16 @@
 #[allow(unsafe_code)]
 #[cfg(feature = "cuda")]
 pub mod cuda;
+// Apple GPUs (`metal/`): what the GPU pass needs, on tensmath-metal (being built). A build with both features drives
+// NVIDIA's (`gpu.rs`), and the Apple side is left out of it.
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+pub mod metal;
+// The GPU this build drives, under the names the GPU pass uses (`gpu.rs`).
+#[cfg(gpu)]
+pub mod gpu;
+// A model's own steps on the GPU, declared once for both GPUs (`steps.rs`).
+#[cfg(gpu)]
+pub(crate) mod steps;
 // The CPU arithmetic, tensmath's: the dot product's definition, the fast mode's packing and integer products, the
 // math functions, the Hadamard transforms, the thread pool, and the graph's operations on rows of f32.
 pub use tensmath::ops::{
@@ -49,15 +59,15 @@ use crate::error::Result;
 
 /// Where products with a [`Matrix`] are computed. The paths differ only here and in the code that asks
 /// (`Matrix::gpu_weights`, `Matrix::on_gpu`); callers of the products do not see which.
-#[cfg(feature = "cuda")]
+#[cfg(gpu)]
 #[derive(Debug, Clone)]
 enum Residency {
     /// In CPU memory; the CPU computes the products.
     Cpu,
     /// Copied to a GPU when the model was placed ([`Matrix::place_on_gpu`]); that GPU computes them.
-    Gpu(std::sync::Arc<cuda::GpuWeights>),
+    Gpu(std::sync::Arc<gpu::GpuWeights>),
     /// In CPU memory, and copied to this GPU for each use by its forward pass ([`Matrix::stream_to`]).
-    Streamed(std::sync::Arc<cuda::Gpu>),
+    Streamed(std::sync::Arc<gpu::Gpu>),
 }
 
 /// The memory left to everything else on the system when a model's file stays in the page cache
@@ -122,7 +132,7 @@ pub struct Matrix {
     tensor: CanonicalTensor,
     /// Where products with these weights are computed. The rows stay readable on the CPU through
     /// `tensor` whatever this says (an embedding lookup needs one row, not a product).
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     residency: Residency,
     /// Exact or fast products.
     precision: Precision,
@@ -154,7 +164,7 @@ impl Matrix {
             cols,
             row_bytes,
             tensor,
-            #[cfg(feature = "cuda")]
+            #[cfg(gpu)]
             residency: Residency::Cpu,
             precision: Precision::Exact,
             input: None,
@@ -230,17 +240,17 @@ impl Matrix {
     /// Whether the weights are in CPU memory: computed by the CPU, or copied to a GPU for each use (streamed),
     /// rather than placed on a GPU.
     pub(crate) fn in_cpu_memory(&self) -> bool {
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         return !matches!(self.residency, Residency::Gpu(_));
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(gpu))]
         true
     }
 
     /// Whether the weights stay in CPU memory and are copied to a GPU for each use of its forward pass.
     pub(crate) fn is_streamed(&self) -> bool {
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         return matches!(self.residency, Residency::Streamed(_));
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(gpu))]
         false
     }
 
@@ -262,7 +272,7 @@ impl Matrix {
 
     /// Back to the CPU: its products computed there again, and the GPU's copy given up
     /// (`Model::leave_gpu`).
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     pub(crate) fn leave_gpu(&mut self) {
         self.residency = Residency::Cpu;
     }
@@ -276,8 +286,8 @@ impl Matrix {
     /// # Errors
     ///
     /// [`crate::Error::Mem`] if the driver fails otherwise.
-    #[cfg(feature = "cuda")]
-    pub fn place_on_gpu(&mut self, gpu: &std::sync::Arc<cuda::Gpu>) -> Result<bool> {
+    #[cfg(gpu)]
+    pub fn place_on_gpu(&mut self, gpu: &std::sync::Arc<gpu::Gpu>) -> Result<bool> {
         self.place_on_gpu_cached(gpu, false)
     }
 
@@ -290,10 +300,10 @@ impl Matrix {
     /// # Errors
     ///
     /// As for [`Matrix::place_on_gpu`].
-    #[cfg(feature = "cuda")]
-    pub fn place_on_gpu_cached(&mut self, gpu: &std::sync::Arc<cuda::Gpu>, keep_cached: bool) -> Result<bool> {
+    #[cfg(gpu)]
+    pub fn place_on_gpu_cached(&mut self, gpu: &std::sync::Arc<gpu::Gpu>, keep_cached: bool) -> Result<bool> {
         let bytes = self.tensor.data.bytes()?;
-        let Some(weights) = cuda::GpuWeights::upload(gpu, self.dtype, bytes, self.row_bytes, self.cols)? else {
+        let Some(weights) = gpu::GpuWeights::upload(gpu, self.dtype, bytes, self.row_bytes, self.cols)? else {
             return Ok(false);
         };
         self.residency = Residency::Gpu(std::sync::Arc::new(weights));
@@ -310,9 +320,9 @@ impl Matrix {
     /// # Errors
     ///
     /// [`crate::Error::Mem`] if `gpu` has no room for the copy, or the bytes cannot be read.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn stage_on(&self, gpu: &std::sync::Arc<cuda::Gpu>) -> Result<Option<cuda::GpuWeights>> {
-        Ok(cuda::GpuWeights::stage(gpu, self.dtype, self.tensor.data.bytes()?, self.row_bytes, self.cols)?)
+    #[cfg(gpu)]
+    pub(crate) fn stage_on(&self, gpu: &std::sync::Arc<gpu::Gpu>) -> Result<Option<gpu::GpuWeights>> {
+        Ok(gpu::GpuWeights::stage(gpu, self.dtype, self.tensor.data.bytes()?, self.row_bytes, self.cols)?)
     }
 
     /// Leaves the weights in CPU memory and has `gpu` copy them in for each use by its forward pass
@@ -320,8 +330,8 @@ impl Matrix {
     /// outside that pass are still computed on the CPU.
     ///
     /// Returns false, and changes nothing, where `gpu` has no kernel for these weights.
-    #[cfg(feature = "cuda")]
-    pub fn stream_to(&mut self, gpu: &std::sync::Arc<cuda::Gpu>) -> bool {
+    #[cfg(gpu)]
+    pub fn stream_to(&mut self, gpu: &std::sync::Arc<gpu::Gpu>) -> bool {
         let whole = crate::quant::value_count(self.dtype, self.row_bytes) == Some(self.cols);
         if !gpu.supports(self.dtype) || !whole {
             return false;
@@ -331,8 +341,8 @@ impl Matrix {
     }
 
     /// The GPU that copies these weights in for each use ([`Matrix::stream_to`]), if they are streamed.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn streamed_to(&self) -> Option<&std::sync::Arc<cuda::Gpu>> {
+    #[cfg(gpu)]
+    pub(crate) fn streamed_to(&self) -> Option<&std::sync::Arc<gpu::Gpu>> {
         match &self.residency {
             Residency::Streamed(gpu) => Some(gpu),
             _ => None,
@@ -346,14 +356,14 @@ impl Matrix {
     /// # Errors
     ///
     /// If the weights cannot be read.
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     pub(crate) fn products_on_cpu(&self, x: &[f32], n: usize, first: usize, rows: usize) -> Result<Vec<f32>> {
         self.products_on_cpu_as(self.precision, x, n, first, rows)
     }
 
     /// [`Matrix::products_on_cpu`] in the mode given rather than the matrix's own (timing them both,
     /// `model::gpu`'s `Streaming`).
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     pub(crate) fn products_on_cpu_as(
         &self,
         precision: Precision,
@@ -381,14 +391,14 @@ impl Matrix {
     /// # Errors
     ///
     /// [`crate::Error::Mem`] if the copy fails.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn on_gpu(&self) -> Result<Option<cuda::OnGpu<'_>>> {
+    #[cfg(gpu)]
+    pub(crate) fn on_gpu(&self) -> Result<Option<gpu::OnGpu<'_>>> {
         Ok(match &self.residency {
             Residency::Cpu => None,
-            Residency::Gpu(weights) => Some(cuda::OnGpu::Resident(weights)),
+            Residency::Gpu(weights) => Some(gpu::OnGpu::Resident(weights)),
             Residency::Streamed(gpu) => {
                 let bytes = self.tensor.data.bytes()?;
-                cuda::GpuWeights::stage(gpu, self.dtype, bytes, self.row_bytes, self.cols)?.map(cuda::OnGpu::Staged)
+                gpu::GpuWeights::stage(gpu, self.dtype, bytes, self.row_bytes, self.cols)?.map(gpu::OnGpu::Staged)
             }
         })
     }
@@ -400,8 +410,8 @@ impl Matrix {
     }
 
     /// The copy of the weights on a GPU, if they were placed there.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn gpu_weights(&self) -> Option<&cuda::GpuWeights> {
+    #[cfg(gpu)]
+    pub(crate) fn gpu_weights(&self) -> Option<&gpu::GpuWeights> {
         match &self.residency {
             Residency::Gpu(weights) => Some(weights),
             _ => None,
@@ -410,9 +420,9 @@ impl Matrix {
 
     /// Where products with this matrix are computed: the CPU, or the GPU the weights were placed on.
     pub fn device(&self) -> tensmem::DeviceId {
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if let Some(gpu) = self.gpu_weights() {
-            return crate::kernels::cuda::device_id(gpu.ordinal());
+            return crate::kernels::gpu::device_id(gpu.ordinal());
         }
         tensmem::DeviceId::CPU
     }
@@ -551,9 +561,9 @@ pub fn linear_rows_prepared(
         return linear_rows(input.values(), n, w, row_offset, out, bias, scale);
     }
     let form = (w.precision == Precision::Fast).then(|| w.fast_cpu());
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     let on_gpu = w.gpu_weights().is_some();
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(gpu))]
     let on_gpu = false;
     if on_gpu || form != input.0.form() {
         return linear_rows(input.values(), n, w, row_offset, out, bias, scale);
@@ -583,7 +593,7 @@ pub fn rows(m: &Matrix, ids: &[u32]) -> Result<Vec<f32>> {
 /// # Errors
 ///
 /// If the tensor's bytes cannot be read.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(gpu), allow(dead_code))]
 pub(crate) fn stored_rows(m: &Matrix, ids: &[u32]) -> Result<Vec<u8>> {
     Ok(cpu::gather_stored(&m.stored()?, ids))
 }
@@ -592,7 +602,7 @@ pub(crate) fn stored_rows(m: &Matrix, ids: &[u32]) -> Result<Vec<u8>> {
 /// together (the layout of tensmath's `linear::products`): on the GPU if the weights are there, on the CPU otherwise, exactly or fast as
 /// the matrix's [`Precision`] says. Exact values are the same bits on either device.
 fn matrix_products(x: &[f32], n: usize, w: &Matrix, row_offset: usize, out: usize) -> Result<Vec<f32>> {
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     if let Some(gpu) = w.gpu_weights() {
         return Ok(gpu.products(row_offset, out, x, n, w.precision)?);
     }
@@ -605,16 +615,16 @@ fn matrix_products(x: &[f32], n: usize, w: &Matrix, row_offset: usize, out: usiz
 /// When every part is on the same GPU, which is the usual case, they go in one call
 /// ([`cuda::products_of`]): one copy of the activations there and one of the results back. Otherwise
 /// each part is computed where its weights are.
-#[cfg(feature = "cuda")]
+#[cfg(gpu)]
 fn group_products_with_gpu(x: &[f32], n: usize, parts: &[LinearPart<'_>], total: usize) -> Result<Vec<f32>> {
-    let on_gpu: Option<Vec<(&cuda::GpuWeights, usize, usize)>> =
+    let on_gpu: Option<Vec<(&gpu::GpuWeights, usize, usize)>> =
         parts.iter().map(|(w, _, _)| w.gpu_weights().map(|gpu| (gpu, 0, w.rows()))).collect();
     let precision = parts[0].0.precision;
     if let Some(on_gpu) = on_gpu
         && on_gpu.iter().all(|(gpu, _, _)| gpu.ordinal() == on_gpu[0].0.ordinal())
         && parts.iter().all(|(w, _, _)| w.precision == precision)
     {
-        return Ok(cuda::products_of(&on_gpu, x, n, precision)?);
+        return Ok(gpu::products_of(&on_gpu, x, n, precision)?);
     }
     let mut by_output = Vec::with_capacity(total * n);
     for (w, _, _) in parts {
@@ -624,7 +634,7 @@ fn group_products_with_gpu(x: &[f32], n: usize, parts: &[LinearPart<'_>], total:
 }
 
 /// Never called: a build without GPU support has no part on a GPU.
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(gpu))]
 fn group_products_with_gpu(_: &[f32], _: usize, _: &[LinearPart<'_>], _: usize) -> Result<Vec<f32>> {
     unreachable!("no matrix is on a GPU in a build without the `cuda` feature")
 }
@@ -680,9 +690,9 @@ pub fn linear_group(x: &[f32], n: usize, parts: &[LinearPart<'_>]) -> Result<Vec
     // With a part on a GPU there is nothing to share: the one pass over all parts exists to wake the
     // CPU's worker threads once, and a GPU product wakes none. Each part is then computed where its
     // weights are, and the results laid out as the shared pass would.
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     let on_gpu = parts.iter().any(|(w, _, _)| w.gpu_weights().is_some());
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(gpu))]
     let on_gpu = false;
     // On the CPU, one pass over all the parts (tensmath's `linear::group_products`): the worker threads woken
     // once, and in the fast mode each packing of the activations made once.

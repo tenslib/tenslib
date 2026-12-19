@@ -17,7 +17,7 @@
 //! histories and the scan runs a token at a time, its state copied after each.
 
 use super::*;
-use crate::kernels::cuda::GpuVec;
+use crate::kernels::gpu::GpuVec;
 use crate::model::nemotron_h::{NemotronLayer, NemotronQkv, NemotronWeights};
 
 /// A Mamba-2 block's small tensors on the GPU.
@@ -185,7 +185,7 @@ impl Model {
         g: &GpuForward,
         gn: &GpuNemotron,
         w: &NemotronWeights,
-        kv: &mut kernels::cuda::GpuKv,
+        kv: &mut kernels::gpu::GpuKv,
         tokens: &[u32],
         start: usize,
         cache: &KvCache,
@@ -365,11 +365,11 @@ impl Model {
         gpu: &Gpu,
         m: &crate::model::nemotron_h::NemotronMamba,
         gm: &GpuMamba,
-        h: &tensmath_cuda::GpuBuffer,
-        f: &mut tensmath_cuda::GpuBuffer,
+        h: &crate::kernels::gpu::GpuBuffer,
+        f: &mut crate::kernels::gpu::GpuBuffer,
         n: usize,
         il: usize,
-        kv: &mut kernels::cuda::GpuKv,
+        kv: &mut kernels::gpu::GpuKv,
         snap: Option<usize>,
     ) -> Result<()> {
         let c = &self.config;

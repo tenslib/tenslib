@@ -1,20 +1,21 @@
 # tenslib
 
-A Rust library for running large language models on your own machine: on the CPU (x86-64 or ARM, Linux or macOS;
-on a Mac, Apple silicon's CPU) or an NVIDIA GPU (Linux). It reads model files (GGUF, safetensors and Hugging Face
+A Rust library for running large language models on your own machine: on the CPU (x86-64 or ARM, Linux or macOS),
+an NVIDIA GPU (Linux) or a Mac's Apple silicon GPU (Metal). It reads model files (GGUF, safetensors and Hugging Face
 directories), tokenises text, renders chat templates, runs the network, samples tokens and keeps a chat session,
 with tool calls, constrained output, pictures and embeddings.
 
 - **Fast, or reproducible to the bit.** The fast mode, the default, rounds the activations to 8-bit blocks for
-  speed. The exact mode gives the same reply, bit for bit, on the CPU, on the GPU and with a model split between
-  them, for tests and comparisons.
+  speed. The exact mode gives the same reply, bit for bit, on the CPU, on an NVIDIA or Apple GPU and with a model
+  split between them, for tests and comparisons.
 - **Many model families**: Llama, Qwen 2 to 3.5, Gemma 3 and 4, Phi, DeepSeek-V2, gpt-oss, LFM2, Ling 3.0 and
   others, dense and mixtures of experts, in every GGUF number format ([docs/models.md](docs/models.md)).
 - **Models larger than the GPU** run with part of their weights in CPU memory, the split chosen by predicted speed
   ([docs/gpu.md](docs/gpu.md)).
 - **Speculative decoding** with a smaller draft model, the model's own MTP block (Qwen 3.5, 3.6 and Qwen4) or prompt
   lookup, giving the same reply faster ([docs/speculative-decoding.md](docs/speculative-decoding.md)).
-- **Nothing extra to install** for GPU support: no CUDA toolkit, and a GPU build still runs on machines without one.
+- **Nothing extra to install** for GPU support: no CUDA toolkit or Xcode, and a GPU build still runs on machines
+  without one.
 
 ## The libraries it is built from
 
@@ -26,6 +27,7 @@ be used on its own. tenslib re-exports them under short module names (`tenslib::
 |---|---|
 | [tensmath](https://github.com/tensmath/tensmath) | the CPU arithmetic: the number formats, block formats decoded, dot products in a defined order, the thread pool (AVX2 and NEON) |
 | [tensmath-cuda](https://github.com/tensmath/tensmath-cuda) | the same arithmetic on NVIDIA GPUs, the kernels compiled to PTX, and the GPU itself through the driver |
+| [tensmath-metal](https://github.com/tensmath/tensmath-metal) | the same arithmetic on Apple GPUs, through Metal |
 | [tensmem](https://github.com/tenslib/tensmem) | memory on the CPU (buffers, mapped files) and the GPU, and the list of devices |
 | [tensformats](https://github.com/tenslib/tensformats) | model files (GGUF, safetensors, Hugging Face directories) read into one form, and the error type the libraries share |
 | [tensgrammar](https://github.com/tenslib/tensgrammar) | GBNF grammars and their matcher, and JSON schemas turned into grammars |
@@ -37,7 +39,7 @@ be used on its own. tenslib re-exports them under short module names (`tenslib::
 
 ```toml
 [dependencies]
-tenslib = { version = "0.1", features = ["cuda"] }
+tenslib = { version = "0.2", features = ["cuda"] }   # or "metal" on a Mac with Apple silicon
 ```
 
 ```rust no_run
@@ -211,11 +213,12 @@ where two tokens are nearly tied. [docs/modes.md](docs/modes.md) has the details
 ```bash
 cargo build --release                     # CPU only
 cargo build --release --features cuda     # with NVIDIA GPU support (needs no CUDA toolkit)
+cargo build --release --features metal    # with Apple GPU support, on a Mac with Apple silicon (needs no Xcode)
 cargo build --release --features hub      # with downloads from the Hugging Face Hub (tenslib::hub)
 ```
 
-It needs Rust 1.99 or later. The GPU needs an RTX 20 series card or later and a driver from 525.60 or later
-([docs/gpu.md](docs/gpu.md)).
+It needs Rust 1.99 or later. An NVIDIA GPU needs an RTX 20 series card or later and a driver from 525.60 or later
+([docs/gpu.md](docs/gpu.md)); an Apple GPU, a Mac with Apple silicon.
 
 ## Model files
 
@@ -232,7 +235,7 @@ the Hub gives, and a model already in the cache opens without the network.
 ## Alternatives
 
 [llama.cpp](https://github.com/ggml-org/llama.cpp) is the most widely used engine for GGUF files, on more kinds of
-hardware than tenslib (Metal, Vulkan, ROCm). In Rust, [mistral.rs](https://github.com/EricLBuehler/mistral.rs) and
+hardware than tenslib (Vulkan, ROCm). In Rust, [mistral.rs](https://github.com/EricLBuehler/mistral.rs) and
 [candle](https://github.com/huggingface/candle) run many of the same models. For serving many users on large GPUs,
 [vLLM](https://github.com/vllm-project/vllm) and similar servers batch requests together, which tenslib does not.
 

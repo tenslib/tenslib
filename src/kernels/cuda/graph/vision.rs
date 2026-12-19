@@ -16,6 +16,7 @@ use tensmath_cuda::KernelArg;
 use super::{Gpu, u32_of};
 use crate::error::Result;
 use crate::kernels::Matrix;
+use crate::kernels::steps::VisionGpu;
 use tensmath_cuda::GpuWeights;
 
 /// Threads in a block of the elementwise kernels (ops.rs's `BLOCK`).
@@ -30,132 +31,6 @@ const SCORE_FLOATS: usize = 32 << 20;
 /// Checks that `buffer` holds `floats` values from its start.
 fn need(buffer: &GpuBuffer, floats: usize) -> Result<()> {
     Ok(buffer.check_range(0, 4 * floats)?)
-}
-
-/// The vision towers' steps on a [`Gpu`].
-pub(crate) trait VisionGpu {
-    /// A copy of `matrix`'s weights for one use, in the staging memory (given back when dropped), where the GPU has a
-    /// kernel for its format.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::error::Error::Mem`] if the GPU has no room for the copy.
-    fn stage_matrix(self: &std::sync::Arc<Self>, matrix: &Matrix) -> Result<Option<GpuWeights>>;
-
-    /// `x = x + bias[i % width]` for `count` values.
-    fn vision_add_bias(&self, y: &mut GpuBuffer, bias: &GpuBuffer, count: usize, width: usize) -> Result<()>;
-
-    /// The tower's layer norm of `rows` rows of `width` values of `x` into `y`, with weight `w` and bias `b`.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::error::Error::Mem`] for a buffer too small.
-    #[allow(clippy::too_many_arguments)]
-    fn vision_layer_norm(
-        &self,
-        x: &GpuBuffer,
-        y: &mut GpuBuffer,
-        w: &GpuBuffer,
-        b: &GpuBuffer,
-        rows: usize,
-        width: usize,
-        eps: f32,
-    ) -> Result<()>;
-
-    /// `rms_norm` of `rows` rows of `width` values of `x` into `y` with weights `w` (a plain buffer of `width`
-    /// floats).
-    ///
-    /// # Errors
-    ///
-    /// [`crate::error::Error::Mem`] for a buffer too small.
-    fn vision_rms_norm_to(
-        &self,
-        x: &GpuBuffer,
-        y: &mut GpuBuffer,
-        w: &GpuBuffer,
-        rows: usize,
-        width: usize,
-        eps: f32,
-    ) -> Result<()>;
-
-    /// `rms_norm` of `rows` rows of `width` values in place with weights `w` (a plain buffer of `width` floats).
-    ///
-    /// # Errors
-    ///
-    /// [`crate::error::Error::Mem`] for a buffer too small.
-    fn vision_rms_norm(&self, x: &mut GpuBuffer, w: &GpuBuffer, rows: usize, width: usize, eps: f32) -> Result<()>;
-
-    /// `x = x + y` for `count` values.
-    fn vision_add(&self, x: &mut GpuBuffer, y: &GpuBuffer, count: usize) -> Result<()>;
-
-    /// `y = clamp(x, low, high)` for `count` values.
-    fn vision_clamp(&self, x: &GpuBuffer, y: &mut GpuBuffer, count: usize, low: f32, high: f32) -> Result<()>;
-
-    /// `x = clamp(x, low, high)` in place for `count` values.
-    fn vision_clamp_in_place(&self, x: &mut GpuBuffer, count: usize, low: f32, high: f32) -> Result<()>;
-
-    /// The tower's GELU in place for `count` values.
-    fn vision_gelu_tanh(&self, x: &mut GpuBuffer, count: usize) -> Result<()>;
-
-    /// `geglu`: `g = gelu(g) * u` in place on `g`, for `count` values.
-    fn vision_geglu(&self, g: &mut GpuBuffer, u: &GpuBuffer, count: usize) -> Result<()>;
-
-    /// The `n` rows of `src` (`stride` values apart, the head `h` of a row from value `off + h * d`) laid out by
-    /// head into `dst` ([heads, n, d]), turned by `turns` (per patch, `d / 2` pairs of cos and sin) where given,
-    /// in parts of `part` values (`vision_by_head` in forward.cu).
-    ///
-    /// # Errors
-    ///
-    /// [`crate::error::Error::Mem`] for a buffer too small.
-    #[allow(clippy::too_many_arguments)]
-    fn vision_by_head(
-        &self,
-        src: &GpuBuffer,
-        stride: usize,
-        off: usize,
-        dst: &mut GpuBuffer,
-        turns: Option<&GpuBuffer>,
-        n: usize,
-        heads: usize,
-        d: usize,
-        part: usize,
-    ) -> Result<()>;
-
-    /// Attention of every one of `n` patches over all of them, for `heads` heads of `d` values (`q`, `k` and `v` laid
-    /// out by head, [heads, n, d]): scores `dot / divisor`, their softmax, and the weighted sum of the values, into
-    /// `out` ([n, heads * d]). A tile of queries at a time, so that the scores of a tile fit.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::error::Error::Mem`] if the GPU runs out of memory.
-    #[allow(clippy::too_many_arguments)]
-    fn vision_attention(
-        &self,
-        q: &GpuBuffer,
-        k: &GpuBuffer,
-        v: &GpuBuffer,
-        out: &mut GpuBuffer,
-        n: usize,
-        heads: usize,
-        d: usize,
-        divisor: f32,
-    ) -> Result<()>;
-
-    /// [`Gpu::vision_attention`] with the most floats of scores a tile may take given (a test makes it small, to
-    /// run several tiles).
-    #[allow(clippy::too_many_arguments)]
-    fn vision_attention_in_tiles(
-        &self,
-        q: &GpuBuffer,
-        k: &GpuBuffer,
-        v: &GpuBuffer,
-        out: &mut GpuBuffer,
-        n: usize,
-        heads: usize,
-        d: usize,
-        divisor: f32,
-        score_floats: usize,
-    ) -> Result<()>;
 }
 
 impl VisionGpu for Gpu {

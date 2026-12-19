@@ -69,6 +69,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block2"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
+dependencies = [
+ "objc2",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -157,6 +166,16 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer",
  "crypto-common",
+]
+
+[[package]]
+name = "dispatch2"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
+dependencies = [
+ "bitflags",
+ "objc2",
 ]
 
 [[package]]
@@ -431,6 +450,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8"
+dependencies = [
+ "objc2-encode",
+]
+
+[[package]]
+name = "objc2-core-foundation"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
+dependencies = [
+ "bitflags",
+ "dispatch2",
+ "objc2",
+]
+
+[[package]]
+name = "objc2-encode"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef25abbcd74fb2609453eb695bd2f860d389e457f67dc17cafc8b8cbc89d0c33"
+
+[[package]]
+name = "objc2-foundation"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
+dependencies = [
+ "bitflags",
+ "objc2",
+]
+
+[[package]]
+name = "objc2-metal"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
+dependencies = [
+ "bitflags",
+ "block2",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -666,9 +734,9 @@ dependencies = [
 
 [[package]]
 name = "tenschat"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "955bc6efe5946eab67fd260f8d6b1bc75940a96082ef44ffe2591829ce1667e0"
+checksum = "79a8e2b7e0eaf0e35c5baff0637c6a38b2ec70f5f8aac4f5d7c992c10d98cecc"
 dependencies = [
  "chrono",
  "minijinja",
@@ -682,14 +750,15 @@ dependencies = [
 
 [[package]]
 name = "tensformats"
-version = "0.3.4"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4aeb71e0cab1baed5d52b443175a6a0aee68adb8734eb532347db042d5065cfa"
+checksum = "c87694d72209eedb7ebeefc2d9fd3b82ef19517b32f6e6c01b44fea0a294ed22"
 dependencies = [
  "serde",
  "serde_json",
  "tensmath",
  "tensmath-cuda",
+ "tensmath-metal",
  "tensmem",
  "thiserror",
 ]
@@ -705,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "tenslib"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "fancy-regex",
  "half",
@@ -721,6 +790,7 @@ dependencies = [
  "tensgrammar",
  "tensmath",
  "tensmath-cuda",
+ "tensmath-metal",
  "tensmem",
  "tenstok",
  "ureq",
@@ -729,9 +799,9 @@ dependencies = [
 
 [[package]]
 name = "tensmath"
-version = "0.1.2"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7c5d2c4ec21ad3d5da0935131b8431f2fb355c199961d82dbb89bef5c6d5d14"
+checksum = "cabb47cbaf21db53374dfc65a7d22364d4a4744bbcfa31be8d870ced5c4ab93d"
 dependencies = [
  "half",
  "libc",
@@ -740,9 +810,9 @@ dependencies = [
 
 [[package]]
 name = "tensmath-cuda"
-version = "0.2.8"
+version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d936c8273c9c81cf5c78b5a45d18519018b1a616040ac50e28493072b0df2505"
+checksum = "e29e8758a01b565c616ea67de8994f13872625f1c8dd619a5e2c74fe78760680"
 dependencies = [
  "half",
  "libloading",
@@ -752,10 +822,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "tensmem"
-version = "0.11.2"
+name = "tensmath-metal"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df540db5234e1d574bada1e6b34256662ae529cde43350a8592894e9d0d10f76"
+checksum = "355351cdbb7f8c7914280a879a6d768897f27e8be2a4d621e53896a01e6e5d3b"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "tensmath",
+ "thiserror",
+]
+
+[[package]]
+name = "tensmem"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91b14622129ac86f5371f232c7f8fcbd5dc0fc1af2d6f1d4fb31288ad975f7c1"
 dependencies = [
  "libc",
  "memmap2",
@@ -765,12 +848,13 @@ dependencies = [
 
 [[package]]
 name = "tenstok"
-version = "0.3.4"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7494d76b1f9ef1ac0965f14539003a20ce6911fb0b4a9106d3f9b33afd6768c"
+checksum = "b4eae1d4e6c9846221ca1370c3299e824017a909a9ef381a04c22761946fce91"
 dependencies = [
  "fancy-regex",
  "serde_json",
+ "sha2",
  "tensformats",
  "tensgrammar",
  "unicode-general-category",

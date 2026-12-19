@@ -14,13 +14,13 @@
 
 use std::sync::Arc;
 
-use tensmath_cuda::GpuBuffer;
-use tensmath_cuda::pool::PooledBuffer;
+use crate::kernels::gpu::GpuBuffer;
+use crate::kernels::gpu::pool::PooledBuffer;
 
 use crate::error::{Error, Result};
 use crate::kernels::Matrix;
-use crate::kernels::cuda::steps::*;
-use crate::kernels::cuda::{Gpu, GpuWeights, launch_products};
+use crate::kernels::gpu::steps::*;
+use crate::kernels::gpu::{Gpu, GpuWeights, launch_products};
 
 /// A picture's pass on one GPU.
 pub(super) struct Run {

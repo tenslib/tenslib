@@ -394,7 +394,7 @@ impl Dspark {
 
     /// Takes the draft's matrices off the GPU: their products are computed on the CPU from then on.
     pub fn leave_gpu(&mut self) {
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         self.matrices_mut().into_iter().for_each(Matrix::leave_gpu);
     }
 

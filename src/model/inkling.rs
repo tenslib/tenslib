@@ -586,10 +586,11 @@ fn attend(
 
 /// The GPU's steps (`ink_*` of forward.cu, `kernels::cuda::Gpu::ink_mix` and the rest) against the CPU functions
 /// above, bit for bit, on random values.
+// inkling2_loop's GPU steps are NVIDIA's alone for now.
 #[cfg(all(test, feature = "cuda"))]
 mod gpu_tests {
     use super::*;
-    use crate::kernels::cuda::Gpu;
+    use crate::kernels::gpu::Gpu;
 
     fn floats(seed: u64, n: usize, range: f32) -> Vec<f32> {
         let mut state = seed | 1;
@@ -601,13 +602,13 @@ mod gpu_tests {
             .collect()
     }
 
-    fn up(gpu: &Gpu, values: &[f32]) -> tensmath_cuda::pool::PooledBuffer {
+    fn up(gpu: &Gpu, values: &[f32]) -> crate::kernels::gpu::pool::PooledBuffer {
         let mut b = gpu.scratch(values.len().max(1)).unwrap();
         gpu.upload_f32(values, b.buffer_mut(), 0).unwrap();
         b
     }
 
-    fn down(gpu: &Gpu, b: &tensmath_cuda::GpuBuffer, count: usize) -> Vec<f32> {
+    fn down(gpu: &Gpu, b: &crate::kernels::gpu::GpuBuffer, count: usize) -> Vec<f32> {
         let mut v = vec![0.0f32; count];
         gpu.download_f32(b, 0, &mut v).unwrap();
         v
@@ -622,7 +623,7 @@ mod gpu_tests {
 
     #[test]
     fn mix_clip_convolve_and_control_give_the_bits_of_the_cpu() {
-        let Some((gpu, _guard)) = crate::kernels::cuda::testing::gpu() else { return };
+        let Some((gpu, _guard)) = crate::kernels::gpu::testing::gpu() else { return };
         // mix: three earlier states and the current one, three queries, a width with a tail past 32.
         let (n, embd, nq) = (5, 100, 3);
         let blocks: Vec<Vec<f32>> = (0..3).map(|i| floats(10 + i, n * embd, 3.0)).collect();
@@ -749,7 +750,7 @@ mod gpu_tests {
 
     #[test]
     fn attention_with_the_relative_bias_gives_the_bits_of_the_cpu() {
-        let Some((gpu, _guard)) = crate::kernels::cuda::testing::gpu() else { return };
+        let Some((gpu, _guard)) = crate::kernels::gpu::testing::gpu() else { return };
         let (nh, nkv, d, nr) = (8, 2, 64, 16);
         let kvw = nkv * d;
         for (window, extent) in [(None, 12), (Some(9), 9)] {
@@ -781,7 +782,7 @@ mod gpu_tests {
             let stride = ranges.iter().map(|&(lo, hi)| hi - lo).max().unwrap().next_multiple_of(4);
             let mut ints: Vec<u32> = cpos.iter().map(|&c| c as u32).collect();
             ints.extend(pos.iter().map(|&p| p as u32));
-            ints.extend(crate::kernels::cuda::Gpu::attention_bounds(&ranges).unwrap());
+            ints.extend(crate::kernels::gpu::Gpu::attention_bounds(&ranges).unwrap());
             let ints: Vec<f32> = ints.iter().map(|&v| f32::from_bits(v)).collect();
             let positions = up(&gpu, &ints);
             let (qg, rg, sg, bg) = (up(&gpu, &q), up(&gpu, &r), up(&gpu, &sink), up(&gpu, &rel_bias));

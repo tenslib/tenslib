@@ -193,7 +193,7 @@ mod deepseek4;
 mod dflash;
 mod ffn;
 mod glm5;
-#[cfg(feature = "cuda")]
+#[cfg(gpu)]
 mod gpu;
 mod hadamard;
 pub(crate) mod nemotron_h;
@@ -213,8 +213,8 @@ use std::path::Path;
 
 use crate::canonical::CanonicalFile;
 use crate::error::{Error, Result};
-#[cfg(feature = "cuda")]
-use crate::kernels::cuda::steps::*;
+#[cfg(gpu)]
+use crate::kernels::gpu::steps::*;
 use crate::kernels::{self, Matrix, RopeParams};
 #[doc(hidden)]
 pub use assistant::Assistant;
@@ -552,7 +552,7 @@ pub struct Model {
     nemotron: Option<Box<nemotron_h::NemotronWeights>>,
     /// The norm weights and biases on the GPU, when the whole forward pass runs there
     /// ([`Model::enable_gpu_forward`]).
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     gpu_forward: Option<std::sync::Arc<gpu::GpuForward>>,
     /// The rates measured for placement planning (`Model::measure_rates`), which streaming reuses.
     #[cfg(feature = "cuda")]
@@ -603,7 +603,7 @@ pub struct Logits {
     /// The values, once they are on the host.
     host: Option<Vec<f32>>,
     /// Where they were computed, when that was a GPU.
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     gpu: Option<gpu::GpuLogits>,
 }
 
@@ -624,23 +624,23 @@ impl Logits {
         Logits {
             len: values.len(),
             host: Some(values),
-            #[cfg(feature = "cuda")]
+            #[cfg(gpu)]
             gpu: None,
         }
     }
 
     /// `len` logits at the start of a scratch buffer of `gpu`.
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     pub(crate) fn on_gpu(
-        gpu: std::sync::Arc<crate::kernels::cuda::Gpu>,
-        buffer: tensmath_cuda::pool::PooledBuffer,
+        gpu: std::sync::Arc<crate::kernels::gpu::Gpu>,
+        buffer: crate::kernels::gpu::pool::PooledBuffer,
         len: usize,
     ) -> Self {
         Logits { len, host: None, gpu: Some(gpu::GpuLogits::new(gpu, buffer)) }
     }
 
     /// Whether the logits have been copied to the host (or were there from the start).
-    #[cfg(all(test, feature = "cuda"))]
+    #[cfg(all(test, gpu))]
     pub(crate) fn is_on_host(&self) -> bool {
         self.host.is_some()
     }
@@ -661,7 +661,7 @@ impl Logits {
     ///
     /// [`Error::Mem`] if the copy fails.
     pub fn all(&mut self) -> Result<&[f32]> {
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if self.host.is_none()
             && let Some(gpu) = &self.gpu
         {
@@ -690,7 +690,7 @@ impl Logits {
     /// [`Error::Mem`] if the GPU fails.
     #[doc(hidden)]
     pub fn top(&mut self, count: usize, also: &[u32]) -> Result<Option<TopLogits>> {
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if self.host.is_none()
             && let Some(gpu) = &self.gpu
         {
@@ -747,19 +747,60 @@ impl Model {
         }
     }
 
-    /// The memory a KV cache of `n_ctx` tokens takes when full, in bytes, on the GPU or the CPU (both keep keys
-    /// and values in f16; the CPU's grows as tokens are added): the keys and values of the attention blocks, and
-    /// the recurrent state of linear-attention and convolution blocks (qwen35, lfm2) in f32.
+    /// The memory a KV cache of `n_ctx` tokens takes when full, in bytes, on the GPU (the CPU's grows as tokens are
+    /// added, and keeps every token of a window layer): the keys and values of the attention blocks (a window layer
+    /// kept to its window, `Model::window_rows`, its rows only), and the recurrent state of linear-attention and
+    /// convolution blocks (qwen35, lfm2) in f32.
     pub fn kv_cache_bytes(&self, n_ctx: usize) -> u64 {
         let c = &self.config;
         let recurrent = c.recurrent.iter().filter(|&&r| r).count() as u64;
         let state = c.recurrent_sizes().map_or(0, |(conv, matrices)| conv + matrices) as u64;
-        let row_bytes: u64 = c
+        let window = self.window_rows(n_ctx);
+        let kv: u64 = c
             .kv_widths()
             .iter()
-            .map(|&w| (self.cache_types.0.row_bytes(w) + self.cache_types.1.row_bytes(w)) as u64)
+            .enumerate()
+            .map(|(il, &w)| {
+                let rows = match &window {
+                    Some((layers, rows)) if layers[il] => *rows,
+                    _ => n_ctx,
+                };
+                (self.cache_types.0.row_bytes(w) + self.cache_types.1.row_bytes(w)) as u64 * rows as u64
+            })
             .sum();
-        row_bytes * n_ctx as u64 + 4 * recurrent * state
+        kv + 4 * recurrent * state
+    }
+
+    /// The window layers a GPU cache of `n_ctx` tokens keeps to their window (`kv_cache::WindowRows`): which cache
+    /// layers, and the rows each has room for. `None` where every layer keeps every token: a model other than gemma3
+    /// and gemma4 (whose GPU passes alone read such a cache), a Gemma 4 assistant (which reads its target's), a
+    /// context no longer than the window and a call, or rows that are not whole floats (the copies move floats).
+    pub(crate) fn window_rows(&self, n_ctx: usize) -> Option<(Vec<bool>, usize)> {
+        let c = &self.config;
+        if !c.arch.is_gemma() || c.n_swa == 0 || c.foreign_kv.is_some() || c.inkling.is_some() {
+            return None;
+        }
+        let rows = kv_cache::WindowRows::rows_for(c.n_swa, crate::session::PROMPT_BATCH_GPU);
+        if rows >= n_ctx {
+            return None;
+        }
+        let widths = c.kv_widths();
+        if widths.len() != c.n_layer {
+            return None;
+        }
+        let layers: Vec<bool> = (0..c.n_layer).map(|il| c.swa_layers[il] && widths[il] > 0).collect();
+        let whole = |w: usize| {
+            self.cache_types.0.row_bytes(w).is_multiple_of(4) && self.cache_types.1.row_bytes(w).is_multiple_of(4)
+        };
+        // Every block reads a layer of its own kind (gemma4's shared blocks read their kind's last), so that a block's
+        // runs and its layer's rows agree.
+        let same_kind = (0..c.n_layer).all(|il| {
+            let source = c.kv_layer(il);
+            widths[source] == 0 || layers[source] == c.swa_layers[il]
+        });
+        let any = layers.iter().any(|&l| l);
+        (any && same_kind && (0..c.n_layer).filter(|&il| layers[il]).all(|il| whole(widths[il])))
+            .then_some((layers, rows))
     }
 
     /// Exact or fast products.
@@ -777,13 +818,13 @@ impl Model {
     /// off until this asks for it. Returns whether it applies: false on any other GPU, or without the `cuda` feature
     /// (nothing changes then).
     pub fn set_fp4_prompts(&mut self, on: bool) -> bool {
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         {
             let has = self.gpu_forward.as_ref().is_some_and(|g| g.gpu().has_fp4());
             self.fp4_prompts = on && has;
             self.fp4_prompts
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(gpu))]
         {
             let _ = on;
             false
@@ -808,13 +849,19 @@ impl Model {
         self.config.inkling.as_ref().map(config::InklingConfig::slots)
     }
 
+    /// The GPU the whole forward pass runs on, if it does: a session on a Mac's GPU gives it to its picture tower too.
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    pub(crate) fn pass_gpu(&self) -> Option<std::sync::Arc<crate::kernels::gpu::Gpu>> {
+        self.gpu_forward.as_ref().map(|g| g.gpu().clone())
+    }
+
     /// Whether the whole forward pass runs on a GPU when given a cache in GPU memory (`enable_gpu_forward`,
     /// in a build with the `cuda` feature). Always false without it.
     #[doc(hidden)]
     pub fn gpu_forward_enabled(&self) -> bool {
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         return self.gpu_forward.is_some();
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(gpu))]
         false
     }
 
@@ -896,7 +943,7 @@ impl Model {
                 cache
             }
         };
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if let Some(g) = &self.gpu_forward {
             // inkling2_loop: every slot keeps both its keys and values and its convolutions' inputs.
             let every_slot = vec![true; n_slots];
@@ -904,8 +951,21 @@ impl Model {
                 Some(_) => (every_slot.as_slice(), sizes.conv, sizes.matrices, true),
                 None => (self.config.recurrent.as_slice(), sizes.conv, sizes.matrices, false),
             });
-            if let Some(kv) = g.gpu().new_kv(&widths, n_ctx, marks, self.cache_types)? {
-                return Ok(with_state(KvCache::on_gpu(widths, n_ctx, kv)));
+            // Gemma's window layers keep only their last tokens (`kv_cache::WindowRows`).
+            let window = self.window_rows(n_ctx);
+            let capacities: Vec<usize> = (0..widths.len())
+                .map(|il| match &window {
+                    Some((layers, rows)) if layers[il] => *rows,
+                    _ => n_ctx,
+                })
+                .collect();
+            if let Some(kv) = g.gpu().new_kv(&widths, &capacities, marks, self.cache_types)? {
+                let cache = KvCache::on_gpu(widths, n_ctx, kv);
+                let cache = match window {
+                    Some((layers, rows)) => cache.with_window(layers, self.config.n_swa, rows),
+                    None => cache,
+                };
+                return Ok(with_state(cache));
             }
         }
         Ok(with_state(KvCache::new(widths, n_ctx)))
@@ -1162,13 +1222,18 @@ impl Model {
             }
             Rows::Placed { rope, .. } => rope.to_vec(),
         };
+        // Room in the window layers kept to their window, before the call's rows are added.
+        #[cfg(gpu)]
+        if !reads_only && cache.window().is_some() {
+            cache.make_window_room(n, start)?;
+        }
         match rows {
             _ if reads_only => {}
             Rows::Tokens(_) => cache.push_positions(&pos),
             Rows::Placed { rope, .. } => cache.push_placed(&pos, rope),
         }
         // The whole pass on the GPU, when the model and this cache are there.
-        #[cfg(feature = "cuda")]
+        #[cfg(gpu)]
         if let Some(g) = &self.gpu_forward
             && cache.is_on_gpu()
         {

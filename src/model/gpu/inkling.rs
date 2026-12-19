@@ -15,7 +15,7 @@
 //! where a speculative check opened a window, the histories after each token, to go back past refused proposals.
 
 use super::*;
-use crate::kernels::cuda::GpuVec;
+use crate::kernels::gpu::GpuVec;
 use crate::model::inkling::{Controller, InklingWeights, MIX_EPS};
 
 /// One layer's small tensors on the GPU (the matrices hold their own).
@@ -144,7 +144,7 @@ impl GpuInkling {
 /// The normalised streams the depth mixes read: `count` pushed, each `n * n_embd` floats, and room for one more
 /// (the current stream's, before a mix).
 struct States {
-    buffer: tensmath_cuda::pool::PooledBuffer,
+    buffer: crate::kernels::gpu::pool::PooledBuffer,
     count: usize,
     each: usize,
 }
@@ -153,9 +153,9 @@ struct States {
 struct Call<'a> {
     n: usize,
     start: usize,
-    tau: &'a tensmath_cuda::GpuBuffer,
+    tau: &'a crate::kernels::gpu::GpuBuffer,
     /// u32 bits: the cached positions, then the tokens', then the runs of full-attention layers, then of window ones.
-    positions: &'a tensmath_cuda::GpuBuffer,
+    positions: &'a crate::kernels::gpu::GpuBuffer,
     pos_at: usize,
     /// (bounds_at, the longest run rounded up to 4, the end of the longest run) for full and for window layers.
     full: (usize, usize, usize),
@@ -218,7 +218,7 @@ impl Model {
         g: &GpuForward,
         gi: &GpuInkling,
         w: &InklingWeights,
-        kv: &mut kernels::cuda::GpuKv,
+        kv: &mut kernels::gpu::GpuKv,
         tokens: &[u32],
         start: usize,
         cache: &KvCache,
@@ -255,9 +255,9 @@ impl Model {
         let pos_at = ints.len();
         ints.extend(pos.iter().map(|&p| u32_bits(p)).collect::<Result<Vec<_>>>()?);
         let full_at = ints.len();
-        ints.extend(kernels::cuda::Gpu::attention_bounds(&full)?);
+        ints.extend(kernels::gpu::Gpu::attention_bounds(&full)?);
         let window_at = ints.len();
-        ints.extend(kernels::cuda::Gpu::attention_bounds(&window)?);
+        ints.extend(kernels::gpu::Gpu::attention_bounds(&window)?);
         let bits: Vec<f32> = ints.iter().map(|&v| f32::from_bits(v)).collect();
         let mut positions = gpu.scratch(bits.len())?;
         gpu.upload_f32(&bits, positions.buffer_mut(), 0)?;
@@ -284,7 +284,7 @@ impl Model {
         // layer visits asked for, copied down.
         let mut kept: Vec<Vec<f32>> = Vec::new();
         let mut visit = 0usize;
-        let mut tap = |x: &tensmath_cuda::pool::PooledBuffer, kept: &mut Vec<Vec<f32>>| -> Result<()> {
+        let mut tap = |x: &crate::kernels::gpu::pool::PooledBuffer, kept: &mut Vec<Vec<f32>>| -> Result<()> {
             if taps.as_ref().is_some_and(|(visits, _)| visits.contains(&visit)) {
                 let mut rows = vec![0.0f32; each];
                 gpu.download_f32(x.buffer(), 0, &mut rows)?;
@@ -397,12 +397,12 @@ impl Model {
         &self,
         gi: &GpuInkling,
         states: &mut States,
-        cur: &tensmath_cuda::GpuBuffer,
-        query: &tensmath_cuda::GpuBuffer,
+        cur: &crate::kernels::gpu::GpuBuffer,
+        query: &crate::kernels::gpu::GpuBuffer,
         nq: usize,
         t0: usize,
         rows: usize,
-        out: &mut tensmath_cuda::GpuBuffer,
+        out: &mut crate::kernels::gpu::GpuBuffer,
     ) -> Result<()> {
         let gpu = &*self.gpu_forward.as_deref().expect("the GPU pass is on").gpu;
         let embd = self.config.n_embd;
@@ -418,12 +418,12 @@ impl Model {
     fn control_on_gpu(
         &self,
         gi: &GpuInkling,
-        cur: &tensmath_cuda::GpuBuffer,
-        msg: &tensmath_cuda::GpuBuffer,
+        cur: &crate::kernels::gpu::GpuBuffer,
+        msg: &crate::kernels::gpu::GpuBuffer,
         msg_at: usize,
         ctrl: &Controller,
         n: usize,
-    ) -> Result<tensmath_cuda::pool::PooledBuffer> {
+    ) -> Result<crate::kernels::gpu::pool::PooledBuffer> {
         let gpu = &*self.gpu_forward.as_deref().expect("the GPU pass is on").gpu;
         let embd = self.config.n_embd;
         let (mut rc, mut rm) = (gpu.scratch(n * embd)?, gpu.scratch(n * embd)?);
@@ -450,14 +450,14 @@ impl Model {
         &self,
         gi: &GpuInkling,
         w: &InklingWeights,
-        kv: &mut kernels::cuda::GpuKv,
+        kv: &mut kernels::gpu::GpuKv,
         slot: usize,
         ip: usize,
-        mut x: tensmath_cuda::pool::PooledBuffer,
+        mut x: crate::kernels::gpu::pool::PooledBuffer,
         states: &mut States,
         call: &Call,
-        msg: Option<&tensmath_cuda::GpuBuffer>,
-    ) -> Result<tensmath_cuda::pool::PooledBuffer> {
+        msg: Option<&crate::kernels::gpu::GpuBuffer>,
+    ) -> Result<crate::kernels::gpu::pool::PooledBuffer> {
         let c = &self.config;
         let k = c.inkling.as_ref().expect("an inkling2_loop model has its hyperparameters");
         let gpu = &*self.gpu_forward.as_deref().expect("the GPU pass is on").gpu;
@@ -470,7 +470,7 @@ impl Model {
         // Layer 0 takes the normalised embeddings as its Q, K and V input. Every later layer mixes the blocks pushed
         // so far into its inputs: a window layer with one query, shared by Q, K and V, a full layer with three.
         // UPSTREAM llama.cpp f6d944f6d5d3 src/models/inkling2.cpp llama_model_inkling2::graph::build_layer
-        let mut ins: Vec<tensmath_cuda::pool::PooledBuffer> = Vec::with_capacity(3);
+        let mut ins: Vec<crate::kernels::gpu::pool::PooledBuffer> = Vec::with_capacity(3);
         match &gl.attn_res_query {
             Some(query) => {
                 let nq = query.len() / embd;
@@ -500,11 +500,12 @@ impl Model {
             gpu.rms_norm_in_place(input.buffer_mut(), 0, &gl.norms[if l.swa { 0 } else { j }], n, embd, c.eps)?;
         }
         // The projections: Q, K and V, the relative query, the sink and the gate.
-        let product = |lin: &Linear, input: &tensmath_cuda::GpuBuffer| -> Result<tensmath_cuda::pool::PooledBuffer> {
-            let mut out = gpu.scratch(n * lin.w.rows())?;
-            self.linear_on_gpu(gpu, lin, &NO_BIAS, input, n, out.buffer_mut(), 0, 0)?;
-            Ok(out)
-        };
+        let product =
+            |lin: &Linear, input: &crate::kernels::gpu::GpuBuffer| -> Result<crate::kernels::gpu::pool::PooledBuffer> {
+                let mut out = gpu.scratch(n * lin.w.rows())?;
+                self.linear_on_gpu(gpu, lin, &NO_BIAS, input, n, out.buffer_mut(), 0, 0)?;
+                Ok(out)
+            };
         let mut q = product(&l.q, ins[0].buffer())?;
         let mut r = product(&l.rel, ins[0].buffer())?;
         let sink = product(&l.sink, ins[0].buffer())?;

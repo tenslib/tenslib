@@ -32,7 +32,7 @@ pub mod directory;
 pub use directory::has_tower;
 #[doc(hidden)]
 pub mod gemma4v;
-#[cfg(feature = "cuda")]
+#[cfg(gpu)]
 mod gpu;
 pub mod image;
 #[doc(hidden)]
@@ -68,7 +68,7 @@ pub struct Embeddings {
 
 /// A picture of at least this many patches has its tower's blocks run on the GPU, where there is one: below it the
 /// CPU is as quick (its time grows with the square of the patches, the GPU's copying of the weights does not).
-#[cfg(feature = "cuda")]
+#[cfg(gpu)]
 pub const GPU_FROM_PATCHES: usize = 512;
 
 /// Whose rule decides the size a picture is resized to. The two references size pictures differently, and a
@@ -234,8 +234,8 @@ impl Projector {
     /// Has the tower's blocks run on `gpu` for a picture of many patches ([`GPU_FROM_PATCHES`]), the same bits as on
     /// the CPU; `None` runs them on the CPU. Where the GPU has no room or no kernel for the weights' format the blocks
     /// run on the CPU all the same.
-    #[cfg(feature = "cuda")]
-    pub fn set_gpu(&mut self, gpu: Option<std::sync::Arc<crate::kernels::cuda::Gpu>>) {
+    #[cfg(gpu)]
+    pub fn set_gpu(&mut self, gpu: Option<std::sync::Arc<crate::kernels::gpu::Gpu>>) {
         match self {
             Self::Qwen3Vl(tower) => tower.set_gpu(gpu),
             Self::Qwen25Vl(tower) => tower.set_gpu(gpu),

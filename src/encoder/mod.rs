@@ -558,6 +558,8 @@ impl Encoder {
             DeviceChoice::Cpu => return Ok("cpu".to_string()),
             DeviceChoice::Auto => 0,
             DeviceChoice::Cuda(ordinal) => ordinal,
+            // An encoder's GPU code is NVIDIA's alone for now: on a Mac it runs on the CPU.
+            DeviceChoice::Metal => return Ok("cpu".to_string()),
         };
         #[cfg(not(feature = "cuda"))]
         {

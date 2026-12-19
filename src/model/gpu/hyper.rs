@@ -15,7 +15,7 @@
 //!   groups keys by their index in the cache.
 
 use super::*;
-use crate::kernels::cuda::GpuVec;
+use crate::kernels::gpu::GpuVec;
 use crate::model::hyper::{HcMix, HyperWeights};
 use crate::model::kv_cache::HyperState;
 
@@ -51,11 +51,11 @@ impl Model {
         gpu: &Gpu,
         mix: &HcMix,
         norm: &GpuVec,
-        r: &tensmath_cuda::GpuBuffer,
+        r: &crate::kernels::gpu::GpuBuffer,
         first: usize,
         n: usize,
-        h: &mut tensmath_cuda::GpuBuffer,
-        inject: Option<&mut tensmath_cuda::GpuBuffer>,
+        h: &mut crate::kernels::gpu::GpuBuffer,
+        inject: Option<&mut crate::kernels::gpu::GpuBuffer>,
     ) -> Result<()> {
         let c = &self.config;
         let hyper = c.hyper.as_ref().expect("a qwen4exp model");
@@ -107,7 +107,7 @@ impl Model {
         gpu: &Gpu,
         hw: &HyperWeights,
         ple: &crate::model::hyper::PleBlock,
-        r: &mut tensmath_cuda::GpuBuffer,
+        r: &mut crate::kernels::gpu::GpuBuffer,
         tokens: &[u32],
         state: &mut HyperState,
     ) -> Result<()> {
@@ -126,17 +126,17 @@ impl Model {
     /// on the GPU. Otherwise the query `q` attends over the chosen cached rows (`n * n_head * d` values into `a`), and
     /// true is returned. In the fast mode on the GPU: each token's rows, in the order `qsa_keep` gives them, are
     /// gathered from the cache's keys and values (F16) into a run of their own, and `Gpu::attention` runs over those
-    /// runs. In the exact mode `Model::attend_rows` on the CPU, from the cache's keys and values copied down, so that
-    /// the bits are the CPU pass's.
+    /// runs. In the exact mode, and in both modes on an Apple GPU, `Model::attend_rows` on the CPU, from the cache's keys
+    /// and values copied down, so that the bits are the CPU pass's.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn qsa_attention_gpu(
         &self,
         gpu: &Gpu,
         indexer: &crate::model::hyper::Indexer,
-        h: &tensmath_cuda::GpuBuffer,
-        q: &tensmath_cuda::GpuBuffer,
-        (kc, vc): (&tensmath_cuda::GpuBuffer, &tensmath_cuda::GpuBuffer),
-        a: &mut tensmath_cuda::GpuBuffer,
+        h: &crate::kernels::gpu::GpuBuffer,
+        q: &crate::kernels::gpu::GpuBuffer,
+        (kc, vc): (&crate::kernels::gpu::GpuBuffer, &crate::kernels::gpu::GpuBuffer),
+        a: &mut crate::kernels::gpu::GpuBuffer,
         (il, n, cached): (usize, usize, usize),
         rope4: &[[usize; 4]],
         positions: &[usize],
@@ -156,13 +156,14 @@ impl Model {
         }
         // The exact mode: `Model::attend_rows` itself, from the cache copied down. Its weighted sum keeps a running sum
         // for each key's index in the cache modulo 32, which the GPU's kernels take from a row's place in the buffer
-        // they read: gathered rows would be summed in other groups, and the bits would not be the CPU's.
-        if self.precision == crate::model::Precision::Exact {
+        // they read: gathered rows would be summed in other groups, and the bits would not be the CPU's. On an Apple GPU
+        // the fast mode is the CPU's bits too, so it takes this way as well.
+        if self.precision == crate::model::Precision::Exact || cfg!(all(feature = "metal", not(feature = "cuda"))) {
             let mut q_cpu = vec![0.0f32; n * qw];
             gpu.download_f32(q, 0, &mut q_cpu)?;
-            let halves = |buffer: &tensmath_cuda::GpuBuffer| -> Result<Vec<half::f16>> {
+            let halves = |buffer: &crate::kernels::gpu::GpuBuffer| -> Result<Vec<half::f16>> {
                 let mut bytes = vec![0u8; 2 * cached * kvw];
-                gpu.device().download(buffer, 0, &mut bytes)?;
+                crate::kernels::gpu::download_bytes(gpu, buffer, 0, &mut bytes)?;
                 Ok(bytes.as_chunks::<2>().0.iter().map(|&b| half::f16::from_le_bytes(b)).collect())
             };
             let (keys, values) = (halves(kc)?, halves(vc)?);
@@ -234,16 +235,16 @@ impl Model {
         block: &crate::model::Block,
         gb: &GpuBlock,
         (r, h, by, gt, up, o): (
-            &mut tensmath_cuda::pool::PooledBuffer,
-            &mut tensmath_cuda::pool::PooledBuffer,
-            &mut tensmath_cuda::pool::PooledBuffer,
-            &mut tensmath_cuda::pool::PooledBuffer,
-            &mut tensmath_cuda::pool::PooledBuffer,
-            &mut tensmath_cuda::pool::PooledBuffer,
+            &mut crate::kernels::gpu::pool::PooledBuffer,
+            &mut crate::kernels::gpu::pool::PooledBuffer,
+            &mut crate::kernels::gpu::pool::PooledBuffer,
+            &mut crate::kernels::gpu::pool::PooledBuffer,
+            &mut crate::kernels::gpu::pool::PooledBuffer,
+            &mut crate::kernels::gpu::pool::PooledBuffer,
         ),
         n: usize,
         il: usize,
-        inject_attn: tensmath_cuda::pool::PooledBuffer,
+        inject_attn: crate::kernels::gpu::pool::PooledBuffer,
     ) -> Result<()> {
         let c = &self.config;
         let (hw, gh) = (self.hyper.as_ref().expect("a qwen4exp model"), g.hyper.as_ref().expect("its GPU vectors"));

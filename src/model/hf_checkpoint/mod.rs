@@ -82,6 +82,7 @@ mod inkling;
 mod names;
 mod rope;
 mod tensors;
+mod vocab;
 pub use arch_keys::Phi3RopeFactors;
 pub use arch_keys::gemma4_rope_freqs;
 pub use arch_keys::lfm3_rope_freqs;
@@ -94,6 +95,7 @@ use names::*;
 pub use rope::llama3_rope_freqs;
 use rope::*;
 use tensors::*;
+pub use vocab::tokenizer_keys;
 
 use serde_json::{Map, Value};
 
@@ -141,6 +143,22 @@ impl HfCheckpoint {
     /// - [`Error::Malformed`] when two tensors get the same GGUF name, or a Q or K tensor cannot be
     ///   split into heads.
     pub fn load(dir: &HfDirectory, options: &ReadOptions) -> Result<Self> {
+        Self::load_inner(dir, options)
+    }
+
+    /// [`load`](Self::load) for planning a conversion: every tensor's name, shape and dtype are as `load` gives them,
+    /// but the tensors made by stacking or splitting experts (the steps that copy whole experts' weights) hold zeros,
+    /// so that a large mixture is planned without reading or copying its experts. Their bytes must not be used.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`](Self::load).
+    pub fn load_shapes(dir: &HfDirectory, options: &ReadOptions) -> Result<Self> {
+        let _shapes = tensors::ShapesOnly::set();
+        Self::load_inner(dir, options)
+    }
+
+    fn load_inner(dir: &HfDirectory, options: &ReadOptions) -> Result<Self> {
         let config_path = dir.root.join("config.json");
         let (config, converter, mut warnings) = config_dict(&dir.config, &config_path)?;
         let mut metadata = gguf_metadata(&config, &converter, &config_path)?;

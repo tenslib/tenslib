@@ -125,7 +125,7 @@ impl Model {
 
     /// Whether this model's forward pass runs on the CPU whatever the device (a Hadamard-folded file, whose folded weights' inputs only the CPU pass transforms; deepseek4
     /// and glm5-next, whose blocks are their own): only its matrix products can go to a GPU.
-    #[cfg(feature = "cuda")]
+    #[cfg(gpu)]
     pub(crate) fn pass_on_cpu_only(&self) -> bool {
         self.config.deepseek4.is_some() || self.config.glm5.is_some() || self.hadamard_folded()
     }
@@ -215,7 +215,7 @@ impl Model {
         #[cfg(feature = "cuda")]
         return self.precision == Precision::Fast
             && self.config.mla.is_none()
-            && n >= kernels::cuda::FLASH_FROM
+            && n >= kernels::gpu::FLASH_FROM
             && self.gpu_forward.as_ref().is_some_and(|g| g.gpu().flash_takes(d));
         #[cfg(not(feature = "cuda"))]
         {
@@ -272,10 +272,51 @@ impl Model {
     #[cfg(feature = "cuda")]
     pub fn place_on_gpu(
         &mut self,
-        gpu: &std::sync::Arc<kernels::cuda::Gpu>,
+        gpu: &std::sync::Arc<kernels::gpu::Gpu>,
         max_bytes: Option<u64>,
     ) -> Result<Placement> {
         self.place(gpu, max_bytes, false, &mut |_| {})
+    }
+
+    /// Places the model's matrices on the Mac's GPU (`kernels::metal`): each copied into the memory the CPU and the GPU
+    /// share, the file's pages for it then dropped, so that the weights are held once; until `max_bytes` if that is
+    /// given (the rest stay on the CPU). A Mac's GPU has no memory of its own to run out of, only the Mac's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Mem`] if Metal has no memory for a copy.
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    pub fn place_on_gpu(
+        &mut self,
+        gpu: &std::sync::Arc<kernels::gpu::Gpu>,
+        max_bytes: Option<u64>,
+    ) -> Result<Placement> {
+        self.place_on_gpu_reporting(gpu, max_bytes, &mut |_| {})
+    }
+
+    /// [`Model::place_on_gpu`] on a Mac's GPU, telling `placed` the bytes of each matrix as it is copied (a
+    /// session's loading progress).
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    pub(crate) fn place_on_gpu_reporting(
+        &mut self,
+        gpu: &std::sync::Arc<kernels::gpu::Gpu>,
+        max_bytes: Option<u64>,
+        placed: &mut dyn FnMut(u64),
+    ) -> Result<Placement> {
+        let mut placement =
+            Placement { device: kernels::gpu::device_id(0), on_gpu: 0, gpu_bytes: 0, on_cpu: 0, cpu_bytes: 0 };
+        for matrix in self.matrices_mut() {
+            let bytes = matrix.byte_len() as u64;
+            if max_bytes.is_none_or(|limit| placement.gpu_bytes + bytes <= limit) && matrix.place_on_gpu(gpu)? {
+                placement.on_gpu += 1;
+                placement.gpu_bytes += bytes;
+                placed(bytes);
+            } else {
+                placement.on_cpu += 1;
+                placement.cpu_bytes += bytes;
+            }
+        }
+        Ok(placement)
     }
 
     /// [`Model::place_on_gpu`] for a model that will stream what does not fit ([`Model::stream_rest_to`]):
@@ -290,7 +331,7 @@ impl Model {
     #[cfg(feature = "cuda")]
     pub fn place_for_streaming(
         &mut self,
-        gpu: &std::sync::Arc<kernels::cuda::Gpu>,
+        gpu: &std::sync::Arc<kernels::gpu::Gpu>,
         max_bytes: Option<u64>,
     ) -> Result<Placement> {
         self.place(gpu, max_bytes, true, &mut |_| {})
@@ -305,7 +346,7 @@ impl Model {
     #[cfg(feature = "cuda")]
     pub fn streaming_staging_bytes(&mut self, room: u64) -> u64 {
         let staging = |largest: u64| {
-            3 * tensmath_cuda::pool::size_class(largest as usize) as u64 + gpu::streaming_ahead(largest) * 5 / 4
+            3 * crate::kernels::gpu::pool::size_class(largest as usize) as u64 + gpu::streaming_ahead(largest) * 5 / 4
         };
         // The core matrices in use order end with the output layer (`matrices_split_mut`).
         let sizes: Vec<u64> = self.matrices_split_mut().0.iter().map(|m| m.byte_len() as u64).collect();
@@ -333,7 +374,7 @@ impl Model {
         if largest == 0 {
             return 0;
         }
-        3 * tensmath_cuda::pool::size_class(largest as usize) as u64 + gpu::streaming_ahead(largest) * 5 / 4
+        3 * crate::kernels::gpu::pool::size_class(largest as usize) as u64 + gpu::streaming_ahead(largest) * 5 / 4
     }
 
     /// [`Model::place_on_gpu`] (`output_first` false) or [`Model::place_for_streaming`] (true), telling `placed`
@@ -341,13 +382,13 @@ impl Model {
     #[cfg(feature = "cuda")]
     pub(crate) fn place(
         &mut self,
-        gpu: &std::sync::Arc<kernels::cuda::Gpu>,
+        gpu: &std::sync::Arc<kernels::gpu::Gpu>,
         max_bytes: Option<u64>,
         output_first: bool,
         placed: &mut dyn FnMut(u64),
     ) -> Result<Placement> {
         let mut placement = Placement {
-            device: crate::kernels::cuda::device_id(gpu.ordinal()),
+            device: crate::kernels::gpu::device_id(gpu.ordinal()),
             on_gpu: 0,
             gpu_bytes: 0,
             on_cpu: 0,
@@ -528,7 +569,7 @@ impl Model {
     /// dense model, its matrices. Returns how many were streamed, their bytes, and the largest (the GPU working
     /// memory one copy needs).
     #[cfg(feature = "cuda")]
-    pub fn stream_rest_to(&mut self, gpu: &std::sync::Arc<kernels::cuda::Gpu>) -> (usize, u64, u64) {
+    pub fn stream_rest_to(&mut self, gpu: &std::sync::Arc<kernels::gpu::Gpu>) -> (usize, u64, u64) {
         let (mut count, mut bytes, mut largest) = (0, 0, 0);
         let (core, experts) = self.matrices_split_mut();
         let matrices: Vec<&mut Matrix> =
