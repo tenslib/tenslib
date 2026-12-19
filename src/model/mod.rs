@@ -865,6 +865,16 @@ impl Model {
         false
     }
 
+    /// Gives the GPU's kept buffers of working memory and copies back to the driver (NVIDIA's pools), so that a call
+    /// that ran out of memory can be tried once more before the session leaves the GPU. Nothing elsewhere.
+    #[doc(hidden)]
+    pub fn release_gpu_pools(&self) {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = &self.gpu_forward {
+            g.gpu().trim_pools();
+        }
+    }
+
     /// The context size at which this model's construction changes, if there is one: phi3 (and llama with
     /// longrope) take their long RoPE factors when the context is greater than
     /// `rope.scaling.original_context_length`, and the short ones otherwise. A model built

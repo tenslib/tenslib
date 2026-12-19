@@ -1513,6 +1513,11 @@ fn place(
         let mut rates = crate::plan::Rates::prior(facts);
         if !whole_fits {
             model.measure_rates(&gpu, &mut rates)?;
+            // The measurement copied the largest matrix over (a whole expert tensor: 448 MiB of gemma-4-26B's), and the
+            // copy's buffer stays in the GPU's pool of copies, unseen by the budget that placement fills next. Held, it
+            // also stood for the working memory (`Gpu::hold_working_memory` counts what the pools keep): 76 MiB was
+            // held of about 520, and a 656-token prompt then ran out of memory and fell back to the CPU. Given back.
+            gpu.trim_pools();
         }
         let mut shape = model.plan_shape(*n_ctx);
         let work = crate::plan::Workload::default();
@@ -4106,11 +4111,34 @@ impl Session {
                 Err(error) => return Err(error),
             }
         }
+        let start = self.cache.len();
         let logits = match pictures::forward(&self.model, &mut self.cache, &self.pictures, tokens) {
             Err(error) if gpu_out_of_memory(&error) => {
-                let context = self.cached.clone();
-                self.leave_gpu(&error, &context)?;
-                pictures::forward(&self.model, &mut self.cache, &self.pictures, tokens)
+                // Once more on the GPU first, with its kept buffers given back, where the failed call left the cache as
+                // it was (a recurrent state cut back empties it): memory another program took for a moment, or a
+                // pool's kept buffers of other sizes, should not cost the rest of the conversation the GPU.
+                let retried = if self.cache.len() == start {
+                    self.model.release_gpu_pools();
+                    match pictures::forward(&self.model, &mut self.cache, &self.pictures, tokens) {
+                        Err(again) if gpu_out_of_memory(&again) => None,
+                        other => Some(other),
+                    }
+                } else {
+                    None
+                };
+                match retried {
+                    Some(result) => {
+                        log::info!(
+                            "the GPU ran out of memory for a call; its kept buffers given back, it ran again there"
+                        );
+                        result
+                    }
+                    None => {
+                        let context = self.cached.clone();
+                        self.leave_gpu(&error, &context)?;
+                        pictures::forward(&self.model, &mut self.cache, &self.pictures, tokens)
+                    }
+                }
             }
             other => other,
         }?;

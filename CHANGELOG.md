@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1
+
+- **A mixture of experts larger than the GPU could run out of GPU memory on a long prompt**, and the reply then went on
+  on the CPU, many times more slowly (0.2.0; for example Gemma 4 26B's Q4_K_M on a 16 GB card, with prompts of about
+  650 tokens or more). Placing such a model measures how fast weights copy to the GPU, and the measurement's copy of the
+  largest matrix stayed in GPU memory, unaccounted for; 0.2.0's smaller cache for Gemma's sliding-window layers let one
+  more block of experts onto the GPU, and the working memory a long prompt needs no longer fitted. The copy is given
+  back once measured. Generation is a little faster there too (Gemma 4 26B Q4_K_M: 75.8 to 79.3 tokens a second).
+- A call that runs out of GPU memory part-way (another program took some) is tried once more on the GPU, with its
+  kept buffers given back, before the session moves to the CPU.
+
 ## 0.2.0
 
 - **Apple GPUs** (the feature `metal`, on a Mac with Apple silicon): the whole forward pass on the Mac's GPU through
