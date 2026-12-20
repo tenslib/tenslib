@@ -206,6 +206,8 @@ pub mod kv_cache;
 mod load;
 mod mtp;
 mod placement;
+#[cfg(feature = "cuda")]
+pub(crate) use placement::expert_store_room;
 pub(crate) mod recurrent;
 mod traits;
 
@@ -554,6 +556,10 @@ pub struct Model {
     /// ([`Model::enable_gpu_forward`]).
     #[cfg(gpu)]
     gpu_forward: Option<std::sync::Arc<gpu::GpuForward>>,
+    /// GPU memory the session left for stores of the experts that stay in CPU memory (`gpu::expert_cache`); 0 for
+    /// none.
+    #[cfg(feature = "cuda")]
+    expert_cache_bytes: u64,
     /// The rates measured for placement planning (`Model::measure_rates`), which streaming reuses.
     #[cfg(feature = "cuda")]
     measured_rates: Option<crate::plan::Rates>,

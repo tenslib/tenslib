@@ -825,6 +825,8 @@ impl Model {
             #[cfg(gpu)]
             gpu_forward: None,
             #[cfg(feature = "cuda")]
+            expert_cache_bytes: 0,
+            #[cfg(feature = "cuda")]
             measured_rates: None,
             precision: Precision::Exact,
             fp4_prompts: false,

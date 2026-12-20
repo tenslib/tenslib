@@ -89,6 +89,7 @@
 //! - `kernels::metal::vision`: queueing a vision tower's kernels on an Apple GPU (with the metal feature)
 //! - `kernels::metal::inkling`: queueing inkling2_loop's kernels on an Apple GPU (with the metal feature)
 //! - `model::gpu::streaming`: letting the GPU copy model weights straight from CPU memory
+//! - `model::gpu::expert_cache`: the same for the experts a store on the GPU takes in as a reply goes
 //!
 //! The AVX2 and NEON code and the thread pool are tensmath's, which keeps the same rule for its own modules.
 //!

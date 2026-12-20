@@ -125,6 +125,8 @@ impl GpuNemotron {
                         gate_bias: None,
                         up_bias: None,
                         down_bias: None,
+                        #[cfg(feature = "cuda")]
+                        cache: None,
                     },
                     up_shexp: linear!(e.up_shexp),
                     down_shexp: linear!(e.down_shexp),

@@ -328,6 +328,18 @@ impl Model {
         // gpt-oss's biases are on the GPU with the block's small vectors (`extra`); without them, the CPU.
         let biased = router_bias.is_some() || up.bias.is_some();
         if !(here(up) && here(down) && gate.is_none_or(here)) || (biased && extra.is_none()) {
+            // A few tokens with a store of the block's experts on the GPU (`expert_cache`): the experts it holds
+            // run there, the others here.
+            #[cfg(feature = "cuda")]
+            if let Some(x) = extra
+                && let Some(cache) = &x.cache
+                && !streamed
+                && n <= if self.precision == crate::model::Precision::Fast { BY_TOKEN_FAST } else { BY_TOKEN_EXACT }
+                && router.gpu_weights().is_some_and(|w| std::ptr::eq(&**w.gpu(), gpu))
+            {
+                meanwhile()?;
+                return self.experts_cached(gpu, x, cache, router, gate, up, down, fused, h, router_input, o, n, gelu);
+            }
             // The choice of experts on the GPU, where the block's small vectors and the router are there:
             // `moe_route`, `Model::route`'s arithmetic, and only the ids and weights come over with the rows.
             // On the CPU, the router was a round trip of its own (the rows up, a launch, the logits down; 26 us
@@ -501,141 +513,110 @@ impl Model {
             let table = table_gpu.buffer();
             let (n_e, gs, us) = (n_expert, extra.gate_scales.as_ref(), extra.up_scales.as_ref());
             if streamed {
-                // Streamed experts, a slice at a time: gate and up of every slice, the activation of all rows,
-                // then down of every slice. Each slice's runs name its experts from 0; each value is that of the
+                // Streamed experts, a part at a time: gate and up of every part, the activation of all rows, then
+                // down of every part. A part is a slice of the tensors, copied in for the call; where the block has
+                // a store of experts on the GPU (`expert_cache`), the parts hold the experts the store lacks, one
+                // after another, and the store is one more part, read by slot: the call copies what the GPU lacks
+                // and no more. Each part's runs name its experts by their place in it; each value is that of the
                 // resident path (the same kernels, rows and order).
                 let tensors: Vec<&kernels::Matrix> = gate.into_iter().chain([up, down]).map(|l| &l.w).collect();
-                let (count, per) = block_slices(&tensors, n_expert);
-                let slice_runs = |s: usize| -> Vec<(usize, usize, usize)> {
-                    let lo = s * per;
-                    runs.iter().filter(|&&(e, ..)| e >= lo && e < lo + per).map(|&(e, f, m)| (e - lo, f, m)).collect()
-                };
-                let upload_runs = |r: &[(usize, usize, usize)]| -> Result<crate::kernels::gpu::pool::PooledBuffer> {
-                    let bits: Vec<f32> =
-                        r.iter().flat_map(|&(e, f, m)| [e, f, m]).map(|v| f32::from_bits(v as u32)).collect();
-                    let mut b = gpu.scratch(bits.len().max(1))?;
-                    gpu.upload_f32(&bits, b.buffer_mut(), 0)?;
-                    Ok(b)
-                };
-                let gpu_arc = self.gpu_forward.as_deref().expect("the GPU pass is on").gpu.clone();
-                for s in 0..count {
-                    let n_s = per.min(n_expert - s * per);
-                    let r = slice_runs(s);
-                    let g_w = match gate {
-                        Some(g) => Some(self.expert_slice(&gpu_arc, &g.w, per, s)?),
-                        None => None,
-                    };
-                    let u_w = self.expert_slice(&gpu_arc, &up.w, per, s)?;
-                    if r.is_empty() {
-                        continue;
+                let parts = self.streamed_parts(extra, &tensors, n_expert);
+                let part_runs = |part: &[(usize, usize)]| -> Vec<(usize, usize, usize)> {
+                    let (mut out, mut before) = (Vec::new(), 0);
+                    for &(lo, take) in part {
+                        let within = runs.iter().filter(|&&(e, ..)| e >= lo && e < lo + take);
+                        out.extend(within.map(|&(e, f, m)| (before + e - lo, f, m)));
+                        before += take;
                     }
-                    let t = upload_runs(&r)?;
-                    if fused {
-                        x.product(
-                            gpu,
-                            &u_w,
-                            up.w.a4(),
-                            n_s,
-                            2 * ff,
-                            0,
-                            ff,
-                            &r,
-                            t.buffer(),
-                            0,
-                            g_buf.buffer_mut(),
-                            None,
-                            true,
-                        )?;
-                        x.product(
-                            gpu,
-                            &u_w,
-                            up.w.a4(),
-                            n_s,
-                            2 * ff,
-                            ff,
-                            ff,
-                            &r,
-                            t.buffer(),
-                            0,
-                            u_buf.buffer_mut(),
-                            None,
-                            true,
-                        )?;
-                    } else if let Some(g_w) = g_w.as_deref() {
-                        x.product(
-                            gpu,
-                            g_w,
-                            gate.is_some_and(|g| g.w.a4()),
-                            n_s,
-                            ff,
-                            0,
-                            ff,
-                            &r,
-                            t.buffer(),
-                            0,
-                            g_buf.buffer_mut(),
-                            None,
-                            true,
-                        )?;
-                        x.product(
-                            gpu,
-                            &u_w,
-                            up.w.a4(),
-                            n_s,
-                            ff,
-                            0,
-                            ff,
-                            &r,
-                            t.buffer(),
-                            0,
-                            u_buf.buffer_mut(),
-                            None,
-                            true,
-                        )?;
-                    } else {
-                        // Experts without a gate (nemotron_h_moe): up alone, where the activation reads it.
-                        x.product(
-                            gpu,
-                            &u_w,
-                            up.w.a4(),
-                            n_s,
-                            ff,
-                            0,
-                            ff,
-                            &r,
-                            t.buffer(),
-                            0,
-                            g_buf.buffer_mut(),
-                            None,
-                            true,
-                        )?;
+                    out
+                };
+                let experts_of = |part: &[(usize, usize)]| part.iter().map(|r| r.1).sum::<usize>();
+                let gpu_arc = self.gpu_forward.as_deref().expect("the GPU pass is on").gpu.clone();
+                // The store's part: the experts of the call that no copied part covers, by their slots (after
+                // every copy still on its way into the store).
+                #[cfg(feature = "cuda")]
+                let mut store = extra.cache.as_ref().map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+                #[cfg(feature = "cuda")]
+                let store_runs: Vec<(usize, usize, usize)> = match store.as_mut() {
+                    Some(store) => {
+                        store.wait_for_copies(gpu)?;
+                        let copied = |e: usize| parts.iter().flatten().any(|&(lo, take)| e >= lo && e < lo + take);
+                        runs.iter().filter(|&&(e, ..)| !copied(e)).map(|&(e, f, m)| (store.slot(e), f, m)).collect()
+                    }
+                    None => Vec::new(),
+                };
+                #[cfg(not(feature = "cuda"))]
+                let store_runs: Vec<(usize, usize, usize)> = Vec::new();
+                // Every part's runs, the store's last, in one upload for the block: part j's begin at `at[j]`.
+                let part_r: Vec<Vec<(usize, usize, usize)>> =
+                    parts.iter().map(|part| part_runs(part)).chain([store_runs]).collect();
+                let mut at = Vec::with_capacity(part_r.len());
+                let mut bits: Vec<f32> = Vec::new();
+                for r in &part_r {
+                    at.push(bits.len());
+                    bits.extend(r.iter().flat_map(|&(e, f, m)| [e, f, m]).map(|v| f32::from_bits(v as u32)));
+                }
+                let mut all_runs = gpu.scratch(bits.len().max(1))?;
+                gpu.upload_f32(&bits, all_runs.buffer_mut(), 0)?;
+                let t = all_runs.buffer();
+                #[cfg(feature = "cuda")]
+                let in_store = parts.len();
+                {
+                    // Gate and up of part `j` (`n_s` experts in `g_w` and `u_w`).
+                    let mut first = |g_w: Option<&kernels::gpu::GpuWeights>,
+                                     u_w: &kernels::gpu::GpuWeights,
+                                     n_s: usize,
+                                     j: usize|
+                     -> Result<()> {
+                        let (r, at, a4) = (&part_r[j][..], at[j], up.w.a4());
+                        if fused {
+                            x.product(gpu, u_w, a4, n_s, 2 * ff, 0, ff, r, t, at, g_buf.buffer_mut(), None, true)?;
+                            x.product(gpu, u_w, a4, n_s, 2 * ff, ff, ff, r, t, at, u_buf.buffer_mut(), None, true)?;
+                        } else if let Some(g_w) = g_w {
+                            let g4 = gate.is_some_and(|g| g.w.a4());
+                            x.product(gpu, g_w, g4, n_s, ff, 0, ff, r, t, at, g_buf.buffer_mut(), None, true)?;
+                            x.product(gpu, u_w, a4, n_s, ff, 0, ff, r, t, at, u_buf.buffer_mut(), None, true)?;
+                        } else {
+                            // Experts without a gate (nemotron_h_moe): up alone, where the activation reads it.
+                            x.product(gpu, u_w, a4, n_s, ff, 0, ff, r, t, at, g_buf.buffer_mut(), None, true)?;
+                        }
+                        Ok(())
+                    };
+                    for (j, part) in parts.iter().enumerate() {
+                        let g_w = match gate {
+                            Some(g) => Some(self.expert_part(&gpu_arc, &g.w, j, part)?),
+                            None => None,
+                        };
+                        let u_w = self.expert_part(&gpu_arc, &up.w, j, part)?;
+                        if part_r[j].is_empty() {
+                            continue;
+                        }
+                        first(g_w.as_deref(), &u_w, experts_of(part), j)?;
+                    }
+                    #[cfg(feature = "cuda")]
+                    if let Some(store) = store.as_ref().filter(|_| !part_r[in_store].is_empty()) {
+                        let (g_w, u_w, _, held) = store.banks();
+                        first(g_w, u_w, held, in_store)?;
                     }
                 }
                 self.expert_gate(gpu, g_buf.buffer_mut(), u_buf.buffer(), total * ff, gelu_k)?;
                 let mut a = MoeInput::new(g_buf.buffer(), total, ff, fast, fp4);
-                for s in 0..count {
-                    let n_s = per.min(n_expert - s * per);
-                    let r = slice_runs(s);
-                    let d_w = self.expert_slice(&gpu_arc, &down.w, per, s)?;
-                    if r.is_empty() {
+                // Down of part `j`.
+                let mut last = |d_w: &kernels::gpu::GpuWeights, n_s: usize, j: usize| -> Result<()> {
+                    let (r, a4) = (&part_r[j][..], down.w.a4());
+                    a.product(gpu, d_w, a4, n_s, embd, 0, embd, r, t, at[j], outs.buffer_mut(), None, false)
+                };
+                for (j, part) in parts.iter().enumerate() {
+                    let d_w = self.expert_part(&gpu_arc, &down.w, j, part)?;
+                    if part_r[j].is_empty() {
                         continue;
                     }
-                    let t = upload_runs(&r)?;
-                    a.product(
-                        gpu,
-                        &d_w,
-                        down.w.a4(),
-                        n_s,
-                        embd,
-                        0,
-                        embd,
-                        &r,
-                        t.buffer(),
-                        0,
-                        outs.buffer_mut(),
-                        None,
-                        false,
-                    )?;
+                    last(&d_w, experts_of(part), j)?;
+                }
+                #[cfg(feature = "cuda")]
+                if let Some(store) = store.as_ref().filter(|_| !part_r[in_store].is_empty()) {
+                    let (_, _, d_w, held) = store.banks();
+                    last(d_w, held, in_store)?;
                 }
                 return gpu.moe_combine(o, outs.buffer(), table, rows_at, weights_at, n, k, embd, None);
             }
@@ -931,8 +912,7 @@ impl Model {
         gelu: bool,
     ) -> Result<()> {
         let c = &self.config;
-        let (embd, ff, k, n_expert) = (c.n_embd, c.n_ff_exp, c.n_expert_used, c.n_expert);
-        let slots = n * k;
+        let slots = n * c.n_expert_used;
         fn weights(l: &Linear) -> &kernels::gpu::GpuWeights {
             l.w.gpu_weights().expect("the experts are on the GPU")
         }
@@ -941,11 +921,54 @@ impl Model {
         // the chosen experts, token by token.
         let mut table = gpu.scratch(3 * slots)?;
         let ids = self.route_on_gpu(gpu, extra, &mut logits, n, table.buffer_mut(), 0, slots)?;
-        let ids = ids.buffer();
+        self.experts_from_ids(
+            gpu,
+            extra,
+            gate.map(weights),
+            weights(up),
+            weights(down),
+            c.n_expert,
+            fused,
+            h,
+            ids.buffer(),
+            table.buffer(),
+            o,
+            n,
+            gelu,
+            &mut |_| Ok(()),
+        )
+    }
+
+    /// [`Model::experts_by_token`] from the routing on: the products of each slot's expert, the activation, and
+    /// `moe_combine` with `table` (as `moe_route` wrote it). `ids` holds each slot's expert as its number among
+    /// the `n_expert` experts that `gate`, `up` and `down` hold: the model's own tensors and numbers, or a store's
+    /// slots (`Model::experts_cached`). `before_sum` is given the slots' rows after the last product is queued:
+    /// the store puts there the rows it computed elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn experts_from_ids(
+        &self,
+        gpu: &Gpu,
+        extra: &GpuExperts,
+        gate: Option<&kernels::gpu::GpuWeights>,
+        up: &kernels::gpu::GpuWeights,
+        down: &kernels::gpu::GpuWeights,
+        n_expert: usize,
+        fused: bool,
+        h: &crate::kernels::gpu::GpuBuffer,
+        ids: &crate::kernels::gpu::GpuBuffer,
+        table: &crate::kernels::gpu::GpuBuffer,
+        o: &mut crate::kernels::gpu::GpuBuffer,
+        n: usize,
+        gelu: bool,
+        before_sum: &mut dyn FnMut(&mut crate::kernels::gpu::GpuBuffer) -> Result<()>,
+    ) -> Result<()> {
+        let c = &self.config;
+        let (embd, ff, k) = (c.n_embd, c.n_ff_exp, c.n_expert_used);
+        let slots = n * k;
         let fast = self.precision == crate::model::Precision::Fast;
         // Each token's row packed once, in the fast mode, for the products that read it (gate and up; their weights
         // usually share a packing); a product whose weights take another packs its own.
-        let packed_rows = match up.w.gpu_weights().and_then(|w| w.fast_packing()).filter(|_| fast) {
+        let packed_rows = match up.fast_packing().filter(|_| fast) {
             Some(packing) => (0..n)
                 .map(|t| gpu.pack(h, t * embd, 1, embd, packing))
                 .collect::<crate::kernels::gpu::Result<Vec<_>>>()?,
@@ -1049,30 +1072,32 @@ impl Model {
         if let (Some(gb), Some(ub), Some(db)) = (&extra.gate_bias, &extra.up_bias, &extra.down_bias) {
             // gpt-oss: as the general path, each product without its affine step, then its expert's bias; the
             // slots' experts are `ids`.
-            let g = weights(gate.expect("gpt-oss's experts have a gate"));
+            let g = gate.expect("gpt-oss's experts have a gate");
             product(g, ff, 0, ff, h, false, g_buf.buffer_mut(), None, false)?;
-            product(weights(up), ff, 0, ff, h, false, u_buf.buffer_mut(), None, false)?;
+            product(up, ff, 0, ff, h, false, u_buf.buffer_mut(), None, false)?;
             // The biases in the activation and the sum, as in the general path.
             gpu.swiglu_oai(g_buf.buffer_mut(), u_buf.buffer(), slots * ff, Some((ids, gb, ub, ff)))?;
-            product(weights(down), embd, 0, embd, g_buf.buffer(), true, outs.buffer_mut(), None, false)?;
-            return gpu.moe_combine(o, outs.buffer(), table.buffer(), 0, slots, n, k, embd, Some((ids, db)));
+            product(down, embd, 0, embd, g_buf.buffer(), true, outs.buffer_mut(), None, false)?;
+            before_sum(outs.buffer_mut())?;
+            return gpu.moe_combine(o, outs.buffer(), table, 0, slots, n, k, embd, Some((ids, db)));
         }
         if fused {
-            let w = weights(up);
+            let w = up;
             product(w, 2 * ff, 0, ff, h, false, g_buf.buffer_mut(), up_scales, true)?;
             product(w, 2 * ff, ff, ff, h, false, u_buf.buffer_mut(), up_scales, true)?;
         } else if let Some(g) = gate {
-            product(weights(g), ff, 0, ff, h, false, g_buf.buffer_mut(), gate_scales, true)?;
-            product(weights(up), ff, 0, ff, h, false, u_buf.buffer_mut(), up_scales, true)?;
+            product(g, ff, 0, ff, h, false, g_buf.buffer_mut(), gate_scales, true)?;
+            product(up, ff, 0, ff, h, false, u_buf.buffer_mut(), up_scales, true)?;
         } else {
             // Experts without a gate (nemotron_h_moe): up alone, where the activation reads it.
-            product(weights(up), ff, 0, ff, h, false, g_buf.buffer_mut(), up_scales, true)?;
+            product(up, ff, 0, ff, h, false, g_buf.buffer_mut(), up_scales, true)?;
         }
         let gelu_k = gelu.then(|| (2.0 / std::f32::consts::PI).sqrt());
         self.expert_gate(gpu, g_buf.buffer_mut(), u_buf.buffer(), slots * ff, gelu_k)?;
         // Down, each slot from its own row, no affine step (the down scale comes in the sum).
-        product(weights(down), embd, 0, embd, g_buf.buffer(), true, outs.buffer_mut(), None, false)?;
-        gpu.moe_combine(o, outs.buffer(), table.buffer(), 0, slots, n, k, embd, None)
+        product(down, embd, 0, embd, g_buf.buffer(), true, outs.buffer_mut(), None, false)?;
+        before_sum(outs.buffer_mut())?;
+        gpu.moe_combine(o, outs.buffer(), table, 0, slots, n, k, embd, None)
     }
 
     /// `Model::route`'s rules for [`kernels::cuda::Gpu::moe_route`].

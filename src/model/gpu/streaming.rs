@@ -11,7 +11,7 @@ impl Model {
         let n_expert = self.config.n_expert;
         let mut sources = Vec::new();
         let mut experts = std::collections::HashSet::new();
-        for block in &self.blocks {
+        for (i, block) in self.blocks.iter().enumerate() {
             // A block's experts: its feed-forward's, or gemma4's beside its dense branch.
             let mut sets: Vec<(Option<&Linear>, &Linear, &Linear)> = Vec::new();
             if let Ffn::Experts { gate, up, down, .. } = &block.ffn {
@@ -22,15 +22,24 @@ impl Model {
             }
             for (gate, up, down) in sets.into_iter().filter(|(_, up, _)| up.w.streamed_to().is_some()) {
                 let tensors: Vec<&kernels::Matrix> = gate.into_iter().chain([up, down]).map(|l| &l.w).collect();
-                let (count, per) = block_slices(&tensors, n_expert);
-                for s in 0..count {
-                    if let Some(g) = gate {
-                        sources.push(expert_slice_source(&g.w, n_expert, per, s)?);
+                // The parts copied for the call: the tensors' slices, or with a store of the block's experts on
+                // the GPU the experts it does not hold now (planned here, read by the block's products).
+                let store = self.gpu_forward.as_deref().and_then(|g| g.blocks[i].experts.as_ref()?.cache.as_ref());
+                let parts = match store {
+                    Some(store) => {
+                        let per = block_slices(&tensors, n_expert).1;
+                        store.lock().unwrap_or_else(|e| e.into_inner()).plan_prompt(per)
                     }
-                    sources.push(expert_slice_source(&up.w, n_expert, per, s)?);
+                    None => slice_parts(&tensors, n_expert),
+                };
+                for (j, part) in parts.iter().enumerate() {
+                    if let Some(g) = gate {
+                        sources.push(expert_part_source(&g.w, n_expert, j, part)?);
+                    }
+                    sources.push(expert_part_source(&up.w, n_expert, j, part)?);
                 }
-                for s in 0..count {
-                    sources.push(expert_slice_source(&down.w, n_expert, per, s)?);
+                for (j, part) in parts.iter().enumerate() {
+                    sources.push(expert_part_source(&down.w, n_expert, j, part)?);
                 }
                 experts.extend(gate.into_iter().chain([up, down]).map(|l| std::ptr::from_ref(&l.w) as usize));
             }
@@ -44,30 +53,44 @@ impl Model {
             .map(|m| {
                 let (dtype, data, row_bytes, cols) = m.staging_source();
                 let key = std::ptr::from_ref(m) as usize;
-                Source { key, dtype, data: data.clone(), row_bytes, cols }
+                Source { key, dtype, data: vec![data.clone()], row_bytes, cols }
             })
             .collect())
     }
 
-    /// Slice `slice` of the streamed expert tensor `m` on the GPU: its copy queued ahead (`Streaming`), or
-    /// copied now.
-    pub(super) fn expert_slice(
+    /// The parts of a block's streamed experts that the call in progress copies in ([`Part`]): those planned when
+    /// the call began where the block has a store (`ExpertCache::plan_prompt`), else the tensors' slices.
+    pub(super) fn streamed_parts(
+        &self,
+        extra: &GpuExperts,
+        tensors: &[&kernels::Matrix],
+        n_expert: usize,
+    ) -> Vec<Part> {
+        match &extra.cache {
+            Some(store) => store.lock().unwrap_or_else(|e| e.into_inner()).prompt_parts().to_vec(),
+            None => slice_parts(tensors, n_expert),
+        }
+    }
+
+    /// Part `index` (the experts of `part`'s runs, one after another) of the streamed expert tensor `m` on the
+    /// GPU: its copy queued ahead (`Streaming`), or copied now.
+    pub(super) fn expert_part(
         &self,
         gpu: &Arc<Gpu>,
         m: &kernels::Matrix,
-        per: usize,
-        slice: usize,
+        index: usize,
+        part: &[(usize, usize)],
     ) -> Result<kernels::cuda::OnGpu<'_>> {
         let n_expert = self.config.n_expert;
         let streaming = self.gpu_forward.as_deref().and_then(|g| g.streaming.as_ref()).expect("experts are streamed");
-        let key = std::ptr::from_ref(m) as usize + 1 + slice;
+        let key = part_key(m, index);
         if let Some(prefetched) = streaming.take(gpu, key)? {
             return Ok(kernels::cuda::OnGpu::Prefetched(prefetched));
         }
-        let source = expert_slice_source(m, n_expert, per, slice)?;
-        let staged =
-            kernels::cuda::GpuWeights::stage(gpu, source.dtype, source.data.bytes()?, source.row_bytes, source.cols)?
-                .expect("streamed matrices have a GPU kernel");
+        let source = expert_part_source(m, n_expert, index, part)?;
+        let runs = source.runs()?;
+        let staged = kernels::cuda::GpuWeights::stage_runs(gpu, source.dtype, &runs, source.row_bytes, source.cols)?
+            .expect("streamed matrices have a GPU kernel");
         Ok(kernels::cuda::OnGpu::Staged(staged))
     }
 }
@@ -140,16 +163,34 @@ impl Switch {
     }
 }
 
-/// One streamed matrix to copy: where its bytes are, and `key`, the address of its [`kernels::Matrix`] in
-/// the model, by which [`Model::weights`] finds it (compared, never followed).
+/// One copy to make: where its bytes are (`data`: runs of a tensor's rows, laid one after another on the GPU; a
+/// whole matrix is one run), and `key`, the address of its [`kernels::Matrix`] in the model, by which
+/// [`Model::weights`] finds it (compared, never followed), or a part's key ([`part_key`]).
 #[derive(Debug)]
 pub(super) struct Source {
     pub(super) key: usize,
     pub(super) dtype: crate::dtype::DTypeId,
-    pub(super) data: crate::canonical::TensorData,
+    pub(super) data: Vec<crate::canonical::TensorData>,
     pub(super) row_bytes: usize,
     pub(super) cols: usize,
 }
+
+impl Source {
+    /// The bytes of the copy.
+    fn len(&self) -> usize {
+        self.data.iter().map(crate::canonical::TensorData::len).sum()
+    }
+
+    /// The runs' bytes, in order.
+    fn runs(&self) -> Result<Vec<&[u8]>> {
+        self.data.iter().map(crate::canonical::TensorData::bytes).collect()
+    }
+}
+
+/// A part of a block's streamed experts, copied to the GPU as one matrix: runs of experts, each (first expert,
+/// experts), laid one after another. A slice of the tensors is one run; with a store of experts on the GPU a part
+/// is the runs of experts the store does not hold (`ExpertCache::plan_prompt`).
+pub(super) type Part = Vec<(usize, usize)>;
 
 /// The copies of one forward call ([`Streaming`]).
 #[derive(Debug)]
@@ -164,12 +205,14 @@ pub(super) struct PrefetchState {
 
 impl Streaming {
     /// Page-locks the host memory of the streamed matrices and makes the copy stream. Memory the driver
-    /// will not lock is left as it is: copies from it are correct, only not overlapped.
+    /// will not lock is left as it is: copies from it are correct, only not overlapped. `copied` is the share of
+    /// the streamed bytes a call copies: 1, or less where stores on the GPU hold some of them (`expert_cache`).
     pub(super) fn new(
         gpu: &Arc<Gpu>,
         streamed: &[&kernels::Matrix],
         measured: Option<crate::plan::Rates>,
         expert_share: Option<(f64, usize)>,
+        copied: f64,
     ) -> Result<Self> {
         let backend = gpu.device();
         // One range per buffer, from the first streamed byte to the last.
@@ -231,7 +274,9 @@ impl Streaming {
         // of about 500 tokens take the CPU several times longer than copying them over a PCIe gen 3 x8 link.
         let prior = crate::plan::Rates::prior(Default::default());
         let switch = Switch {
-            copy,
+            // With stores of experts on the GPU a call copies only what they do not hold (`copied` of the streamed
+            // bytes), while the CPU's cost for the same blocks is what it was: copying pays from fewer tokens.
+            copy: copy * copied,
             // The experts' few-token rate keeps its measured ratio to the 16-token rate (`plan::Rates::prior`).
             factor: match expert_share {
                 Some((share, _)) => [
@@ -309,18 +354,18 @@ impl Streaming {
         let needed = until.and_then(|key| state.order[state.next..].iter().position(|s| s.key == key));
         let must = needed.map_or(state.next, |i| state.next + i + 1);
         while let Some(source) = state.order.get(state.next) {
-            let bytes = source.data.len() as u64;
+            let bytes = source.len() as u64;
             if state.next >= must && !state.queued.is_empty() && state.queued_bytes + bytes > self.ahead {
                 break;
             }
-            let host = source.data.bytes()?;
+            let host = source.runs()?;
             // SAFETY: `host` is the model's weights, unchanged while the model lives, which is longer than this
             // forward call; `finish` waits for the stream before the call returns.
             let staged = unsafe {
-                kernels::cuda::GpuWeights::stage_async(
+                kernels::cuda::GpuWeights::stage_runs_async(
                     gpu,
                     source.dtype,
-                    host,
+                    &host,
                     source.row_bytes,
                     source.cols,
                     &self.copies,
@@ -390,21 +435,41 @@ pub(super) fn block_slices(tensors: &[&kernels::Matrix], n_expert: usize) -> (us
     (count, per)
 }
 
-/// One slice of a streamed expert tensor as a copy to queue: experts `slice * per ..` of `m`, `per` of them or
-/// those left. Its key is the tensor's address plus 1 + the slice's number, which no other matrix's address is
-/// (a `Matrix` is larger than the slices are many).
-pub(super) fn expert_slice_source(m: &kernels::Matrix, n_expert: usize, per: usize, slice: usize) -> Result<Source> {
-    assert!(slice * per < n_expert, "a slice of the tensor");
-    let (dtype, data, row_bytes, cols) = m.staging_source();
+/// The slices of a block's streamed tensors as parts, in order ([`block_slices`]): each one run of experts.
+pub(super) fn slice_parts(tensors: &[&kernels::Matrix], n_expert: usize) -> Vec<Part> {
+    let (count, per) = block_slices(tensors, n_expert);
+    (0..count).map(|s| vec![(s * per, per.min(n_expert - s * per))]).collect()
+}
+
+/// The experts of `part`'s runs in the expert tensor `m` as a copy's source, the tensor's part `index` (its key:
+/// parts are numbered from 0 within a call).
+pub(super) fn expert_part_source(
+    m: &kernels::Matrix,
+    n_expert: usize,
+    index: usize,
+    part: &[(usize, usize)],
+) -> Result<Source> {
+    let (dtype, whole, row_bytes, cols) = m.staging_source();
     let expert_bytes = m.byte_len() / n_expert;
-    let lo = slice * per;
-    let take = per.min(n_expert - lo);
-    let data = crate::canonical::TensorData::new(
-        std::sync::Arc::clone(data.buffer()),
-        data.offset() + lo * expert_bytes,
-        take * expert_bytes,
-    )?;
-    Ok(Source { key: std::ptr::from_ref(m) as usize + 1 + slice, dtype, data, row_bytes, cols })
+    let mut data = Vec::with_capacity(part.len());
+    for &(lo, take) in part {
+        assert!(take > 0 && lo + take <= n_expert, "experts of the tensor");
+        data.push(crate::canonical::TensorData::new(
+            std::sync::Arc::clone(whole.buffer()),
+            whole.offset() + lo * expert_bytes,
+            take * expert_bytes,
+        )?);
+    }
+    Ok(Source { key: part_key(m, index), dtype, data, row_bytes, cols })
+}
+
+/// The key of part `index` of the expert tensor `m` among a call's copies: the tensor's address times 1024, plus 1
+/// and the part's number. A call has at most as many parts as the tensor has experts (the runs a store does not
+/// hold), which may be more than a `Matrix` has bytes, so the address plus the number could be another tensor's
+/// key; times 1024 it cannot, for fewer than 1023 parts.
+fn part_key(m: &kernels::Matrix, index: usize) -> usize {
+    assert!(index < 1023, "a tensor's parts");
+    (std::ptr::from_ref(m) as usize).wrapping_mul(1024) + 1 + index
 }
 
 /// The running machine's rates for placement planning (`crate::plan`), measured on the model's own largest matrices

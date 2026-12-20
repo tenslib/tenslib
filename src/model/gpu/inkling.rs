@@ -115,6 +115,8 @@ impl GpuInkling {
                     gate_bias: None,
                     up_bias: None,
                     down_bias: None,
+                    #[cfg(feature = "cuda")]
+                    cache: None,
                 },
             });
         }

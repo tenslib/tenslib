@@ -113,6 +113,8 @@ pub struct SessionOptions {
     /// The most GPU memory to give to weights, in bytes; `None` uses what is free on the GPU, less
     /// a reserve for working memory. Weights beyond the limit stay on the CPU.
     pub gpu_weight_bytes: Option<u64>,
+    /// The GPU memory for stores of experts, for a mixture of experts too large for the GPU ([`ExpertStore`]).
+    pub expert_store: ExpertStore,
     /// Fast (the default) or exact products ([`crate::model::Precision`]). The fast mode rounds the activations to
     /// 8-bit blocks before each product with quantised weights; the exact mode gives the same bits on every device
     /// and however the model is split between them, with prompts several times slower on a GPU.
@@ -197,6 +199,7 @@ impl Default for SessionOptions {
             picture_sizes: Default::default(),
             device: Default::default(),
             gpu_weight_bytes: Default::default(),
+            expert_store: Default::default(),
             precision: crate::model::Precision::Fast,
             fp4_prompts: false,
             draft: Default::default(),
@@ -546,6 +549,31 @@ struct DsparkHead {
 struct Draft {
     session: Box<Session>,
     max_tokens: usize,
+}
+
+/// What GPU memory holds stores of experts, for a mixture of experts whose experts do not all fit on an NVIDIA GPU.
+///
+/// Such a model keeps some blocks' experts in CPU memory, and the CPU computes the ones a token chooses. A store
+/// is GPU memory for some of a block's experts, taken from what whole blocks would use: the experts a reply is
+/// using are kept there and computed by the GPU, and an expert it does not hold is computed by the CPU and then
+/// takes the place of the one used longest ago. A reply chooses the same experts again and again, so most are
+/// found there (gemma-4-26B Q4_K_M on a 16 GB GPU: 98 in 100, and a reply a third faster).
+///
+/// The exact mode's replies are the same with stores and without. In the fast mode a product's last bits follow
+/// the device that computed it, as for any model split between the GPU and the CPU, so a reply can depend on what
+/// the stores held when it began. A block with a store keeps all its experts in CPU memory, where a block held
+/// whole on the GPU keeps none: stores take more CPU memory than whole blocks do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ExpertStore {
+    /// The split between whole blocks and stores that is predicted to be fastest, within the CPU memory that is
+    /// available when the model is opened.
+    #[default]
+    Auto,
+    /// No stores: whole blocks on the GPU, the others' experts computed by the CPU.
+    Off,
+    /// This many bytes for the stores (as many as the experts' room on the GPU has, at most).
+    Bytes(u64),
 }
 
 /// Where a model's matrix products are computed. The reply is the same on every device: the GPU
@@ -1129,7 +1157,7 @@ pub struct Session {
     prompt_disk_pending: Option<(usize, u64)>,
     /// The device and the limit for weights the session was opened with, to place the model by again when it comes
     /// back to the GPU ([`Session::return_to_gpu`]).
-    placed_by: (DeviceChoice, Option<u64>),
+    placed_by: (DeviceChoice, Option<u64>, ExpertStore),
     /// After the GPU ran out of memory and the session moved to the CPU: when to look at the GPU again.
     gpu_return: Option<GpuReturn>,
     /// The session's GPU, if it runs on one: it holds the working memory the placement planned
@@ -1274,9 +1302,16 @@ fn place_drafter(drafter: &mut Model, device: DeviceChoice, n_ctx: usize, loadin
         _ => DeviceChoice::Cuda(0),
     };
     let (mut ctx, mut notes, mut plan) = (n_ctx, Vec::new(), None);
-    let placed = place(drafter, choice, (None, 0), &mut ctx, false, &mut notes, &mut plan, &mut |to, bytes| {
-        loading.add(to, bytes)
-    });
+    let placed = place(
+        drafter,
+        choice,
+        (None, 0, ExpertStore::Off),
+        &mut ctx,
+        false,
+        &mut notes,
+        &mut plan,
+        &mut |to, bytes| loading.add(to, bytes),
+    );
     match placed {
         Ok(where_) if drafter.gpu_forward_enabled() => where_,
         Ok(_) => "the CPU: it did not fit wholly on the GPU".to_string(),
@@ -1356,13 +1391,16 @@ fn sort_messages(messages: Vec<String>) -> (Vec<String>, Vec<String>) {
 fn place(
     model: &mut Model,
     choice: DeviceChoice,
-    (max_bytes, reserve): (Option<u64>, u64),
+    (max_bytes, reserve, expert_store): (Option<u64>, u64, ExpertStore),
     n_ctx: &mut usize,
     may_shrink: bool,
     warnings: &mut Vec<String>,
     plan: &mut Option<crate::plan::Choice>,
     placed: &mut dyn FnMut(tensmem::DeviceId, u64),
 ) -> Result<String> {
+    // (Stores of experts are for NVIDIA GPUs: an Apple GPU shares the Mac's memory, where the experts already are.)
+    #[cfg(not(feature = "cuda"))]
+    let _ = expert_store;
     let ordinal = match choice {
         DeviceChoice::Cpu => return Ok("cpu".to_string()),
         DeviceChoice::Auto | DeviceChoice::Metal => 0,
@@ -1563,12 +1601,48 @@ fn place(
         // The planner may take the products-only way over the rules' mixed ones; the rest of placement follows it.
         let (experts_split, stream) = (experts_split && way == Way::ExpertsOnCpu, stream && way == Way::Streamed);
 
+        // Room for stores of the experts that stay in CPU memory (`model::gpu::expert_cache`), taken from the whole
+        // blocks' where that is predicted to cost a token less (`placement::expert_store_room`).
+        // (`SessionOptions::expert_store`).
+        let store = match (experts_split, model.expert_store_shape()) {
+            (true, Some((blocks, block_bytes, expert_bytes))) => {
+                let held = kv + SMALL_TENSORS + if stream_experts { expert_staging } else { 0 };
+                let for_experts = room.saturating_sub(held + core);
+                match expert_store {
+                    ExpertStore::Off => 0,
+                    // No more than whole blocks would have taken (as `expert_store_room`).
+                    ExpertStore::Bytes(bytes) => bytes.min(for_experts / block_bytes.max(1) * block_bytes),
+                    ExpertStore::Auto => {
+                        // The CPU memory the experts may take: what is available, less a reserve for the rest of
+                        // the machine's work (2 GiB).
+                        use tensmem::backend::MemoryBackend;
+                        let cpu_room = tensmem::backend::cpu::CpuBackend::new()
+                            .info()
+                            .free_bytes
+                            .map(|free| free.saturating_sub(2 << 30));
+                        crate::model::expert_store_room(
+                            for_experts,
+                            blocks,
+                            block_bytes,
+                            expert_bytes,
+                            model.config().n_expert_used,
+                            cpu_room,
+                        )
+                    }
+                }
+            }
+            _ => 0,
+        };
+        if store > 0 {
+            model.set_expert_cache(store);
+            log::debug!("{} MiB of the GPU left for stores of the experts in CPU memory", store >> 20);
+        }
         let limit = if whole_fits {
             None
         } else if experts_split && stream_experts {
-            Some(room - kv - SMALL_TENSORS - expert_staging)
+            Some(room - kv - SMALL_TENSORS - expert_staging - store)
         } else if experts_split {
-            Some(room - kv - SMALL_TENSORS)
+            Some(room - kv - SMALL_TENSORS - store)
         } else if stream {
             Some(room - kv - SMALL_TENSORS - staging)
         } else {
@@ -1586,7 +1660,13 @@ fn place(
         let whole = !folded
             && (experts_split || stream || whole_fits && placement.on_cpu == 0)
             && model.enable_gpu_forward()?;
-        let small = before_small.saturating_sub(gpu.available_for_weights());
+        // The stores of experts made with the pass (`model::gpu::expert_cache`): GPU memory holding weights, said
+        // with the rest; not counted among the small tensors.
+        let (stores, store_bytes) = model.expert_stores();
+        if stores > 0 {
+            placed(device, store_bytes);
+        }
+        let small = before_small.saturating_sub(gpu.available_for_weights() + store_bytes);
         log::debug!(
             "the GPU pass's norms, biases and other small tensors took {} KiB (allowed for: {} MiB)",
             small >> 10,
@@ -1607,7 +1687,18 @@ fn place(
             }
             return Err(Error::Unsupported { path: Default::default(), detail });
         }
-        if streamed.0 > 0 && experts_split {
+        if streamed.0 > 0 && experts_split && stores > 0 {
+            warnings.push(format!(
+                "{:.1} of the model's {:.1} GiB are experts' weights that did not fit on {} beside the rest and the \
+                 cache: the GPU keeps the experts a reply is using ({:.1} GiB for them, {stores} blocks') and the CPU \
+                 computes the others when generating; a long prompt copies to the GPU what it lacks; everything else \
+                 runs on the GPU",
+                gib(streamed.1.saturating_sub(store_bytes)),
+                gib(placement.gpu_bytes + placement.cpu_bytes),
+                placement.device,
+                gib(store_bytes)
+            ));
+        } else if streamed.0 > 0 && experts_split {
             warnings.push(format!(
                 "{:.1} of the model's {:.1} GiB are experts' weights that did not fit on {} beside the rest and the \
                  cache: those experts run on the CPU when generating and are copied to the GPU for a long prompt; \
@@ -2212,6 +2303,10 @@ impl Session {
                 Some("this model's latent attention keeps its own cache")
             } else if c.layers.iter().any(|l| !l.d.is_multiple_of(32)) {
                 Some("its heads are not a multiple of 32 values, the quantised types' block")
+            } else if c.hyper.is_some() || c.inkling.is_some() {
+                // Their GPU passes (Model::forward_gpu's hyper-connection path, inkling.rs) read F16 alone, and
+                // refused every call when the default (q8_0) was taken: qwen4exp failed to reply at all in 0.4.0.
+                Some("this model's GPU pass keeps its keys and values in F16")
             } else {
                 None
             };
@@ -2269,7 +2364,7 @@ impl Session {
         let mut device = place(
             &mut model,
             options.device,
-            (options.gpu_weight_bytes, draft_room),
+            (options.gpu_weight_bytes, draft_room, options.expert_store),
             &mut n_ctx,
             options.n_ctx.is_none(),
             &mut warnings,
@@ -2536,7 +2631,7 @@ impl Session {
             prompt_disk,
             prompt_disk_pending: None,
             release,
-            placed_by: (options.device, options.gpu_weight_bytes),
+            placed_by: (options.device, options.gpu_weight_bytes, options.expert_store),
             gpu_return: None,
         })
     }
@@ -4215,7 +4310,7 @@ impl Session {
                 r.wait -= 1;
                 return;
             }
-            let (choice, max_bytes) = self.placed_by;
+            let (choice, max_bytes, expert_store) = self.placed_by;
             let ordinal = match choice {
                 DeviceChoice::Cuda(ordinal) => ordinal,
                 _ => 0,
@@ -4228,7 +4323,7 @@ impl Session {
                 let device = place(
                     &mut self.model,
                     choice,
-                    (max_bytes, 0),
+                    (max_bytes, 0, expert_store),
                     &mut n_ctx,
                     false,
                     &mut warnings,

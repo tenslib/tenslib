@@ -143,6 +143,33 @@ impl Model {
         self.blocks.iter().all(|b| matches!(b.ffn, Ffn::Dense { .. }) && b.experts.is_none())
     }
 
+    /// What stores of experts on the GPU (`gpu::expert_cache`) would hold for this model: the blocks with experts,
+    /// the bytes of one block's experts and of one expert. `None` for a model without experts, or whose products
+    /// read a value per expert by its number (scales, gpt-oss's biases), which a store cannot serve.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn expert_store_shape(&mut self) -> Option<(usize, u64, u64)> {
+        let n_expert = self.config.n_expert as u64;
+        let plain = |l: &Linear| l.scale.is_none() && l.bias.is_none();
+        let served = self.blocks.iter().all(|b| match (&b.ffn, &b.experts) {
+            (Ffn::Experts { gate, up, down, .. }, _) => {
+                plain(up) && gate.as_ref().is_none_or(plain) && down.bias.is_none()
+            }
+            (_, Some(ex)) => plain(&ex.up) && ex.gate.as_ref().is_none_or(plain) && ex.down.bias.is_none(),
+            _ => true,
+        });
+        let blocks: Vec<u64> =
+            self.matrices_split_mut().1.iter().map(|b| b.iter().map(|m| m.byte_len() as u64).sum()).collect();
+        let largest = blocks.iter().copied().max().filter(|&b| b > 0 && n_expert > 0 && served)?;
+        Some((blocks.len(), largest, largest / n_expert))
+    }
+
+    /// Leaves `bytes` of GPU memory, already kept free of weights by the caller, for stores of the experts that stay
+    /// in CPU memory (`gpu::expert_cache`); taken when the GPU pass is set up (`Model::enable_gpu_forward`).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn set_expert_cache(&mut self, bytes: u64) {
+        self.expert_cache_bytes = bytes;
+    }
+
     /// How a prompt goes through the GPU pass, with `cached` tokens in the cache and `tokens` more to come: the
     /// most tokens a call takes (1024, 768, 512 or 384; else `session::PROMPT_BATCH`), and of those how many the
     /// dense feed-forwards take at a time, so that the call's working memory stays within
@@ -771,5 +798,102 @@ impl Drop for ReadAhead {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+    }
+}
+
+/// The share of expert calls a store misses when it holds a fraction `f` of each block's experts: fitted to replies
+/// of 200 tokens on gemma-4-26B (Q4_K_M, Q8_0) and Qwen3.8-Flash-Next, stores starting from the first experts
+/// (2026-12-20; f 0.15 0.18, 0.31 0.11, 0.45 0.047, 0.56 0.026, 0.65 0.017).
+#[cfg(feature = "cuda")]
+fn store_misses(f: f64) -> f64 {
+    if f >= 1.0 { 0.0 } else { 0.45 * (-5.0 * f).exp() }
+}
+
+/// How many bytes of the GPU memory left for a mixture's experts (`room`) go to stores of experts
+/// (`gpu::expert_cache`) rather than to whole blocks, for `blocks` blocks of `block_bytes` each whose experts are
+/// `expert_bytes` each, `used` chosen a token: the split that is predicted to cost a token least, 0 where whole
+/// blocks alone are.
+///
+/// A block held whole costs nothing here; a block with a store costs its call's way to the CPU and back and its
+/// misses, each an expert computed on the CPU; a block with neither computes all its chosen experts there. The
+/// more blocks are held whole, the less of each other block the stores can hold. `cpu_room` is the CPU memory
+/// the experts kept there may take in all (`None`: unknown, no limit): Qwen3.8-Flash-Next with a store for each of
+/// its 48 blocks kept 31.9 GiB of experts in a session's 32 GiB and never replied.
+///
+/// The stores take memory that whole blocks would have taken, and no more: what `room` has beyond a whole number
+/// of blocks stays free, as it does without stores. A long prompt's calls use it: with the stores given that too,
+/// a 3,864-token prompt of Qwen3.5-35B-A3B was out of GPU memory for its copies 465 times (each time freeing the
+/// memory kept for the next), and never without stores.
+///
+/// DECISION: measured, tokens a second for a reply against the room given to stores (RTX 5060 Ti 16 GB, fast mode):
+/// gemma-4-26B Q4_K_M (3 of 30 blocks do not fit) 85 with none, 103 / 107 / 111 / 111 with 0.8 / 1.5 / 2.5 / 4 GiB;
+/// its Q8_0 (15 do not fit) 24, and 29 / 43 / 49 with 3 / 5 / 7 GiB; Qwen3.8-Flash-Next (32 of 48) 17, and 29 / 31 /
+/// 32 with 4 / 7 / 7.6 GiB. The rule below gives about 2.5 GiB, and everything, for the first and the last.
+#[cfg(feature = "cuda")]
+pub(crate) fn expert_store_room(
+    room: u64,
+    blocks: usize,
+    block_bytes: u64,
+    expert_bytes: u64,
+    used: usize,
+    cpu_room: Option<u64>,
+) -> u64 {
+    let fit = (room / block_bytes.max(1)) as usize;
+    if fit >= blocks || expert_bytes == 0 {
+        return 0;
+    }
+    let room = fit as u64 * block_bytes;
+    // A block with a store keeps all its experts in CPU memory, where a block held whole keeps none: no more
+    // blocks get stores than CPU memory holds (the blocks that do not fit the GPU are there in any case).
+    let in_cpu_memory = cpu_room.map_or(blocks, |bytes| ((bytes / block_bytes.max(1)) as usize).max(blocks - fit));
+    // Seconds: a call's own cost with a store, and an expert computed on the CPU (its bytes read, and its share of
+    // the call's work there).
+    let (call, expert) = (50e-6, expert_bytes as f64 / 30e9 + 60e-6);
+    let experts_per_block = (block_bytes / expert_bytes) as f64;
+    let mut best = ((blocks - fit) as f64 * used as f64 * expert, 0u64);
+    for whole in blocks.saturating_sub(in_cpu_memory).min(fit)..=fit {
+        let store = room - whole as u64 * block_bytes;
+        let f = store as f64 / ((blocks - whole) as u64 * block_bytes) as f64;
+        // A store smaller than two tokens' experts is not made (`GpuForward::new`).
+        if f * experts_per_block < 2.0 * used as f64 {
+            continue;
+        }
+        let cost = (blocks - whole) as f64 * (call + used as f64 * store_misses(f) * expert);
+        if cost < best.0 {
+            best = (cost, store);
+        }
+    }
+    best.1
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod store_tests {
+    use super::expert_store_room;
+
+    /// The split the rule takes for the three measured cases, and none where the model fits or a store would be
+    /// too small to hold two tokens' experts.
+    #[test]
+    fn the_stores_room_follows_the_measurements() {
+        const GIB: u64 = 1 << 30;
+        // gemma-4-26B Q4_K_M: 30 blocks of 0.56 GiB, 128 experts, 8 used, room for 27: a few blocks' worth.
+        let q4 = expert_store_room(27 * 560 * GIB / 1000, 30, 560 * GIB / 1000, 560 * GIB / 1000 / 128, 8, None);
+        assert!((3 * GIB / 2..4 * GIB).contains(&q4), "{q4}");
+        // Qwen3.8-Flash-Next: 48 blocks of 0.68 GiB, 512 experts, 10 used, room for 16: all of it.
+        let shape = (48, 680 * GIB / 1000, 680 * GIB / 1000 / 512, 10);
+        let big = expert_store_room(16 * 680 * GIB / 1000, shape.0, shape.1, shape.2, shape.3, None);
+        assert_eq!(big, 16 * shape.1);
+        // With CPU memory for 43 blocks' experts, 5 blocks stay whole on the GPU and the rest of the room is stores.
+        let held = expert_store_room(16 * 680 * GIB / 1000, shape.0, shape.1, shape.2, shape.3, Some(43 * shape.1));
+        assert_eq!(held, 11 * shape.1);
+        // CPU memory for no more than the blocks that do not fit anyway: stores for those alone.
+        let tight = expert_store_room(16 * 680 * GIB / 1000, shape.0, shape.1, shape.2, shape.3, Some(GIB));
+        assert!(tight <= shape.1, "{tight}");
+        // Room beyond a whole number of blocks is left alone: the stores take what whole blocks would have.
+        let beyond = expert_store_room(16 * shape.1 + shape.1 / 2, shape.0, shape.1, shape.2, shape.3, None);
+        assert_eq!(beyond, big);
+        // Everything fits: no store.
+        assert_eq!(expert_store_room(31 * GIB, 30, GIB, GIB / 128, 8, None), 0);
+        // Hardly any room: a store could not hold two tokens' experts, whole blocks or nothing.
+        assert_eq!(expert_store_room(GIB / 10, 30, GIB, GIB / 128, 8, None), 0);
     }
 }

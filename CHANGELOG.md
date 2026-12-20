@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0
+
+- **Stores of experts on an NVIDIA GPU, for mixtures whose experts do not all fit**
+  (`SessionOptions::expert_store`: `ExpertStore::Auto`, the default, `Off`, or `Bytes`). Each block whose experts are
+  in CPU memory gets room on the GPU for some of them; when generating, the GPU computes the chosen experts it
+  holds and the CPU the others, and an expert the CPU computed takes the place of the one unused longest (its copy
+  queued on a second stream). The placement chooses between whole blocks and stores by the cost it predicts for a
+  token, and the stores take no more GPU memory than whole blocks would have. A prompt's call copies in the
+  experts the stores lack, and reads the rest from them. RTX 5060 Ti (16 GB), fast mode, generation in tokens a
+  second without and with: Qwen3-30B-A3B Q4_K_M 78 to 143, Qwen3.5-35B-A3B Q4_K_M 62 to 93, Qwen4-35B-A3B Q3_K_XL
+  65 to 80, gemma-4-26B Q4_K_M 84 to 114, Q8_0 28 to 71; prompts between 4% faster and 11% slower. Exact-mode
+  results are unchanged (the same kernels, rows and order; a row the CPU computed is the row the GPU would have). In
+  the fast mode a row's last bits follow the device that computed it, so a reply can depend on which experts the
+  stores held. Not made for experts with biases or scales of their own (gpt-oss), nor on Apple GPUs, where the
+  memory is shared. `SessionOptions` has a new public field: a breaking change for code that builds it without
+  `..Default::default()`.
+- **qwen4exp and inkling2_loop replied on the GPU again with default settings.** Their GPU passes read an F16 KV cache
+  alone, and 0.3.0 took the fast mode's default 8-bit cache for them, so every reply on the GPU failed ("keeps its keys
+  and values in F16 only"); the default is now F16 for these two, as for the others that cannot take it.
+
 ## 0.3.0
 
 - **Faster prompts with Q4_1 and Q5_1 weights in the fast mode**, on the CPU, NVIDIA GPUs and Apple GPUs: their

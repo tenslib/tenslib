@@ -289,8 +289,7 @@ impl Model {
         routed: Option<(Vec<usize>, Vec<f32>)>,
     ) -> Result<Vec<f32>> {
         let c = &self.config;
-        let gelu = act == ExpertAct::Gelu;
-        let (embd, ff) = (c.n_embd, c.n_ff_exp);
+        let embd = c.n_embd;
         let k = c.n_expert_used;
         // First the routing of every token: its chosen experts in order, and their weights.
         let (chosen, weights) = match routed {
@@ -302,6 +301,45 @@ impl Model {
             }
         };
 
+        let results = self.moe_results(h, n, gate, up, down, fused, act, &chosen, None)?;
+
+        // Last, each token's sum over its experts in the order they were chosen, as the graph adds them:
+        // `out[t] += (y * sc) * we`.
+        let mut out = vec![0.0f32; n * embd];
+        for t in 0..n {
+            for slot in 0..k {
+                let i = t * k + slot;
+                let scale = down.scale.as_ref().map_or(1.0, |s| s[chosen[i]]);
+                for (o, yi) in out[t * embd..(t + 1) * embd].iter_mut().zip(&results[i * embd..(i + 1) * embd]) {
+                    *o += yi * scale * weights[i];
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The experts' outputs of [`Model::moe`] before its sum: `results[i]` (a row of `n_embd` values) for slot
+    /// `i = t * n_expert_used + s`, token `t`'s `s`-th chosen expert (`chosen[i]`), without the down scale or the
+    /// routing weight. With `only`, the slots it marks alone are computed (the others' rows stay zero): the
+    /// experts a store on the GPU does not hold (`Model::experts_cached`). Each row is the same whichever slots
+    /// are computed beside it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn moe_results(
+        &self,
+        h: &[f32],
+        n: usize,
+        gate: Option<&Linear>,
+        up: &Linear,
+        down: &Linear,
+        fused: bool,
+        act: ExpertAct,
+        chosen: &[usize],
+        only: Option<&[bool]>,
+    ) -> Result<Vec<f32>> {
+        let c = &self.config;
+        let gelu = act == ExpertAct::Gelu;
+        let (embd, ff) = (c.n_embd, c.n_ff_exp);
+        let k = c.n_expert_used;
         // Then each expert once, for all the tokens that chose it: a product of m rows gives each row
         // the bits of a product of that row alone (`kernels::linear_rows`), so this is the per-token
         // computation of the graph, with each weight row read once per batch instead of once per token.
@@ -314,7 +352,9 @@ impl Model {
         const EXPERT_ROWS: usize = 128;
         let mut slots_of: Vec<Vec<usize>> = vec![Vec::new(); c.n_expert];
         for (i, &e) in chosen.iter().enumerate() {
-            slots_of[e].push(i);
+            if only.is_none_or(|only| only[i]) {
+                slots_of[e].push(i);
+            }
         }
         let used: Vec<usize> = (0..c.n_expert).filter(|&e| !slots_of[e].is_empty()).collect();
         // Each expert's input made ready (packed) once for all its pieces of rows, an expert a task; for one
@@ -453,19 +493,6 @@ impl Model {
                 results[i * embd..(i + 1) * embd].copy_from_slice(row);
             }
         }
-
-        // Last, each token's sum over its experts in the order they were chosen, as the graph adds them:
-        // `out[t] += (y * sc) * we`.
-        let mut out = vec![0.0f32; n * embd];
-        for t in 0..n {
-            for slot in 0..k {
-                let i = t * k + slot;
-                let scale = down.scale.as_ref().map_or(1.0, |s| s[chosen[i]]);
-                for (o, yi) in out[t * embd..(t + 1) * embd].iter_mut().zip(&results[i * embd..(i + 1) * embd]) {
-                    *o += yi * scale * weights[i];
-                }
-            }
-        }
-        Ok(out)
+        Ok(results)
     }
 }

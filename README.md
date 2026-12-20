@@ -39,7 +39,7 @@ be used on its own. tenslib re-exports them under short module names (`tenslib::
 
 ```toml
 [dependencies]
-tenslib = { version = "0.2", features = ["cuda"] }   # or "metal" on a Mac with Apple silicon
+tenslib = { version = "0.4", features = ["cuda"] }   # or "metal" on a Mac with Apple silicon
 ```
 
 ```rust no_run

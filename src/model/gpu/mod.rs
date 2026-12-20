@@ -82,6 +82,11 @@ use crate::error::{Error, Result};
 use crate::kernels::{self, gpu::Gpu, gpu::GpuVec, gpu::TopChoice};
 use crate::model::config::{Architecture, RopeType};
 
+// May hold `unsafe` code (see the crate docs, "Unsafe code"): the copies of experts into a store read the model's
+// weights after the call that queued them has returned.
+#[allow(unsafe_code)]
+#[cfg(feature = "cuda")]
+mod expert_cache;
 mod ffn;
 mod hyper;
 mod inkling;
@@ -99,21 +104,26 @@ use streaming::*;
 #[cfg(feature = "cuda")]
 pub(super) use streaming::{expert_slices, streaming_ahead};
 
-/// Streamed experts' slices: never asked for on an Apple GPU, to which nothing streams (`streaming.rs` is NVIDIA's).
-#[cfg(not(feature = "cuda"))]
-fn block_slices(_tensors: &[&kernels::Matrix], _n_expert: usize) -> (usize, usize) {
-    unreachable!("nothing streams to an Apple GPU")
-}
-
 #[cfg(not(feature = "cuda"))]
 impl Model {
-    /// A slice of streamed experts: never asked for on an Apple GPU (as [`block_slices`]).
-    fn expert_slice(
+    /// The parts of streamed experts a call copies: never asked for on an Apple GPU, to which nothing streams
+    /// (`streaming.rs` is NVIDIA's).
+    fn streamed_parts(
+        &self,
+        _extra: &GpuExperts,
+        _tensors: &[&kernels::Matrix],
+        _n_expert: usize,
+    ) -> Vec<Vec<(usize, usize)>> {
+        unreachable!("nothing streams to an Apple GPU")
+    }
+
+    /// A part of streamed experts: never asked for on an Apple GPU (as [`Model::streamed_parts`]).
+    fn expert_part(
         &self,
         _gpu: &Arc<Gpu>,
         _m: &kernels::Matrix,
-        _per: usize,
-        _slice: usize,
+        _index: usize,
+        _part: &[(usize, usize)],
     ) -> Result<kernels::gpu::OnGpu<'_>> {
         unreachable!("nothing streams to an Apple GPU")
     }
@@ -184,6 +194,9 @@ struct GpuExperts {
     gate_bias: Option<GpuVec>,
     up_bias: Option<GpuVec>,
     down_bias: Option<GpuVec>,
+    /// A store of the block's experts on the GPU, where they stay in CPU memory (`expert_cache`).
+    #[cfg(feature = "cuda")]
+    cache: Option<std::sync::Mutex<expert_cache::ExpertCache>>,
 }
 
 /// qwen35moe's shared expert on the GPU, beside the matrices its [`super::SharedExpert`] holds.
@@ -299,6 +312,17 @@ fn vector(gpu: &Gpu, values: &[f32]) -> Result<Option<GpuVec>> {
     Ok(gpu.upload_vector(values)?)
 }
 
+#[cfg(feature = "cuda")]
+impl Model {
+    /// The stores of experts the GPU pass made (`expert_cache`): how many blocks have one, and the GPU memory they
+    /// take in all.
+    pub(crate) fn expert_stores(&self) -> (usize, u64) {
+        let stores = self.gpu_forward.iter().flat_map(|g| &g.blocks).filter_map(|b| b.experts.as_ref()?.cache.as_ref());
+        stores
+            .fold((0, 0), |(count, bytes), s| (count + 1, bytes + s.lock().unwrap_or_else(|e| e.into_inner()).bytes()))
+    }
+}
+
 impl GpuForward {
     /// Copies the norm weights and biases of `model` to `gpu`. `None` when they do not fit.
     fn new(model: &Model, gpu: &Arc<Gpu>) -> Result<Option<Self>> {
@@ -338,6 +362,43 @@ impl GpuForward {
                 }
             };
         }
+        // A store of experts for each block whose experts stay in CPU memory (`expert_cache`), where the session
+        // left room for one (`Model::set_expert_cache`): the room in equal parts, a whole number of experts each.
+        #[cfg(feature = "cuda")]
+        let store = {
+            let c = &model.config;
+            let (embd, ff, k, n_expert) = (c.n_embd, c.n_ff_exp, c.n_expert_used, c.n_expert);
+            let in_cpu_memory = |up: &Linear| up.w.gpu_weights().is_none();
+            let count = model
+                .blocks
+                .iter()
+                .filter(|b| match (&b.ffn, &b.experts) {
+                    (Ffn::Experts { up, .. }, _) => in_cpu_memory(up),
+                    (_, Some(ex)) => in_cpu_memory(&ex.up),
+                    _ => false,
+                })
+                .count();
+            let room = if count > 0 { model.expert_cache_bytes / count as u64 } else { 0 };
+            let copies = if room > 0 { Some(Arc::new(gpu.device().new_stream()?)) } else { None };
+            move |gate: Option<&Linear>, up: &Linear, down: &Linear, fused: bool| -> Result<Option<_>> {
+                let Some(copies) = copies.as_ref().filter(|_| in_cpu_memory(up)) else { return Ok(None) };
+                // The products read a value per expert by its number (scales, gpt-oss's biases): by slot, they
+                // would read another expert's.
+                let plain = |l: &Linear| l.scale.is_none() && l.bias.is_none();
+                if !(plain(up) && gate.is_none_or(plain) && down.bias.is_none()) {
+                    return Ok(None);
+                }
+                let rows = (ff, if fused { 2 * ff } else { ff }, embd);
+                let bytes = |l: &Linear, rows: usize| (rows * l.w.staging_source().2) as u64;
+                let expert = gate.map_or(0, |g| bytes(g, rows.0)) + bytes(up, rows.1) + bytes(down, rows.2);
+                let capacity = (room / expert.max(1)) as usize;
+                if capacity < 2 * k {
+                    return Ok(None);
+                }
+                let cache = expert_cache::ExpertCache::new(gpu, gate, up, down, rows, n_expert, capacity, copies)?;
+                Ok(cache.map(std::sync::Mutex::new))
+            }
+        };
         let mut blocks = Vec::with_capacity(model.blocks.len());
         for block in &model.blocks {
             let (qkv, linear, q_norm, k_norm, attn_out) = match &block.mixer {
@@ -454,16 +515,23 @@ impl GpuForward {
                 _ => None,
             };
             let experts = match (&block.ffn, &block.experts) {
-                (Ffn::Experts { router_bias, gate, up, down, selection_bias, .. }, _) => Some(GpuExperts {
-                    bias: fit_optional!(selection_bias),
-                    gate_scales: fit_optional!(gate.as_ref().and_then(|g| g.scale.as_ref())),
-                    up_scales: fit_optional!(&up.scale),
-                    down_scales: fit_optional!(&down.scale),
-                    router_bias: fit_optional!(router_bias),
-                    gate_bias: fit_optional!(gate.as_ref().and_then(|g| g.bias.as_ref())),
-                    up_bias: fit_optional!(&up.bias),
-                    down_bias: fit_optional!(&down.bias),
-                }),
+                (Ffn::Experts { router_bias, gate, up, down, selection_bias, fused, .. }, _) => {
+                    // (Only a store reads it, and only NVIDIA GPUs have stores.)
+                    #[cfg(not(feature = "cuda"))]
+                    let _ = fused;
+                    Some(GpuExperts {
+                        bias: fit_optional!(selection_bias),
+                        gate_scales: fit_optional!(gate.as_ref().and_then(|g| g.scale.as_ref())),
+                        up_scales: fit_optional!(&up.scale),
+                        down_scales: fit_optional!(&down.scale),
+                        router_bias: fit_optional!(router_bias),
+                        gate_bias: fit_optional!(gate.as_ref().and_then(|g| g.bias.as_ref())),
+                        up_bias: fit_optional!(&up.bias),
+                        down_bias: fit_optional!(&down.bias),
+                        #[cfg(feature = "cuda")]
+                        cache: store(gate.as_ref(), up, down, *fused)?,
+                    })
+                }
                 (_, Some(ex)) => Some(GpuExperts {
                     bias: None,
                     gate_scales: fit_optional!(ex.gate.as_ref().and_then(|g| g.scale.as_ref())),
@@ -473,6 +541,8 @@ impl GpuForward {
                     gate_bias: None,
                     up_bias: None,
                     down_bias: None,
+                    #[cfg(feature = "cuda")]
+                    cache: store(ex.gate.as_ref(), &ex.up, &ex.down, ex.fused)?,
                 }),
                 _ => None,
             };
@@ -526,7 +596,15 @@ impl GpuForward {
             // them a token uses.
             let c = &model.config;
             let share = (c.n_expert > 0).then(|| (c.n_expert_used as f64 / c.n_expert as f64, c.n_expert));
-            if streamed.is_empty() { None } else { Some(Streaming::new(gpu, &streamed, measured, share)?) }
+            // What a call copies of them: all, less what the blocks' stores hold (at least a twentieth).
+            let stores: u64 = blocks
+                .iter()
+                .filter_map(|b: &GpuBlock| b.experts.as_ref()?.cache.as_ref())
+                .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).bytes())
+                .sum();
+            let all: u64 = streamed.iter().map(|m| m.byte_len() as u64).sum();
+            let copied = if all > 0 { (1.0 - stores as f64 / all as f64).max(0.05) } else { 1.0 };
+            if streamed.is_empty() { None } else { Some(Streaming::new(gpu, &streamed, measured, share, copied)?) }
         };
         let c = &model.config;
         let head_ids = match c.mla {

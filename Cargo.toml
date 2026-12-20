@@ -1,6 +1,6 @@
 [package]
 name = "tenslib"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Run large language models locally on the CPU or an NVIDIA GPU: GGUF and Hugging Face models, chat, tool calls, pictures and embeddings."
@@ -32,7 +32,7 @@ tensformats = { version = "0.4.0" }
 tensmath = { version = "0.2.0" }
 # tensmath on NVIDIA GPUs (the GPU, the products, the operations on rows), which `kernels::cuda` is built on: only
 # with the feature `cuda`.
-tensmath-cuda = { version = "0.3.0", optional = true }
+tensmath-cuda = { version = "0.3.1", optional = true }
 # Apple GPUs (the `metal` feature). Builds on every system (it says there is no Metal device elsewhere).
 tensmath-metal = { version = "0.2.0", optional = true }
 # GBNF grammars and the JSON-schema converter, re-exported as `grammar`.
