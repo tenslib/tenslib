@@ -220,7 +220,7 @@ use crate::kernels::{self, Matrix, RopeParams};
 pub use assistant::Assistant;
 use config::{Architecture, ModelConfig, RopeScaling};
 #[doc(hidden)]
-pub use dflash::{Dspark, DsparkCache};
+pub use dflash::{Dflash, DflashCache, Dspark, DsparkCache};
 use kv_cache::KvCache;
 #[doc(hidden)]
 pub use mtp::MtpHead;
@@ -842,11 +842,22 @@ impl Model {
     }
 
     /// The number of layer visits whose input a drafter can ask this model for (`KvCache::keep_features`), which is
-    /// also the id that asks for the final norm's output: inkling2_loop's cache slots. `None` for a model whose
-    /// passes keep no features.
+    /// also the id that asks for the final norm's output where [`Model::final_feature`] says so: inkling2_loop's
+    /// cache slots, the block count elsewhere. `None` for a model whose passes keep no features.
     #[doc(hidden)]
     pub fn feature_layers(&self) -> Option<usize> {
-        self.config.inkling.as_ref().map(config::InklingConfig::slots)
+        if let Some(k) = &self.config.inkling {
+            return Some(k.slots());
+        }
+        // The passes of their own (qwen4exp's streams, deepseek4, glm5-next, nemotron_h) keep none.
+        let own = self.hyper.is_some() || self.deepseek4.is_some() || self.glm5.is_some() || self.nemotron.is_some();
+        (!own).then_some(self.config.n_layer)
+    }
+
+    /// Whether a drafter can ask for the final norm's output as its last feature ([`Model::feature_layers`] itself):
+    /// inkling2_loop's pass gives it, the others the blocks' inputs only.
+    pub fn final_feature(&self) -> bool {
+        self.config.inkling.is_some()
     }
 
     /// The GPU the whole forward pass runs on, if it does: a session on a Mac's GPU gives it to its picture tower too.
@@ -1386,8 +1397,21 @@ impl Model {
         let (mut n, mut pos, mut per) = (n, pos, per);
         // The rows the pass must finish: those whose logits are asked for, and those whose hidden states are.
         let rows_out = keep.max(extra_hidden);
+        // A drafter's features (`KvCache::keep_features`): the stream as it enters each block asked for, of every row
+        // (llama.cpp's t_layer_inp). The rows stay in the pass until the last of them is kept.
+        // UPSTREAM llama.cpp a9d9b7e28652 src/models/muse-glimmer.cpp llama_model_muse_glimmer::graph::graph:
+        // t_layer_inp
+        let taps = cache.feature_taps().map(|(visits, _)| visits);
+        let all_pos = taps.as_ref().map(|_| pos.clone());
+        let mut kept: Vec<(usize, Vec<f32>)> = Vec::new();
         for (il, block) in self.blocks.iter().enumerate() {
-            if Some(il) == c.last_token_from() && n > rows_out && multi_table.is_none() {
+            if let Some(visits) = &taps
+                && visits.contains(&il)
+            {
+                kept.push((il, x.clone()));
+            }
+            let tapped = taps.as_ref().is_none_or(|visits| visits.iter().all(|&v| v < il));
+            if Some(il) == c.last_token_from() && n > rows_out && multi_table.is_none() && tapped {
                 let gone = n - rows_out;
                 x.drain(..gone * embd);
                 pos.drain(..gone);
@@ -1618,6 +1642,14 @@ impl Model {
             if let Some(features) = deepstack.get(il) {
                 add(&mut x, features);
             }
+        }
+        if let (Some(visits), Some(all_pos)) = (&taps, &all_pos) {
+            // In the drafter's order.
+            let features: Vec<Vec<f32>> = visits
+                .iter()
+                .map(|v| kept.iter().find(|(il, _)| il == v).map(|(_, rows)| rows.clone()).unwrap_or_default())
+                .collect();
+            cache.push_features(&features, all_pos, embd);
         }
 
         // Only the last `keep` tokens' logits are needed (and the last `extra_hidden` rows' hidden states); a

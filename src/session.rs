@@ -529,16 +529,16 @@ enum DraftHead {
     Block(Box<MtpBlock>),
     /// A Gemma 4 assistant, which reads the model's own cache and keeps none.
     Assistant(Box<crate::model::Assistant>),
-    /// A DSpark draft model, which reads the model's features of every position (`KvCache::keep_features`),
+    /// A DFlash draft model (DSpark or DFlash2), which reads the model's features of every position (`KvCache::keep_features`),
     /// not its final hidden states alone, into a cache of its own.
     Dspark(Box<DsparkHead>),
 }
 
-/// A DSpark draft model and its cache.
+/// A DFlash draft model and its cache.
 #[derive(Debug)]
 struct DsparkHead {
-    draft: crate::model::Dspark,
-    cache: crate::model::DsparkCache,
+    draft: crate::model::Dflash,
+    cache: crate::model::DflashCache,
 }
 
 /// A draft model's session and its settings ([`DraftOptions`]).
@@ -2221,12 +2221,12 @@ impl Session {
                 None => model.set_cache_types(kt, vt),
             }
         }
-        // A DSpark draft is no model of its own either. In the fast mode its matrices go to the GPU before the
+        // A DFlash draft is no model of its own either. In the fast mode its matrices go to the GPU before the
         // model's, which takes what room is left, as a draft model's do; in the exact mode after them, where there is
         // room (it is used there only by a model that fits wholly, below).
         let fast = options.precision == crate::model::Precision::Fast;
         let mut dspark = match (&assistant_file, &options.draft) {
-            (Some(file), Some(d)) if crate::model::Dspark::is_dflash(file) => {
+            (Some(file), Some(d)) if crate::model::Dflash::is_dflash(file) => {
                 match Self::open_dspark(file, &model, options) {
                     Ok(mut draft) => {
                         let placed = fast && Self::place_dspark(&mut draft, options);
@@ -2389,9 +2389,7 @@ impl Session {
                 // repeats text; more proposals are slower still. The exact mode is slower in both cases: the model's
                 // check of 4 tokens takes more than twice what one token takes, and the draft's own pass adds to
                 // that. With part of the experts on the CPU there is no gain either.
-                Some(
-                    "in the exact mode this model's check of several tokens takes longer than the tokens one at a time",
-                )
+                Some("in the exact mode a check of several tokens takes longer than the tokens one at a time")
             } else if !cache.prepare_rewind(max + 1)? {
                 Some("the model's states could not be kept after each proposed token")
             } else {
@@ -2409,19 +2407,24 @@ impl Session {
                     draft.leave_gpu();
                 }
                 None => {
-                    let visits = model.feature_layers().expect("a DSpark draft opens for a model that keeps features");
+                    let visits = model.feature_layers().expect("a DFlash draft opens for a model that keeps features");
                     cache.keep_features(draft.target_layers(), visits);
-                    log::info!(
-                        "the DSpark draft proposes up to {max} tokens; on this model's GPU pass a check of several \
-                         tokens costs about as much as it saves (faster where the reply repeats text, slower \
-                         elsewhere)"
-                    );
+                    // The effect measured is DSpark's on Inkling-2-Mini (the DECISION above); DFlash2's is not measured.
+                    if draft.is_dspark() {
+                        log::info!(
+                            "the DSpark draft proposes up to {max} tokens; on this model's GPU pass a check of several \
+                             tokens costs about as much as it saves (faster where the reply repeats text, slower \
+                             elsewhere)"
+                        );
+                    } else {
+                        log::info!("the DFlash2 draft proposes up to {max} tokens");
+                    }
                     let head = DraftHead::Dspark(Box::new(DsparkHead { cache: draft.new_cache(), draft }));
                     mtp = Some(MtpDraft { head, hidden: Vec::new(), hidden_from: 0, max_tokens: max });
                 }
             }
         } else if let (Some(file), Some(d)) = (&assistant_file, &options.draft)
-            && !crate::model::Dspark::is_dflash(file)
+            && !crate::model::Dflash::is_dflash(file)
             && head_file.is_none()
         {
             if mtp.is_some() {
@@ -2557,7 +2560,7 @@ impl Session {
         }
         let file = formats::read_file(&d.path, &options.read)?;
         let drafter = crate::model::Assistant::is_assistant(&file)
-            || crate::model::Dspark::is_dflash(&file)
+            || crate::model::Dflash::is_dflash(&file)
             || crate::model::MtpHead::is_head_file(&file);
         Ok((file.provenance.format_id == "gguf" && drafter).then_some(file))
     }
@@ -2591,24 +2594,24 @@ impl Session {
         Ok(head)
     }
 
-    /// A DSpark draft for `model`, its products in the session's mode.
+    /// A DFlash draft for `model`, its products in the session's mode.
     ///
     /// # Errors
     ///
-    /// Those of [`crate::model::Dspark::from_canonical`].
+    /// Those of [`crate::model::Dflash::from_canonical`].
     fn open_dspark(
         file: &crate::canonical::CanonicalFile,
         model: &Model,
         options: &SessionOptions,
-    ) -> Result<crate::model::Dspark> {
-        let mut draft = crate::model::Dspark::from_canonical(file, model)?;
+    ) -> Result<crate::model::Dflash> {
+        let mut draft = crate::model::Dflash::from_canonical(file, model)?;
         draft.matrices_mut().into_iter().for_each(|m| m.set_precision(options.precision));
         Ok(draft)
     }
 
-    /// Copies a DSpark draft's matrices to the GPU the session is asked onto: whether they are all there. Where one
+    /// Copies a DFlash draft's matrices to the GPU the session is asked onto: whether they are all there. Where one
     /// does not fit (or there is no such GPU), none stays.
-    fn place_dspark(draft: &mut crate::model::Dspark, options: &SessionOptions) -> bool {
+    fn place_dspark(draft: &mut crate::model::Dflash, options: &SessionOptions) -> bool {
         #[cfg(feature = "cuda")]
         {
             let ordinal = match options.device {
@@ -3089,12 +3092,12 @@ impl Session {
     }
 
     /// Whether the drafter reads the model's final hidden states (an MTP block or an assistant), which the passes
-    /// then return with the logits; a DSpark draft reads the features the cache keeps.
+    /// then return with the logits; a DFlash draft reads the features the cache keeps.
     fn reads_hidden(&self) -> bool {
         matches!(self.mtp.as_ref().map(|m| &m.head), Some(DraftHead::Block(_) | DraftHead::Assistant(_)))
     }
 
-    /// Writes a DSpark draft's cache for the positions the model has computed since the last time: the features the
+    /// Writes a DFlash draft's cache for the positions the model has computed since the last time: the features the
     /// passes kept, each run of positions from where the cache went back to, and nothing past the model's own cache.
     ///
     /// After each of the model's calls, prompt and check alike, every position it computed is given to the draft: the
@@ -3121,7 +3124,7 @@ impl Session {
         head.cache.truncate(self.cache.len());
         if !positions.is_empty() {
             log::debug!(
-                "a DSpark draft's cache written for {} positions in {:.1} ms",
+                "a DFlash draft's cache written for {} positions in {:.1} ms",
                 positions.len(),
                 started.elapsed().as_secs_f64() * 1e3
             );
@@ -3142,7 +3145,7 @@ impl Session {
     fn propose_mtp(&mut self, last: u32, count: usize) -> Result<Vec<u32>> {
         let embd = self.hidden_width();
         let n_vocab = self.model.config().n_vocab;
-        // A DSpark draft: its cache brought up to the model's, then one block, the last accepted token followed by
+        // A DFlash draft: its cache brought up to the model's, then one block, the last accepted token followed by
         // mask rows, run once. Nothing but the cache is carried from one draft to the next. A proposal that ends the
         // generation ends the proposals, as for the other heads.
         // UPSTREAM llama.cpp f6d944f6d5d3 common/speculative.cpp common_speculative_impl_draft_dspark::draft
@@ -4142,7 +4145,7 @@ impl Session {
             }
             other => other,
         }?;
-        // A DSpark draft's cache follows the model's call by call, so the features kept are one call's at a time.
+        // A DFlash draft's cache follows the model's call by call, so the features kept are one call's at a time.
         self.feed_dspark()?;
         Ok(logits)
     }
@@ -4168,7 +4171,7 @@ impl Session {
         if self.draft.take().is_some() {
             log::info!("the draft model is no longer used");
         }
-        // A DSpark draft goes with the GPU's cache, whose features it read.
+        // A DFlash draft goes with the GPU's cache, whose features it read.
         if matches!(self.mtp.as_ref().map(|m| &m.head), Some(DraftHead::Dspark(_))) {
             self.mtp = None;
             log::info!("the draft model is no longer used");
@@ -4474,6 +4477,13 @@ impl Session {
             // nearly as much as a full one (on the GPU, fewer than 16 tokens use neither the tensor cores nor
             // the tiled attention; 523 tokens took 10 + 12 + 5.4 ms as 256 + 256 + 11).
             let calls = run.len().div_ceil(self.prompt_batch(run.len())).max(1);
+            if !run.is_empty() {
+                log::debug!(
+                    "a prompt run of {} tokens in {calls} calls (at most {} tokens a call)",
+                    run.len(),
+                    self.prompt_batch(run.len())
+                );
+            }
             let whole = self.model.config().reads_pictures_both_ways();
             for chunk in pictures::chunks(&prompt[run.clone()], run.len().div_ceil(calls), whole) {
                 let (from, to) = (self.cache.len(), self.cache.len() + chunk.len());

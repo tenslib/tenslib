@@ -53,6 +53,7 @@ impl Model {
             match packed.packing() {
                 kernels::gpu::Packing::Q8_0 => gated.q8_0 = Some(packed),
                 kernels::gpu::Packing::Q8K => gated.q8k = Some(packed),
+                kernels::gpu::Packing::Q8_1 => gated.q8_1 = Some(packed),
             }
         }
         product_into(gpu, &mut gated, wd, 0, embd, o, o_at, embd, bd, affine, sd)
@@ -313,11 +314,11 @@ impl Model {
         // Nothing streams to an Apple GPU.
         #[cfg(not(feature = "cuda"))]
         let streamed = false;
-        // Slices of streamed experts carry no per-expert scales or biases (`Model::experts_on_gpu`).
+        // Slices of streamed experts carry no per-expert gate or up scales and no biases (`Model::experts_on_gpu`):
+        // the products read those by the expert's number, which a slice counts from 0. Down scales come in the sum
+        // (`moe_combine`, from the routing table), for streamed experts as for the others (gemma4's).
         let streamed = streamed
-            && extra.is_some_and(|x| {
-                x.gate_scales.is_none() && x.up_scales.is_none() && x.down_scales.is_none() && x.gate_bias.is_none()
-            });
+            && extra.is_some_and(|x| x.gate_scales.is_none() && x.up_scales.is_none() && x.gate_bias.is_none());
         fn weights(l: &Linear) -> &kernels::gpu::GpuWeights {
             l.w.gpu_weights().expect("the experts are on the GPU")
         }

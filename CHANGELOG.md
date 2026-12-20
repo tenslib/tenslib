@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0
+
+- **Faster prompts with Q4_1 and Q5_1 weights in the fast mode**, on the CPU, NVIDIA GPUs and Apple GPUs: their
+  activations are packed (tensmath 0.2.0's Q8_1) and multiplied with integer products, where they were the exact
+  product. Gemma 4 26B's files have them (its `ffn_down` is 2,112 columns wide, which no K format fits): its prompts on
+  an RTX 5060 Ti are 7 to 9% faster; generation is unchanged. Fast-mode results with those formats change in their
+  last bits, as the fast mode's arithmetic is that packing's.
+- **Gemma 4's experts in CPU memory are copied to the GPU for a long prompt**, as other mixtures' are; the CPU computed
+  them for every prompt. Gemma 4 26B Q4_K_M on a 16 GB card: a 459-token prompt 1,056 to 1,175 tokens a second in the
+  fast mode, 323 to 588 in the exact mode.
+- **Gemma 4 12B from its Hugging Face directory** (`gemma-4-12B-it`, the `gemma4_unified` model type): read and
+  converted as the other Gemma 4 sizes are, with its suppressed tokens (`tokenizer.ggml.suppress_tokens`) kept.
+- **DFlash2 draft models** (Muse Glimmer 1.5's, published beside it): a draft of several tokens in one pass, whose rows
+  are walked by the draft's selector. `model::Dflash` reads DSpark and DFlash2 files (`model::Dspark` stays as another
+  name for it). The forward passes of the models without a pass of their own keep the hidden states a draft reads.
+  Used, as DSpark drafts are, in the fast mode with the model and its draft wholly on one GPU.
+- Built on tensmath 0.2.0, tensmath-cuda 0.3.0, tensmath-metal 0.2.0, tensmem 0.12.0, tensformats 0.4.0, tenstok 0.4.0
+  and tenschat 0.5.0, whose types tenslib's API carries: breaking.
+
 ## 0.2.1
 
 - **A mixture of experts larger than the GPU could run out of GPU memory on a long prompt**, and the reply then went on

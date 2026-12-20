@@ -632,6 +632,11 @@ impl Model {
                     all.extend([&up.w, &down.w]);
                 }
             }
+            // gemma4's experts, after the dense branch beside them.
+            if let Some(ex) = &block.experts {
+                all.extend(ex.gate.iter().map(|l| &l.w));
+                all.extend([&ex.up.w, &ex.down.w]);
+            }
             if let Some(pl) = &block.per_layer {
                 all.extend([&pl.inp_gate.w, &pl.proj.w]);
             }

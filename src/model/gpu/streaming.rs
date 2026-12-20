@@ -12,10 +12,16 @@ impl Model {
         let mut sources = Vec::new();
         let mut experts = std::collections::HashSet::new();
         for block in &self.blocks {
-            if let Ffn::Experts { gate, up, down, .. } = &block.ffn
-                && up.w.streamed_to().is_some()
-            {
-                let tensors: Vec<&kernels::Matrix> = gate.iter().chain([up, down]).map(|l| &l.w).collect();
+            // A block's experts: its feed-forward's, or gemma4's beside its dense branch.
+            let mut sets: Vec<(Option<&Linear>, &Linear, &Linear)> = Vec::new();
+            if let Ffn::Experts { gate, up, down, .. } = &block.ffn {
+                sets.push((gate.as_ref(), up, down));
+            }
+            if let Some(ex) = &block.experts {
+                sets.push((ex.gate.as_ref(), &ex.up, &ex.down));
+            }
+            for (gate, up, down) in sets.into_iter().filter(|(_, up, _)| up.w.streamed_to().is_some()) {
+                let tensors: Vec<&kernels::Matrix> = gate.into_iter().chain([up, down]).map(|l| &l.w).collect();
                 let (count, per) = block_slices(&tensors, n_expert);
                 for s in 0..count {
                     if let Some(g) = gate {
@@ -26,7 +32,7 @@ impl Model {
                 for s in 0..count {
                     sources.push(expert_slice_source(&down.w, n_expert, per, s)?);
                 }
-                experts.extend(gate.iter().chain([up, down]).map(|l| std::ptr::from_ref(&l.w) as usize));
+                experts.extend(gate.into_iter().chain([up, down]).map(|l| std::ptr::from_ref(&l.w) as usize));
             }
         }
         if !experts.is_empty() {
@@ -181,10 +187,16 @@ impl Streaming {
             let Ok(bytes) = buffer.host_range(*from, to - from) else { continue };
             // SAFETY: the buffer is held by the model's tensors, which outlive its `GpuForward` and so this
             // registration (the model drops `gpu_forward` before or with its matrices).
-            if let Ok(registration) = unsafe { backend.register_host(bytes, !buffer.is_writable()) } {
-                registered.push(registration);
+            match unsafe { backend.register_host(bytes, !buffer.is_writable()) } {
+                Ok(registration) => registered.push(registration),
+                Err(error) => log::debug!(
+                    "streamed matrices: {} MiB of host memory not page-locked ({error}); copies from it are not \
+                     overlapped",
+                    bytes.len() >> 20
+                ),
             }
         }
+        log::debug!("streamed matrices: {} of {} host ranges page-locked", registered.len(), spans.len());
         // A mixture's experts are copied a slice at a time (`expert_slices`); the queue ahead holds slices.
         let largest = streamed
             .iter()
@@ -272,7 +284,14 @@ impl Streaming {
         }
         let mut cpu = self.switch.cpu.lock().unwrap_or_else(|e| e.into_inner());
         cpu[mode] = (if cpu[mode].1 { cpu[mode].0.min(measured) } else { measured }, true);
-        self.copy_from[mode].store(self.switch.point(mode, cpu[mode].0), Relaxed);
+        let point = self.switch.point(mode, cpu[mode].0);
+        self.copy_from[mode].store(point, Relaxed);
+        log::debug!(
+            "streamed matrices: the CPU's rate measured at {:.2e} s a byte and token (kept {:.2e}); copied to the GPU \
+             from {point} tokens in the {precision:?} mode",
+            measured,
+            cpu[mode].0
+        );
         Ok(())
     }
 

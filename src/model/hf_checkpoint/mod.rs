@@ -230,7 +230,7 @@ impl HfCheckpoint {
         // UPSTREAM llama.cpp f6d944f6d5d3 conversion/gemma.py Gemma4Model.generate_extra_tensors
         // UPSTREAM llama.cpp f6d944f6d5d3 conversion/lfm3.py LFM3Model.generate_extra_tensors
         let generated = match converter.class {
-            "Gemma4Model" => Some(gemma4_rope_freqs(&config, &config_path)?),
+            "Gemma4Model" | "Gemma4UnifiedModel" => Some(gemma4_rope_freqs(&config, &config_path)?),
             "LFM3Model" => Some(lfm3_rope_freqs(&config, &config_path)?),
             _ => None,
         };
@@ -473,7 +473,7 @@ pub fn config_dict(config: &Value, path: &Path) -> Result<(Map<String, Value>, C
             format!(
                 "architectures[0] is {hf_arch:?}; tenslib follows the converter classes LlamaModel, Qwen2Model, \
                  Qwen3Model, Gemma3Model, Phi3MiniModel, LFM2Model, LFM2MoeModel, Qwen3_5TextModel, \
-                 Qwen3_5MoeTextModel, Gemma4Model, Spark2_5Model, GraniteModel, SmolLM3Model, LFM3Model, \
+                 Qwen3_5MoeTextModel, Gemma4Model, Gemma4UnifiedModel, Spark2_5Model, GraniteModel, SmolLM3Model, LFM3Model, \
                  K2HorizonModel, MellumModel, FlintModel, BailingMoeV3Model, Qwen3NextModel, HunYuanModel, Qwen3MoeModel, \
                  Qwen3VLTextModel and GptOssModel only"
             ),
@@ -830,7 +830,7 @@ pub fn config_dict(config: &Value, path: &Path) -> Result<(Map<String, Value>, C
             .collect();
         dict.insert("layer_types".into(), Value::Array(types));
     }
-    if model_type == "gemma4_text" {
+    if matches!(model_type, "gemma4_text" | "gemma4_unified_text") {
         // gemma4_text builds an absent layer_types from num_hidden_layers (every sixth block full_attention, the
         // others sliding_attention), and forces the last block to full_attention whatever the file says.
         let n = dict.get("num_hidden_layers").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -1097,9 +1097,14 @@ pub fn gguf_metadata(dict: &Map<String, Value>, converter: &Converter, path: &Pa
     if matches!(converter.class, "Qwen3_5TextModel" | "Qwen3_5MoeTextModel" | "Qwen3NextModel") {
         qwen35_keys(dict, converter, path, &mut metadata)?;
     }
-    if converter.class == "Gemma4Model" {
+    if matches!(converter.class, "Gemma4Model" | "Gemma4UnifiedModel") {
         gemma3_keys_as("gemma4", dict, path, &mut metadata)?;
         gemma4_keys(dict, path, &mut metadata)?;
+    }
+    // Gemma4UnifiedModel (gemma-4-12B-it) is Gemma4Model and the suppressed tokens of generation_config.json.
+    // UPSTREAM llama.cpp a9d9b7e28652 conversion/gemma.py Gemma4UnifiedModel.set_gguf_parameters
+    if converter.class == "Gemma4UnifiedModel" {
+        suppress_tokens_key(path, &mut metadata)?;
     }
     match converter.class {
         "GraniteModel" => granite_keys(dict, path, &mut metadata)?,
@@ -1148,3 +1153,29 @@ pub fn gguf_metadata(dict: &Map<String, Value>, converter: &Converter, path: &Pa
 
 #[cfg(test)]
 mod tests;
+
+/// `tokenizer.ggml.suppress_tokens`, from `suppress_tokens` in the `generation_config.json` beside `config_path`
+/// (gemma4_unified), as 32-bit integers; nothing where the file or the key is absent or null.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] for a list that is not of whole numbers in i32's range, and the file's read errors.
+// UPSTREAM llama.cpp a9d9b7e28652 conversion/gemma.py Gemma4UnifiedModel._get_suppress_tokens
+fn suppress_tokens_key(config_path: &Path, metadata: &mut Metadata) -> Result<()> {
+    let Some(dir) = config_path.parent() else { return Ok(()) };
+    let file = dir.join("generation_config.json");
+    if !file.is_file() {
+        return Ok(());
+    }
+    let generation = crate::formats::hf_dir::read_json(&file, 64 << 20)?;
+    let Some(list) = not_none(generation.get("suppress_tokens")) else { return Ok(()) };
+    let ids = list
+        .as_array()
+        .and_then(|a| a.iter().map(|v| v.as_i64().and_then(|i| i32::try_from(i).ok())).collect::<Option<Vec<i32>>>())
+        .ok_or_else(|| malformed(&file, "suppress_tokens is not a list of token ids".into()))?;
+    metadata.insert(
+        "tokenizer.ggml.suppress_tokens".into(),
+        crate::canonical::TypedValue::Array(crate::canonical::ArrayValue::I32(ids)),
+    );
+    Ok(())
+}

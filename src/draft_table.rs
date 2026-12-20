@@ -672,7 +672,7 @@ pub(crate) fn directory_tokens(
         }
         // Gemma 4: the Llama 2 style writer's tokens (its own types do not count here).
         // UPSTREAM llama.cpp a9d9b7e28652 conversion/gemma.py Gemma4Model.set_vocab
-        "Gemma4Model" => llama_hf_tokens(&tokenizer_json()?),
+        "Gemma4Model" | "Gemma4UnifiedModel" => llama_hf_tokens(&tokenizer_json()?),
         // Gemma 3: the SentencePiece writer, else the BPE writer.
         // UPSTREAM llama.cpp a9d9b7e28652 conversion/gemma.py Gemma3Model.set_vocab
         "Gemma3Model" => {

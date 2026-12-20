@@ -635,7 +635,12 @@ fn file_metadata(dir: &HfDirectory, checkpoint: &HfCheckpoint, file_type: Option
     let name = dir.root.file_name().and_then(|n| n.to_str()).unwrap_or("model");
     let name = name.split_once('@').map_or(name, |(n, _)| n);
     m.insert("general.name".into(), TypedValue::String(name.to_string()));
-    for (key, value) in source.iter().filter(|(k, _)| !k.starts_with("tokenizer.") && *k != "general.architecture") {
+    // The tokenizer keys come from the vocabulary below, but for the suppressed tokens, which gemma4_unified's
+    // set_gguf_parameters writes beside its other keys (from generation_config.json).
+    let kept = |k: &str| {
+        (!k.starts_with("tokenizer.") || k == "tokenizer.ggml.suppress_tokens") && k != "general.architecture"
+    };
+    for (key, value) in source.iter().filter(|(k, _)| kept(k)) {
         m.insert(key.to_string(), value.clone());
     }
     // SmolLM3: the blocks with RoPE (config.json no_rope_layers, 1 = RoPE), which tenslib's loader computes itself.

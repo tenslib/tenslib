@@ -91,7 +91,7 @@ fn class_keys(dir: &HfDirectory, converter: &super::Converter) -> Result<Metadat
                 bpe()
             }
         }
-        "Gemma4Model" => crate::tokenizer::hf_vocab::gemma4_keys(root, &dir.config),
+        "Gemma4Model" | "Gemma4UnifiedModel" => crate::tokenizer::hf_vocab::gemma4_keys(root, &dir.config),
         "Phi3MiniModel" => {
             let tc = read_json(root, "tokenizer_config.json")?;
             if tc.as_ref().and_then(|t| t.get("tokenizer_class")).and_then(Value::as_str) == Some("GPT2Tokenizer") {

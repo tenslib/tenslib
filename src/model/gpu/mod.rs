@@ -1084,8 +1084,28 @@ impl Model {
         // The tokens still in the pass, and how many before them have left it: all of them and none, until
         // the blocks that only the last `keep` need (`ModelConfig::last_token_from`).
         let (all, mut n, mut skip) = (n, n, 0);
+        // A drafter's features (`KvCache::keep_features`), as the CPU pass keeps them: the stream as it enters each
+        // block asked for, with the block before's last residual added where it is still to add, copied down. The
+        // rows stay in the pass until the last of them is kept.
+        let taps = cache.feature_taps().map(|(visits, _)| visits);
+        let mut kept: Vec<(usize, Vec<f32>)> = Vec::new();
         for (il, (block, gb)) in self.blocks.iter().zip(&g.blocks).enumerate() {
-            if Some(il) == c.last_token_from() && n > rows_out && !c.multi_section_rope() {
+            if let Some(visits) = &taps
+                && visits.contains(&il)
+            {
+                let mut rows = vec![0.0f32; n * embd];
+                if residual_to_add {
+                    let mut sum = gpu.scratch(n * embd)?;
+                    gpu.copy_f32(x_gpu.buffer(), 0, sum.buffer_mut(), 0, n * embd)?;
+                    gpu.add(sum.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
+                    gpu.download_f32(sum.buffer(), 0, &mut rows)?;
+                } else {
+                    gpu.download_f32(x_gpu.buffer(), 0, &mut rows)?;
+                }
+                kept.push((il, rows));
+            }
+            let tapped = taps.as_ref().is_none_or(|visits| visits.iter().all(|&v| v < il));
+            if Some(il) == c.last_token_from() && n > rows_out && !c.multi_section_rope() && tapped {
                 // The last `rows_out` tokens' x, with the residual still to add, become the pass's rows: copied to
                 // the start of `h`, which then is x.
                 let last = (n - rows_out) * embd;
@@ -1791,6 +1811,15 @@ impl Model {
             if let Some(ds) = deepstack.as_ref().filter(|_| adds_features) {
                 gpu.add(x_gpu.buffer_mut(), 0, ds.buffer(), il * n * embd, n * embd)?;
             }
+        }
+        if let Some(visits) = &taps {
+            // In the drafter's order.
+            let features: Vec<Vec<f32>> = visits
+                .iter()
+                .map(|v| kept.iter().find(|(il, _)| il == v).map(|(_, rows)| rows.clone()).unwrap_or_default())
+                .collect();
+            let positions: Vec<usize> = (start..start + all).collect();
+            cache.push_features(&features, &positions, embd);
         }
 
         if residual_to_add {

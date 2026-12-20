@@ -20,6 +20,8 @@ pub(super) struct FastInput<'a> {
     pub(super) fp4_packed: Vec<crate::kernels::gpu::PackedFp4>,
     pub(super) q8_0: Option<kernels::gpu::Packed>,
     pub(super) q8k: Option<kernels::gpu::Packed>,
+    /// Q4_1's and Q5_1's packing.
+    pub(super) q8_1: Option<kernels::gpu::Packed>,
     /// The input as the fast mode's exact products read it for some formats (rounded to bfloat16 for BF16
     /// weights, packed and dequantised for the formats packed without integer kernels), each made once.
     // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-cpu/ggml-cpu.c type_traits_cpu: each format's vec_dot_type
@@ -45,6 +47,7 @@ impl<'a> FastInput<'a> {
             fp4_packed: Vec::new(),
             q8_0: None,
             q8k: None,
+            q8_1: None,
             rewritten: Vec::new(),
             halves: None,
             lanes: None,
@@ -63,6 +66,7 @@ impl<'a> FastInput<'a> {
         let slot = match packing {
             kernels::gpu::Packing::Q8_0 => &mut self.q8_0,
             kernels::gpu::Packing::Q8K => &mut self.q8k,
+            kernels::gpu::Packing::Q8_1 => &mut self.q8_1,
         };
         if slot.is_none() {
             *slot = Some(gpu.pack(self.x, self.at, self.n, self.cols, packing)?);
@@ -285,13 +289,26 @@ pub(super) struct MoeInput<'a> {
     pub(super) fp4_packed: Vec<crate::kernels::gpu::PackedFp4>,
     pub(super) q8_0: Option<kernels::gpu::Packed>,
     pub(super) q8k: Option<kernels::gpu::Packed>,
+    /// Q4_1's and Q5_1's packing.
+    pub(super) q8_1: Option<kernels::gpu::Packed>,
     /// The input rewritten for the fast mode's exact products ([`GpuWeights::fast_rewrite`]), each made once.
     pub(super) rewritten: Vec<(Rewrite, crate::kernels::gpu::pool::PooledBuffer)>,
 }
 
 impl<'a> MoeInput<'a> {
     pub(super) fn new(x: &'a crate::kernels::gpu::GpuBuffer, rows: usize, cols: usize, fast: bool, fp4: bool) -> Self {
-        MoeInput { x, rows, cols, fast, fp4, fp4_packed: Vec::new(), q8_0: None, q8k: None, rewritten: Vec::new() }
+        MoeInput {
+            x,
+            rows,
+            cols,
+            fast,
+            fp4,
+            fp4_packed: Vec::new(),
+            q8_0: None,
+            q8k: None,
+            q8_1: None,
+            rewritten: Vec::new(),
+        }
     }
 
     /// The products of `w`'s experts with this input, run by run: [`Gpu::products_moe_fp4`] in the 4-bit prompt
@@ -344,6 +361,7 @@ impl<'a> MoeInput<'a> {
             let slot = match packing {
                 kernels::gpu::Packing::Q8_0 => &mut self.q8_0,
                 kernels::gpu::Packing::Q8K => &mut self.q8k,
+                kernels::gpu::Packing::Q8_1 => &mut self.q8_1,
             };
             if slot.is_none() {
                 *slot = Some(gpu.pack(self.x, 0, self.rows, self.cols, packing)?);
