@@ -1097,6 +1097,18 @@ impl KvCache {
         false
     }
 
+    /// Forgets a checkpoint asked for ([`KvCache::checkpoint_within`]) in a call that did not run to its end.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn forget_checkpoint_within(&mut self) {
+        if let Some(w) = &mut self.window {
+            w.within = None;
+        }
+        if let Some(mut kv) = self.gpu_kv() {
+            kv.within = None;
+            kv.made = None;
+        }
+    }
+
     /// The checkpoint [`KvCache::checkpoint_within`] asked for, once the call that passed it has run; None where
     /// none was made (no call passed it, or there was no GPU memory for the copies).
     pub fn take_checkpoint_within(&mut self) -> Option<Checkpoint> {
@@ -1265,6 +1277,76 @@ impl KvCache {
         Ok(())
     }
 
+    /// For a prompt read block by block (`Model::forward_by_block`), its parts being `(first token, tokens)` from token
+    /// `start` on: for each part, what [`KvCache::make_window_room`] would do before a call of it: the rows to move
+    /// (from, count) and the token then in row 0. None where a part does not fit, or the rows of a checkpoint after
+    /// `checkpoint_at` tokens would be gone at the end. Called once the prompt's positions
+    /// are in the cache; [`KvCache::set_window_base`] after the pass.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn window_moves(
+        &self,
+        start: usize,
+        parts: &[(usize, usize)],
+        checkpoint_at: Option<usize>,
+    ) -> Option<Vec<(usize, usize, usize)>> {
+        let Some(w) = &self.window else { return Some(vec![(0, 0, 0); parts.len()]) };
+        let mut base = w.base;
+        let mut moves = Vec::with_capacity(parts.len());
+        for &(first, n) in parts {
+            let len = start + first;
+            if len + n - base <= w.rows {
+                moves.push((0, 0, base));
+                continue;
+            }
+            let needed = self.window_start(len, len, w.n_swa);
+            let mut keep = needed.saturating_sub(WINDOW_MARGIN).max(base);
+            if len + n - keep > w.rows {
+                keep = needed.max(base);
+            }
+            if needed < base || len + n - keep > w.rows {
+                return None;
+            }
+            moves.push((keep - base, len - keep, keep));
+            base = keep;
+        }
+        // A checkpoint inside the prompt is read out after the pass: its window's rows must still be there.
+        if checkpoint_at.is_some_and(|at| self.window_start(at, at, w.n_swa) < base) {
+            return None;
+        }
+        Some(moves)
+    }
+
+    /// After a pass that read a prompt block by block and did not finish (it was stopped, or failed): forgets what it
+    /// added after the first `start` tokens. Some layers' window rows or recurrent states may be past `start` and others
+    /// not (`touched`), so the cache then goes back to `checkpoint`, where there is one within `start`, or is emptied.
+    /// Returns the length.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn back_from_by_block(&mut self, start: usize, touched: bool, checkpoint: Option<&Checkpoint>) -> usize {
+        if !touched {
+            return self.truncate(start);
+        }
+        if let Some(c) = checkpoint
+            && (1..=start).contains(&c.len)
+            && (self.window.is_none() || c.window.is_some())
+        {
+            // No row a window layer holds now is where its base says: the checkpoint's rows are put back.
+            self.set_window_base(usize::MAX);
+            if let Ok(len) = self.restore(c) {
+                return len;
+            }
+        }
+        self.clear();
+        0
+    }
+
+    /// The token in row 0 of the window layers after a pass that moved their rows itself.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn set_window_base(&mut self, base: usize) {
+        if let Some(w) = &mut self.window {
+            w.base = base;
+        }
+    }
+
     /// Goes back to `checkpoint`: forgets every token after its first `checkpoint.len()` and puts the
     /// recurrent states back as they were then. Returns the length.
     ///
@@ -1356,5 +1438,79 @@ impl KvCache {
     /// Layer `layer`'s keys, values and the positions.
     pub(crate) fn layer(&self, layer: usize) -> (&[f16], &[f16], &[usize]) {
         (&self.k[layer], &self.v[layer], &self.positions)
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod by_block_tests {
+    use super::*;
+
+    /// A cache of two layers, the second a window layer of 8 tokens with room for `rows`, holding `len` tokens.
+    fn windowed(rows: usize, len: usize) -> KvCache {
+        let mut cache = KvCache::new(vec![0, 0], 4096).with_window(vec![false, true], 8, rows);
+        for first in (0..len).step_by(5) {
+            let n = 5.min(len - first);
+            cache.make_window_room(n, first).expect("room for five");
+            cache.push_positions(&(first..first + n).collect::<Vec<_>>());
+        }
+        cache
+    }
+
+    /// The rows a prompt read block by block moves for each part are those its calls would have moved, and the last
+    /// base is theirs, wherever the cache stands and however the prompt is cut.
+    #[test]
+    fn a_prompts_parts_move_the_rows_its_calls_would() {
+        for rows in [40, 300, 700] {
+            for len in [0, 3, 64, 333] {
+                for part in [7, 30] {
+                    let n = 5 * part + 3;
+                    let parts: Vec<(usize, usize)> = (0..n).step_by(part).map(|at| (at, part.min(n - at))).collect();
+                    let mut calls = windowed(rows, len);
+                    let mut whole = calls.clone();
+                    let mut bases = Vec::new();
+                    for &(first, m) in &parts {
+                        calls.make_window_room(m, len + first).expect("a part fits");
+                        bases.push(calls.window().expect("a window").base);
+                        calls.push_positions(&(len + first..len + first + m).collect::<Vec<_>>());
+                    }
+                    let mut before = whole.window().expect("a window").base;
+                    whole.push_positions(&(len..len + n).collect::<Vec<_>>());
+                    let moves = whole.window_moves(len, &parts, None).expect("every part fits");
+                    assert_eq!(moves.iter().map(|m| m.2).collect::<Vec<_>>(), bases, "{rows} rows, {len} cached");
+                    for (&(from, count, base), &(first, _)) in moves.iter().zip(&parts) {
+                        assert_eq!(from, base - before);
+                        assert!(count == 0 && from == 0 || count == len + first - base);
+                        before = base;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A part too long for the rows has no plan, nor a checkpoint whose window would be gone when the pass ends.
+    #[test]
+    fn no_plan_where_rows_would_be_missing() {
+        let mut cache = windowed(300, 0);
+        cache.push_positions(&(0..900).collect::<Vec<_>>());
+        assert!(cache.window_moves(0, &[(0, 450), (450, 450)], None).is_none());
+        let parts: Vec<(usize, usize)> = (0..900).step_by(30).map(|at| (at, 30)).collect();
+        assert!(cache.window_moves(0, &parts, Some(890)).is_some());
+        assert!(cache.window_moves(0, &parts, Some(100)).is_none());
+    }
+
+    /// After a pass that did not finish: back to its start where nothing moved, and never to rows that are not there.
+    #[test]
+    fn a_pass_that_ends_early_leaves_a_cache_that_can_go_on() {
+        let mut cache = windowed(300, 60);
+        cache.push_positions(&(60..200).collect::<Vec<_>>());
+        assert_eq!((cache.back_from_by_block(60, false, None), cache.len()), (60, 60));
+        cache.push_positions(&(60..200).collect::<Vec<_>>());
+        assert_eq!((cache.back_from_by_block(60, true, None), cache.len()), (0, 0));
+        assert_eq!(cache.window().expect("a window").base, 0);
+        // A checkpoint after the pass's start is no use to it.
+        let mut cache = windowed(300, 60);
+        let later = cache.checkpoint().expect("a checkpoint");
+        cache.push_positions(&(60..200).collect::<Vec<_>>());
+        assert_eq!(cache.back_from_by_block(30, true, Some(&later)), 0);
     }
 }

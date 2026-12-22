@@ -195,6 +195,8 @@ mod ffn;
 mod glm5;
 #[cfg(gpu)]
 mod gpu;
+#[cfg(feature = "cuda")]
+pub(crate) use gpu::by_block::ReadByBlock;
 mod hadamard;
 pub(crate) mod nemotron_h;
 // Reading a Hugging Face directory as llama.cpp's converter would describe it: used when a model is opened.
@@ -560,6 +562,9 @@ pub struct Model {
     /// none.
     #[cfg(feature = "cuda")]
     expert_cache_bytes: u64,
+    /// The room left for the copies of streamed weights ([`Model::set_copy_room`]).
+    #[cfg(feature = "cuda")]
+    copy_room: u64,
     /// The rates measured for placement planning (`Model::measure_rates`), which streaming reuses.
     #[cfg(feature = "cuda")]
     measured_rates: Option<crate::plan::Rates>,
@@ -1251,6 +1256,7 @@ impl Model {
         };
         // Room in the window layers kept to their window, before the call's rows are added.
         #[cfg(gpu)]
+        #[cfg(gpu)]
         if !reads_only && cache.window().is_some() {
             cache.make_window_room(n, start)?;
         }
@@ -1267,7 +1273,7 @@ impl Model {
             // qwen4exp's state on the CPU (PLE's, QSA's) is lent to the pass and given back after it.
             let mut hyper_state = cache.take_hyper();
             let result =
-                self.forward_gpu(g, rows, &rope4, start, cache, keep, hidden, extra_hidden, hyper_state.as_mut());
+                self.forward_gpu(g, rows, &rope4, start, cache, keep, hidden, extra_hidden, hyper_state.as_mut(), None);
             cache.put_hyper(hyper_state);
             if result.is_err() {
                 // The cache must not keep positions it has no keys and values for.

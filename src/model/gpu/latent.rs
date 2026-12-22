@@ -132,8 +132,8 @@ impl Model {
         let (cs, cs_at, ranges, bounds_at) = rope;
         let (heads, dk, dn, dr, dv, lora) = (c.n_head, ml.d_k, ml.d_nope, ml.d_rope, ml.d_v, ml.kv_lora_rank);
         let row = dr + lora;
-        let kb = Weights { matrix: k_b, gpu: k_b.on_gpu()? };
-        let vb = Weights { matrix: v_b, gpu: v_b.on_gpu()? };
+        let kb = Weights { matrix: k_b, gpu: k_b.on_gpu()?.map(HeldWeights::Once) };
+        let vb = Weights { matrix: v_b, gpu: v_b.on_gpu()?.map(HeldWeights::Once) };
         // q: per head [rotated, the unrotated part through attn_k_b].
         let mut q = gpu.scratch(n * heads * row)?;
         gpu.copy_cols(qq, dk, dn, 1, q.buffer_mut(), row, 0, dr, n * heads, false)?;

@@ -34,6 +34,13 @@ kept, with a note of the size that would fit.
 - Where the cache does not fit either, as many matrices as fit go to the GPU and only their products are computed
   there.
 
+In the first two ways a prompt longer than one call is read **block by block** on an NVIDIA GPU: every part of it goes
+through a block before any goes on to the next, so that the weights the block has in CPU memory are copied to the GPU
+once for the whole prompt rather than once for every call. The copies are kept in memory that is free when the prompt
+begins; where there is too little, the parts are made smaller, or the prompt is read in calls. The results are those of
+the same parts read in calls. Models with a pass of their own (qwen4exp, inkling2_loop, nemotron_h_moe) are read in
+calls. `TENSLIB_BY_BLOCK=0` in the environment turns it off, to compare.
+
 Between these ways, and running on the CPU alone, tenslib chooses by predicted speed (`tenslib::plan`): while the
 model loads it measures this machine's rates on the model's own matrices (about 50 to 100 ms), predicts each way's
 speed, and takes another way than the default rules' where it is predicted to be clearly faster. `Session::plan`

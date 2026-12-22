@@ -827,6 +827,8 @@ impl Model {
             #[cfg(feature = "cuda")]
             expert_cache_bytes: 0,
             #[cfg(feature = "cuda")]
+            copy_room: 0,
+            #[cfg(feature = "cuda")]
             measured_rates: None,
             precision: Precision::Exact,
             fp4_prompts: false,

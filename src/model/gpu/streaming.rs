@@ -80,18 +80,15 @@ impl Model {
         m: &kernels::Matrix,
         index: usize,
         part: &[(usize, usize)],
-    ) -> Result<kernels::cuda::OnGpu<'_>> {
+    ) -> Result<HeldWeights<'_>> {
         let n_expert = self.config.n_expert;
         let streaming = self.gpu_forward.as_deref().and_then(|g| g.streaming.as_ref()).expect("experts are streamed");
-        let key = part_key(m, index);
-        if let Some(prefetched) = streaming.take(gpu, key)? {
-            return Ok(kernels::cuda::OnGpu::Prefetched(prefetched));
-        }
-        let source = expert_part_source(m, n_expert, index, part)?;
-        let runs = source.runs()?;
-        let staged = kernels::cuda::GpuWeights::stage_runs(gpu, source.dtype, &runs, source.row_bytes, source.cols)?
-            .expect("streamed matrices have a GPU kernel");
-        Ok(kernels::cuda::OnGpu::Staged(staged))
+        let now = || {
+            let source = expert_part_source(m, n_expert, index, part)?;
+            let runs = source.runs()?;
+            Ok(kernels::cuda::GpuWeights::stage_runs(gpu, source.dtype, &runs, source.row_bytes, source.cols)?)
+        };
+        Ok(streaming.copy(gpu, part_key(m, index), &now)?.expect("streamed matrices have a GPU kernel"))
     }
 }
 
@@ -122,6 +119,17 @@ pub(super) struct Streaming {
     /// What the switch point is computed from, and the matrix the CPU's rate is measured on again.
     pub(super) switch: Switch,
     pub(super) state: std::sync::Mutex<Option<PrefetchState>>,
+    /// While a prompt is read block by block: the copies kept of the block in progress.
+    pub(super) kept: std::sync::Mutex<Option<KeptCopies>>,
+}
+
+/// The copies of a block's streamed weights that the parts of a prompt read block by block share, by key: as many as
+/// `room` bytes hold; each part copies the others for itself.
+#[derive(Debug)]
+pub(super) struct KeptCopies {
+    room: u64,
+    bytes: u64,
+    copies: Vec<(usize, Arc<kernels::cuda::Prefetched>)>,
 }
 
 /// Calls of this many tokens or more refine the switch point ([`Streaming::refine`]): prompts, not generation.
@@ -291,7 +299,15 @@ impl Streaming {
             probe: probe_by_format(streamed),
         };
         let copy_from = [switch.point(0, exact).into(), switch.point(1, fast).into()];
-        Ok(Streaming { copies, _registered: registered, ahead, copy_from, switch, state: std::sync::Mutex::new(None) })
+        Ok(Streaming {
+            copies,
+            _registered: registered,
+            ahead,
+            copy_from,
+            switch,
+            state: std::sync::Mutex::new(None),
+            kept: Default::default(),
+        })
     }
 
     /// From how many tokens of a call a streamed matrix is copied to the GPU rather than computed by the CPU,
@@ -338,6 +354,65 @@ impl Streaming {
             cpu[mode].0
         );
         Ok(())
+    }
+
+    /// From here on, keeps the copies taken, up to `room` bytes of them, for the other parts of a prompt read block by
+    /// block, giving back those kept before (the block before's). `None` keeps none.
+    pub(super) fn keep_block(&self, room: Option<u64>) {
+        *self.kept.lock().unwrap_or_else(|e| e.into_inner()) =
+            room.map(|room| KeptCopies { room, bytes: 0, copies: Vec::new() });
+    }
+
+    /// Gives back every copy kept and keeps no more in this call; whether there were any.
+    fn give_up_kept(&self) -> bool {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        kept.as_mut().is_some_and(|k| {
+            (k.room, k.bytes) = (0, 0);
+            !std::mem::take(&mut k.copies).is_empty()
+        })
+    }
+
+    /// The copy with `key`: kept by an earlier part of the prompt; or the queued one ([`Streaming::take`]); or made now
+    /// by `now`, for one that an earlier part used and did not keep, or outside a call's copies. Kept for the parts
+    /// after this one where there is room. Where the GPU has no memory for it, the kept copies go first.
+    pub(super) fn copy(
+        &self,
+        gpu: &Arc<Gpu>,
+        key: usize,
+        now: &dyn Fn() -> Result<Option<kernels::cuda::GpuWeights>>,
+    ) -> Result<Option<HeldWeights<'static>>> {
+        let found = |k: &KeptCopies| k.copies.iter().find(|(at, _)| *at == key).map(|(_, copy)| Arc::clone(copy));
+        if let Some(copy) = self.kept.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(found) {
+            return Ok(Some(HeldWeights::Kept(copy)));
+        }
+        let get = || -> Result<Option<kernels::cuda::Prefetched>> {
+            if let Some(queued) = self.take(gpu, key)? {
+                return Ok(Some(queued));
+            }
+            // A copy made now while others are queued takes memory a queued one may reuse, so it is released the same
+            // way.
+            Ok(now()?.map(|weights| kernels::cuda::Prefetched { weights, copies: Arc::clone(&self.copies) }))
+        };
+        let copy = match get() {
+            Err(Error::Mem(tensmem::MemError::OutOfMemory { .. })) if self.give_up_kept() => {
+                log::debug!(
+                    "out of GPU memory for a copy: the block's kept copies given back, each part copies its own"
+                );
+                get()?
+            }
+            other => other?,
+        };
+        let Some(copy) = copy else { return Ok(None) };
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        match kept.as_mut() {
+            Some(k) if k.bytes + copy.weights.bytes() as u64 <= k.room => {
+                k.bytes += copy.weights.bytes() as u64;
+                let copy = Arc::new(copy);
+                k.copies.push((key, Arc::clone(&copy)));
+                Ok(Some(HeldWeights::Kept(copy)))
+            }
+            _ => Ok(Some(HeldWeights::Once(kernels::cuda::OnGpu::Prefetched(copy)))),
+        }
     }
 
     /// Starts a forward call's copies: queues the first streamed matrices of `order`.
@@ -400,6 +475,7 @@ impl Streaming {
 
     /// Ends a forward call's copies: waits for those still queued, then frees them.
     pub(super) fn finish(&self) -> Result<()> {
+        self.keep_block(None);
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.copies.synchronize()?;
         drop(state);

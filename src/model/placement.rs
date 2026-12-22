@@ -170,6 +170,13 @@ impl Model {
         self.expert_cache_bytes = bytes;
     }
 
+    /// The room the caller left for the copies of streamed weights (`Gpu::set_staging_budget`), which a prompt read
+    /// block by block goes beyond while it runs, by what is free (`Model::forward_by_block`).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn set_copy_room(&mut self, bytes: u64) {
+        self.copy_room = bytes;
+    }
+
     /// How a prompt goes through the GPU pass, with `cached` tokens in the cache and `tokens` more to come: the
     /// most tokens a call takes (1024, 768, 512 or 384; else `session::PROMPT_BATCH`), and of those how many the
     /// dense feed-forwards take at a time, so that the call's working memory stays within
@@ -200,6 +207,20 @@ impl Model {
     /// take at a time within `session::PROMPT_WORKING_BYTES` (all `n`, or equal parts of at most 512, 256 or 128), or
     /// None if not even that fits. Models whose feed-forwards are not all dense take all `n` at once.
     pub(crate) fn ffn_tokens_within(&self, n: usize, context: usize) -> Option<usize> {
+        let bytes = |part: usize| self.call_bytes(n, part, context);
+        if !self.dense_feed_forwards() {
+            return (bytes(n) <= crate::session::PROMPT_WORKING_BYTES).then_some(n);
+        }
+        [n, 512, 256, 128]
+            .into_iter()
+            .filter(|&p| p <= n)
+            .map(|p| n.div_ceil(n.div_ceil(p)))
+            .find(|&p| bytes(p) <= crate::session::PROMPT_WORKING_BYTES)
+    }
+
+    /// The working memory of a call of `n` tokens whose context will hold `context`, its dense feed-forwards taking
+    /// `part` of them at a time.
+    pub(crate) fn call_bytes(&self, n: usize, part: usize, context: usize) -> usize {
         let c = &self.config;
         let widest = |f: fn(&config::LayerShape) -> usize| c.layers.iter().map(f).max().unwrap_or(0);
         let (qw, kvw, ff) = (widest(|s| s.q_width()), widest(|s| s.kv_width()), widest(|s| s.n_ff));
@@ -224,15 +245,7 @@ impl Model {
             4 * c.n_embd + 3 * qw + 2 * kvw + ssm + conv + experts + c.n_embd_per_layer + hyper + heads * context;
         // The feed-forward's two halves, its products by rows and the forms of an input the product kernels read.
         let ffn = 6 * ff;
-        let bytes = |all: usize, part: usize| fixed + 4 * (all * rest + part * ffn);
-        if !self.dense_feed_forwards() {
-            return (bytes(n, n) <= crate::session::PROMPT_WORKING_BYTES).then_some(n);
-        }
-        [n, 512, 256, 128]
-            .into_iter()
-            .filter(|&p| p <= n)
-            .map(|p| n.div_ceil(n.div_ceil(p)))
-            .find(|&p| bytes(n, p) <= crate::session::PROMPT_WORKING_BYTES)
+        fixed + 4 * (n * rest + part * ffn)
     }
 
     /// Whether a call of `n` tokens computes attention of heads of `d` values as flash attention (the fast mode
@@ -621,55 +634,63 @@ impl Model {
             all.push(&pli.model_proj.w);
         }
         for block in &self.blocks {
-            match &block.mixer {
-                Mixer::Attention { qkv, attn_out, head_gate, .. } => {
-                    match qkv {
-                        Qkv::Separate { q, k, v } => {
-                            all.push(&q.w);
-                            all.extend(k.iter().chain(v.iter()).map(|l| &l.w));
-                        }
-                        Qkv::Fused(fused) => all.push(&fused.w),
-                    }
-                    all.extend(head_gate.iter().map(|l| &l.w));
-                    all.push(&attn_out.w);
-                }
-                Mixer::Linear(la) => all.extend([&la.qkv.w, &la.gate.w, &la.beta.w, &la.alpha.w, &la.out.w]),
-                Mixer::ShortConv(sc) => all.extend([&sc.in_proj.w, &sc.out_proj.w]),
-                Mixer::Mla(m) => {
-                    all.extend(m.q_a.iter().map(|(a, _)| &a.w));
-                    all.extend([&m.q.w, &m.kv_a.w]);
-                    match &m.kv {
-                        MlaKv::Decompressed(kv_b) => all.push(&kv_b.w),
-                        MlaKv::Absorbed { k_b, v_b } => all.extend([k_b, v_b]),
-                    }
-                    all.extend(m.head_gate.iter().map(|l| &l.w));
-                    all.push(&m.attn_out.w);
-                }
-                Mixer::Kda(kda) => {
-                    all.extend([&kda.q.w, &kda.k.w, &kda.v.w, &kda.f_a.w, &kda.beta.w, &kda.g_a.w, &kda.out.w]);
-                }
-            }
-            match &block.ffn {
-                Ffn::Dense { gate, up, down } => all.extend([&gate.w, &up.w, &down.w]),
-                Ffn::Split { up, down } => all.extend([&up.w, &down.w]),
-                // A mixture's experts are streamed when the session asks (`Model::stream_rest_to`): gate and
-                // up, then down, as `model::gpu` takes them.
-                Ffn::Experts { gate, up, down, .. } => {
-                    all.extend(gate.iter().map(|l| &l.w));
-                    all.extend([&up.w, &down.w]);
-                }
-            }
-            // gemma4's experts, after the dense branch beside them.
-            if let Some(ex) = &block.experts {
-                all.extend(ex.gate.iter().map(|l| &l.w));
-                all.extend([&ex.up.w, &ex.down.w]);
-            }
-            if let Some(pl) = &block.per_layer {
-                all.extend([&pl.inp_gate.w, &pl.proj.w]);
-            }
+            all.extend(Self::block_matrices(block));
         }
         all.push(&self.output.w);
         all.retain(|m| m.streamed_to().is_some());
+        all
+    }
+
+    /// A block's matrices in the order a forward pass uses them ([`Model::streamed_in_order`]).
+    #[cfg(feature = "cuda")]
+    pub(super) fn block_matrices(block: &Block) -> Vec<&Matrix> {
+        let mut all: Vec<&Matrix> = Vec::new();
+        match &block.mixer {
+            Mixer::Attention { qkv, attn_out, head_gate, .. } => {
+                match qkv {
+                    Qkv::Separate { q, k, v } => {
+                        all.push(&q.w);
+                        all.extend(k.iter().chain(v.iter()).map(|l| &l.w));
+                    }
+                    Qkv::Fused(fused) => all.push(&fused.w),
+                }
+                all.extend(head_gate.iter().map(|l| &l.w));
+                all.push(&attn_out.w);
+            }
+            Mixer::Linear(la) => all.extend([&la.qkv.w, &la.gate.w, &la.beta.w, &la.alpha.w, &la.out.w]),
+            Mixer::ShortConv(sc) => all.extend([&sc.in_proj.w, &sc.out_proj.w]),
+            Mixer::Mla(m) => {
+                all.extend(m.q_a.iter().map(|(a, _)| &a.w));
+                all.extend([&m.q.w, &m.kv_a.w]);
+                match &m.kv {
+                    MlaKv::Decompressed(kv_b) => all.push(&kv_b.w),
+                    MlaKv::Absorbed { k_b, v_b } => all.extend([k_b, v_b]),
+                }
+                all.extend(m.head_gate.iter().map(|l| &l.w));
+                all.push(&m.attn_out.w);
+            }
+            Mixer::Kda(kda) => {
+                all.extend([&kda.q.w, &kda.k.w, &kda.v.w, &kda.f_a.w, &kda.beta.w, &kda.g_a.w, &kda.out.w]);
+            }
+        }
+        match &block.ffn {
+            Ffn::Dense { gate, up, down } => all.extend([&gate.w, &up.w, &down.w]),
+            Ffn::Split { up, down } => all.extend([&up.w, &down.w]),
+            // A mixture's experts are streamed when the session asks (`Model::stream_rest_to`): gate and
+            // up, then down, as `model::gpu` takes them.
+            Ffn::Experts { gate, up, down, .. } => {
+                all.extend(gate.iter().map(|l| &l.w));
+                all.extend([&up.w, &down.w]);
+            }
+        }
+        // gemma4's experts, after the dense branch beside them.
+        if let Some(ex) = &block.experts {
+            all.extend(ex.gate.iter().map(|l| &l.w));
+            all.extend([&ex.up.w, &ex.down.w]);
+        }
+        if let Some(pl) = &block.per_layer {
+            all.extend([&pl.inp_gate.w, &pl.proj.w]);
+        }
         all
     }
 }

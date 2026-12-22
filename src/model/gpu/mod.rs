@@ -84,6 +84,8 @@ use crate::model::config::{Architecture, RopeType};
 
 // May hold `unsafe` code (see the crate docs, "Unsafe code"): the copies of experts into a store read the model's
 // weights after the call that queued them has returned.
+#[cfg(feature = "cuda")]
+pub(super) mod by_block;
 #[allow(unsafe_code)]
 #[cfg(feature = "cuda")]
 mod expert_cache;
@@ -103,6 +105,41 @@ use inputs::*;
 use streaming::*;
 #[cfg(feature = "cuda")]
 pub(super) use streaming::{expert_slices, streaming_ahead};
+
+/// How a prompt is read block by block ([`Model::forward_by_block`]): its parts, `(first token, tokens)`, each through
+/// block 0, then each through block 1 and so on, so that a block's copied weights serve all of them. Every part's
+/// steps are those of a call of its own: the same launches on the same values.
+#[derive(Debug)]
+pub(super) struct ByBlock<'a> {
+    parts: Vec<(usize, usize)>,
+    /// For each part, the rows a window layer moves to its front first (from, count), and the token then in its row
+    /// 0 (`KvCache::window_moves`).
+    moves: Vec<(usize, usize, usize)>,
+    /// The bytes of a block's copies kept for the parts after the first.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    keep: u64,
+    /// Looked at before every block: the pass ends there with nothing when it is set.
+    stop: &'a std::sync::atomic::AtomicBool,
+}
+
+/// Weights on the GPU for a product: resident or copied for one use, or a copy that the parts of a prompt read block
+/// by block share (`Streaming::copy`).
+enum HeldWeights<'a> {
+    Once(kernels::gpu::OnGpu<'a>),
+    #[cfg(feature = "cuda")]
+    Kept(Arc<kernels::gpu::Prefetched>),
+}
+
+impl std::ops::Deref for HeldWeights<'_> {
+    type Target = kernels::gpu::GpuWeights;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            HeldWeights::Once(weights) => weights,
+            #[cfg(feature = "cuda")]
+            HeldWeights::Kept(copy) => &copy.weights,
+        }
+    }
+}
 
 #[cfg(not(feature = "cuda"))]
 impl Model {
@@ -124,7 +161,7 @@ impl Model {
         _m: &kernels::Matrix,
         _index: usize,
         _part: &[(usize, usize)],
-    ) -> Result<kernels::gpu::OnGpu<'_>> {
+    ) -> Result<HeldWeights<'_>> {
         unreachable!("nothing streams to an Apple GPU")
     }
 }
@@ -667,7 +704,7 @@ impl GpuForward {
 /// In the exact mode all three give the same bits.
 struct Weights<'a> {
     matrix: &'a kernels::Matrix,
-    gpu: Option<kernels::gpu::OnGpu<'a>>,
+    gpu: Option<HeldWeights<'a>>,
 }
 
 impl Model {
@@ -680,7 +717,10 @@ impl Model {
     /// [`Error::Mem`] if copying streamed weights in fails.
     fn weights<'a>(&'a self, l: &'a Linear, n: usize) -> Result<Weights<'a>> {
         let Some(gpu) = l.w.streamed_to() else {
-            return Ok(Weights { matrix: &l.w, gpu: Some(l.w.on_gpu()?.expect("every matrix is on the GPU")) });
+            return Ok(Weights {
+                matrix: &l.w,
+                gpu: Some(HeldWeights::Once(l.w.on_gpu()?.expect("every matrix is on the GPU"))),
+            });
         };
         // Nothing streams to an Apple GPU (the matrix stays with the CPU's products).
         #[cfg(not(feature = "cuda"))]
@@ -699,19 +739,14 @@ impl Model {
         if streaming.is_none_or(|s| n < s.copy_from(l.w.precision())) {
             return Ok(Weights { matrix: &l.w, gpu: None });
         }
-        // Copied ahead on the second stream, while a forward call's copies run; else copied now. A copy made
-        // now while they run takes memory a queued copy may reuse, so it is released the same way.
-        if let Some(s) = streaming {
-            let key = std::ptr::from_ref(&l.w) as usize;
-            if let Some(prefetched) = s.take(gpu, key)? {
-                return Ok(Weights { matrix: &l.w, gpu: Some(kernels::gpu::OnGpu::Prefetched(prefetched)) });
-            }
-            if let Some(kernels::gpu::OnGpu::Staged(weights)) = l.w.on_gpu()? {
-                let prefetched = kernels::gpu::Prefetched { weights, copies: Arc::clone(&s.copies) };
-                return Ok(Weights { matrix: &l.w, gpu: Some(kernels::gpu::OnGpu::Prefetched(prefetched)) });
-            }
-        }
-        Ok(Weights { matrix: &l.w, gpu: Some(l.w.on_gpu()?.expect("streamed matrices have a GPU kernel")) })
+        // Copied ahead on the second stream, while a forward call's copies run; else copied now.
+        let streaming = streaming.expect("checked above");
+        let now = || match l.w.on_gpu()? {
+            Some(kernels::gpu::OnGpu::Staged(weights)) => Ok(Some(weights)),
+            _ => Ok(None),
+        };
+        let copy = streaming.copy(gpu, std::ptr::from_ref(&l.w) as usize, &now)?;
+        Ok(Weights { matrix: &l.w, gpu: Some(copy.expect("streamed matrices have a GPU kernel")) })
     }
 }
 
@@ -834,6 +869,7 @@ impl Model {
         hidden: bool,
         extra_hidden: usize,
         mut hyper_state: Option<&mut crate::model::kv_cache::HyperState>,
+        by_block: Option<&ByBlock<'_>>,
     ) -> Result<(Vec<super::Logits>, Vec<super::Logits>)> {
         let c = &self.config;
         let gpu = &g.gpu;
@@ -909,7 +945,8 @@ impl Model {
         // The token embeddings, as in `forward`: the table's rows decoded on the GPU (or on the CPU for a format
         // it does not decode), then gemma's scale, the same multiplication there.
         let streams = c.hyper.as_ref().map_or(1, |hy| hy.streams);
-        let mut x_gpu = gpu.scratch(n * embd)?;
+        // Read block by block, each part's x is made on its own (below): no buffer holds the whole prompt's.
+        let mut x_gpu = gpu.scratch(if by_block.is_some() { 1 } else { n * embd })?;
         // qwen3vl: a picture row's DeepStack features, block j's n rows from j * n * n_embd (`forward`).
         let mut deepstack = None;
         match rows {
@@ -928,6 +965,7 @@ impl Model {
                 x_gpu = gpu.scratch(n * streams * embd)?;
                 gpu.upload_f32(values, x_gpu.buffer_mut(), 0)?;
             }
+            super::Rows::Tokens(_) if by_block.is_some() => {}
             super::Rows::Tokens(tokens) => gpu.decode_rows(&self.token_embd, tokens, x_gpu.buffer_mut(), 0)?,
             super::Rows::Placed { values, .. } if c.n_deepstack > 0 => {
                 let width = c.input_width();
@@ -944,17 +982,23 @@ impl Model {
             }
             super::Rows::Placed { values, .. } => gpu.upload_f32(values, x_gpu.buffer_mut(), 0)?,
         }
-        // granite's embedding scale, as `forward`.
-        if c.embedding_scale != 0.0 && !placed {
-            gpu.scale(x_gpu.buffer_mut(), 0, n * embd, c.embedding_scale)?;
-        }
-        if c.arch.is_gemma() && !placed {
-            gpu.scale(x_gpu.buffer_mut(), 0, n * embd, (embd as f32).sqrt())?;
-        }
-        // muse-glimmer's RMS norm of the token embeddings, with no weight, as `forward`.
-        if c.arch.traits().embd_norm && !placed {
-            let ones = &g.ones.iter().find(|(size, _)| *size == embd).expect("ones of the model width").1;
-            gpu.rms_norm_in_place(x_gpu.buffer_mut(), 0, ones, n, embd, c.eps)?;
+        let scale_embedded = |x: &mut crate::kernels::gpu::GpuBuffer, n: usize| -> Result<()> {
+            // granite's embedding scale, as `forward`.
+            if c.embedding_scale != 0.0 && !placed {
+                gpu.scale(x, 0, n * embd, c.embedding_scale)?;
+            }
+            if c.arch.is_gemma() && !placed {
+                gpu.scale(x, 0, n * embd, (embd as f32).sqrt())?;
+            }
+            // muse-glimmer's RMS norm of the token embeddings, with no weight, as `forward`.
+            if c.arch.traits().embd_norm && !placed {
+                let ones = &g.ones.iter().find(|(size, _)| *size == embd).expect("ones of the model width").1;
+                gpu.rms_norm_in_place(x, 0, ones, n, embd, c.eps)?;
+            }
+            Ok(())
+        };
+        if by_block.is_none() {
+            scale_embedded(x_gpu.buffer_mut(), n)?;
         }
         // qwen4exp: the residual is `streams` copies of each token's embedding (`hyper.rs`), which `x_gpu` holds from
         // here on (placed rows are the streams already).
@@ -1008,12 +1052,19 @@ impl Model {
             Some(w) => (w.base, w.layers.clone()),
             None => (0, Vec::new()),
         };
-        let ranges_swa = if window_base == 0 {
+        // A prompt read block by block: the token in row 0 when each part is run.
+        let base_of = |t: usize| match by_block {
+            Some(b) => b.moves[b.parts.partition_point(|&(first, _)| first <= t) - 1].2,
+            None => window_base,
+        };
+        let ranges_swa = if window_base == 0 && by_block.is_none() {
             ranges_swa
         } else {
             ranges_swa
                 .into_iter()
-                .map(|(lo, hi)| match (lo < hi, lo >= window_base) {
+                .enumerate()
+                .map(|(t, run)| (base_of(t), run))
+                .map(|(window_base, (lo, hi))| match (lo < hi, lo >= window_base) {
                     (false, _) => Ok((0, 0)),
                     (true, true) => Ok((lo - window_base, hi - window_base)),
                     (true, false) => Err(Error::Unsupported {
@@ -1031,6 +1082,8 @@ impl Model {
         // launch, `product_into`; a gated query, a matrix of several projections for few tokens, and a
         // mixture's routers and runs go through `by`).
         let gated_rows = if c.arch.is_qwen35() { 2 * qw } else { qw };
+        // Read block by block, the working memory is a part's: every part uses it in turn.
+        let (whole, n) = (n, by_block.map_or(n, |b| b.parts.iter().map(|p| p.1).max().unwrap_or(n)));
         // A linear-attention block's projections (qwen35): the joint qkv, z, beta and alpha.
         let (cw, di, hv) = c.ssm.map_or((0, 0, 0), |s| (s.conv_width(), s.d_inner, s.n_v_heads));
         let per_width = if per_embd.is_none() { 0 } else { c.n_layer * pl };
@@ -1040,7 +1093,7 @@ impl Model {
         // up) takes all `n` at once, so its buffers hold `n`: with 128, an exact call of 1,100 tokens of
         // Phi-4-mini (its scores counted, no flash attention) wrote past them. Sessions plan calls that fit.
         let fallback = if self.dense_feed_forwards() { n.min(128) } else { n };
-        let ffn_n = self.ffn_tokens_within(n, start + n).unwrap_or(fallback).min(n);
+        let ffn_n = self.ffn_tokens_within(n, start + whole).unwrap_or(fallback).min(n);
         let ffn_by = if self.dense_feed_forwards() { 0 } else { 2 * ff };
         let widest = [gated_rows + 2 * kvw, ffn_by, embd, cw + di + 2 * hv, 3 * c.l_cache.min(1) * embd, per_width]
             .into_iter()
@@ -1077,6 +1130,7 @@ impl Model {
         // Everything else the CPU prepares goes over in one copy: the cos/sin tables and the
         // attention bounds. A copy costs about as much whatever its size.
         let per_len = if per_embd.is_some() { n * c.n_layer } else { 0 };
+        let window_widths = c.kv_widths();
         let mut inputs: Vec<f32> = Vec::with_capacity(table.len() + table_swa.len() + 4 * n + per_len);
         inputs.extend_from_slice(&table);
         inputs.extend_from_slice(&table_swa);
@@ -1146,14 +1200,18 @@ impl Model {
                 detail: "qwen4exp's GPU pass keeps its keys and values in F16 only".into(),
             });
         }
-        let split = asked.filter(|&p| p > start && p < start + n).map(|p| p - start);
+        let split = asked.filter(|&p| p > start && p < start + whole).map(|p| p - start);
         let mut made = match split {
             Some(_) => kv.checkpoint_buffer()?,
             None => None,
         };
         let split = split.filter(|_| made.is_some());
         // A call split for a checkpoint keeps no window's states (it closes the window).
-        let snap_slot = if split.is_some() { kv.window_slot(0, usize::MAX) } else { kv.window_slot(start, n) };
+        let snap_slot = if split.is_some() || by_block.is_some() {
+            kv.window_slot(0, usize::MAX)
+        } else {
+            kv.window_slot(start, n)
+        };
         let (conv_at, matrices_at) = kv.saved_offsets();
         let kv = &mut *kv;
 
@@ -1161,734 +1219,976 @@ impl Model {
         let mut residual_to_add = false;
         // The tokens still in the pass, and how many before them have left it: all of them and none, until
         // the blocks that only the last `keep` need (`ModelConfig::last_token_from`).
-        let (all, mut n, mut skip) = (n, n, 0);
+        let (all, mut n, mut skip) = (whole, whole, 0);
+        // Each part's x, when there are several; x += o is done at the end of a part's block then, since `o` is the
+        // next part's.
+        let mut xs = Vec::new();
+        if let Some(b) = by_block {
+            for &(first, m) in &b.parts {
+                let mut x = gpu.scratch(m * embd)?;
+                gpu.decode_rows(&self.token_embd, &tokens[first..first + m], x.buffer_mut(), 0)?;
+                scale_embedded(x.buffer_mut(), m)?;
+                xs.push(x);
+            }
+        }
+        let n_parts = by_block.map_or(1, |b| b.parts.len());
         // A drafter's features (`KvCache::keep_features`), as the CPU pass keeps them: the stream as it enters each
         // block asked for, with the block before's last residual added where it is still to add, copied down. The
         // rows stay in the pass until the last of them is kept.
         let taps = cache.feature_taps().map(|(visits, _)| visits);
         let mut kept: Vec<(usize, Vec<f32>)> = Vec::new();
         for (il, (block, gb)) in self.blocks.iter().zip(&g.blocks).enumerate() {
-            if let Some(visits) = &taps
-                && visits.contains(&il)
+            // The block before's copies go, and this one's are kept for all its parts.
+            #[cfg(feature = "cuda")]
+            if by_block.is_some()
+                && let Some(s) = &g.streaming
             {
-                let mut rows = vec![0.0f32; n * embd];
-                if residual_to_add {
-                    let mut sum = gpu.scratch(n * embd)?;
-                    gpu.copy_f32(x_gpu.buffer(), 0, sum.buffer_mut(), 0, n * embd)?;
-                    gpu.add(sum.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
-                    gpu.download_f32(sum.buffer(), 0, &mut rows)?;
-                } else {
-                    gpu.download_f32(x_gpu.buffer(), 0, &mut rows)?;
-                }
-                kept.push((il, rows));
+                s.keep_block(by_block.map(|b| b.keep));
             }
-            let tapped = taps.as_ref().is_none_or(|visits| visits.iter().all(|&v| v < il));
-            if Some(il) == c.last_token_from() && n > rows_out && !c.multi_section_rope() && tapped {
-                // The last `rows_out` tokens' x, with the residual still to add, become the pass's rows: copied to
-                // the start of `h`, which then is x.
-                let last = (n - rows_out) * embd;
-                gpu.copy_f32(x_gpu.buffer(), last, h.buffer_mut(), 0, rows_out * embd)?;
-                if std::mem::take(&mut residual_to_add) {
-                    gpu.add(h.buffer_mut(), 0, o.buffer(), last, rows_out * embd)?;
-                }
-                std::mem::swap(&mut x_gpu, &mut h);
-                (skip, n) = (n - rows_out, rows_out);
+            if by_block.is_some_and(|b| b.stop.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Ok((Vec::new(), Vec::new()));
             }
-            let window = c.swa_layers[il];
-            // The block's own sizes and the cache layer it reads, as in `forward`.
-            let shape = c.layers[il];
-            let (qw, kvw, d) = (shape.q_width(), shape.kv_width(), shape.d);
-            let stores_kv = il < c.n_layer_kv;
-            let source = c.kv_layer(il);
-            // Where this block's new rows go: after the cache's, counted from the window's first row kept.
-            let store_at = if windowed.get(il).copied().unwrap_or(false) { start - window_base } else { start };
-            // The tables of this block's kind (cos and sin, the tokens' visible runs and their bounds), from
-            // the first token still in the pass.
-            let (cs_at, block_ranges, bounds_at) = if window {
-                (table.len() + skip * (table_swa.len() / all), &ranges_swa[skip..], bounds_swa_at + 2 * skip)
-            } else {
-                (skip * (table.len() / all), &ranges[skip..], bounds_at + 2 * skip)
-            };
-
-            // h = rms_norm(x) * attn_norm, after the block before's last residual where that is still to add
-            // (`residual_to_add`): the two are one launch then, as inside a block.
-            // k2-horizon's group norm (`residual_norm`) takes the residual in a launch of its own.
-            let groups = c.norm_groups;
-            // qwen4exp: PLE's block, then the mixer in place of the norm (`hyper.rs`); its inject values wait for the
-            // combine after the token mixer.
-            let mut inject_attn = None;
-            if let (Some(hw), Some(gh)) = (&self.hyper, &g.hyper) {
-                let hb = &hw.blocks[il];
-                if let Some(ple) = &hb.ple {
-                    let state = hyper_state.as_deref_mut().expect("qwen4exp's state is lent to the GPU pass");
-                    self.ple_gpu(gpu, hw, ple, x_gpu.buffer_mut(), tokens, state)?;
-                }
-                let mut inj = gpu.scratch(n * streams)?;
-                let (r, mix) = (x_gpu.buffer(), &hb.attn);
-                self.hc_mix_gpu(gpu, mix, &gh.blocks[il][0], r, 0, n, h.buffer_mut(), Some(inj.buffer_mut()))?;
-                inject_attn = Some(inj);
-            } else if std::mem::take(&mut residual_to_add) {
-                if groups > 1 {
-                    gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
-                    gpu.rms_norm_groups(x_gpu.buffer(), 0, h.buffer_mut(), 0, &gb.attn_norm, n, embd, groups, c.eps)?;
-                } else {
-                    gpu.add_rms_norm(x_gpu.buffer_mut(), o.buffer(), h.buffer_mut(), &gb.attn_norm, n, embd, c.eps)?;
-                }
-            } else {
-                gpu.rms_norm_groups(x_gpu.buffer(), 0, h.buffer_mut(), 0, &gb.attn_norm, n, embd, groups, c.eps)?;
-            }
-            let (qkv, attn_out, gated) = match &block.mixer {
-                Mixer::Attention { qkv, attn_out, gated, .. } => (qkv, attn_out, *gated),
-                Mixer::Mla(m) => {
-                    let ml = c.mla.expect("a latent-attention block has its sizes");
-                    let mut a2 = gpu.scratch(n * c.n_head * ml.d_v)?;
-                    self.latent_attention_on_gpu(
-                        gpu,
-                        m,
-                        gb,
-                        h.buffer(),
-                        &mut a2,
-                        n,
-                        il,
-                        start,
-                        kv,
-                        kq_scale,
-                        (cs.buffer(), cs_at, block_ranges, bounds_at),
-                    )?;
-                    // bailingmoe3: one sigmoid gate per head on its d_v values (`forward`).
-                    if let (Some(hg), Some(ghg)) = (&m.head_gate, &gb.head_gate) {
-                        self.linear_on_gpu(gpu, hg, ghg, h.buffer(), n, gate.buffer_mut(), 0, 0)?;
-                        gpu.head_gate(a2.buffer_mut(), gate.buffer(), n * c.n_head * ml.d_v, ml.d_v)?;
+            for part in 0..n_parts {
+                if let Some(b) = by_block {
+                    (skip, n) = b.parts[part];
+                    std::mem::swap(&mut x_gpu, &mut xs[part]);
+                    let (from, count, _) = b.moves[part];
+                    if count > 0 && windowed.get(il).copied().unwrap_or(false) {
+                        let only: Vec<bool> = (0..windowed.len()).map(|l| l == il).collect();
+                        kv.move_rows_to_front(&only, &window_widths, from, count)?;
                     }
-                    self.linear_on_gpu(gpu, &m.attn_out, &gb.attn_out, a2.buffer(), n, o.buffer_mut(), 0, 0)?;
-                    self.feed_forward_on_gpu(
-                        gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
-                    )?;
-                    residual_to_add = true;
-                    continue;
                 }
-                Mixer::Linear(la) => {
-                    // `Model::linear_attention`, step for step, into `o`.
-                    let lin = gb.linear.as_ref().expect("a linear-attention block has its tensors on the GPU");
-                    let ssm = c.ssm.expect("qwen35 has the ssm sizes");
-                    let (cw, kd, hv, di) = (ssm.conv_width(), ssm.n_k_heads * ssm.d_state, ssm.n_v_heads, ssm.d_inner);
-                    // apply_group, so linear_group: always `v * s + b`.
-                    let mut hin = FastInput::new(self, h.buffer(), 0, embd, n);
-                    for ((l, gl), (dst, width)) in [&la.qkv, &la.gate, &la.beta, &la.alpha]
-                        .into_iter()
-                        .zip(&gb.qkv)
-                        .zip([(&mut mixed, cw), (&mut z, di), (&mut beta, hv), (&mut alpha, hv)])
+                // The checkpoint's place among this part's tokens. Where it is the part's first token, the states are
+                // copied as the part before left them.
+                let split = match split {
+                    Some(at) if by_block.is_some() => {
+                        if at == skip
+                            && skip > 0
+                            && let Some((copy, _)) = made.as_mut()
+                        {
+                            for (state, to) in [(&kv.conv[il], conv_at[il]), (&kv.matrices[il], matrices_at[il])] {
+                                if c.is_recurrent(il) && state.len() >= 4 {
+                                    gpu.copy_f32(state, 0, copy, to, state.len() / 4)?;
+                                }
+                            }
+                        }
+                        (at > skip && at < skip + n).then(|| at - skip)
+                    }
+                    other => other,
+                };
+                'part: {
+                    if let Some(visits) = &taps
+                        && visits.contains(&il)
                     {
-                        let s = l.scale.as_ref().map_or(1.0, |s| s[0]);
-                        let bias = gl.bias.as_ref();
-                        let w = self.weights(l, n)?;
-                        product_into(gpu, &mut hin, &w, 0, width, dst.buffer_mut(), 0, width, bias, true, s)?;
+                        let mut rows = vec![0.0f32; n * embd];
+                        if residual_to_add {
+                            let mut sum = gpu.scratch(n * embd)?;
+                            gpu.copy_f32(x_gpu.buffer(), 0, sum.buffer_mut(), 0, n * embd)?;
+                            gpu.add(sum.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
+                            gpu.download_f32(sum.buffer(), 0, &mut rows)?;
+                        } else {
+                            gpu.download_f32(x_gpu.buffer(), 0, &mut rows)?;
+                        }
+                        kept.push((il, rows));
                     }
-                    gpu.ssm_gates(beta.buffer_mut(), alpha.buffer_mut(), &lin.dt_bias, &lin.a, hv, n * hv)?;
-                    let window = kv.window.as_mut();
-                    let (conv_snap, matrix_snap) = match (snap_slot, window) {
-                        (Some(first), Some(w)) => (Some((&mut w.conv[il], first)), Some((&mut w.matrices[il], first))),
-                        _ => (None, None),
+                    let tapped = taps.as_ref().is_none_or(|visits| visits.iter().all(|&v| v < il));
+                    if Some(il) == c.last_token_from() && n > rows_out && !c.multi_section_rope() && tapped {
+                        // The last `rows_out` tokens' x, with the residual still to add, become the pass's rows: copied to
+                        // the start of `h`, which then is x.
+                        let last = (n - rows_out) * embd;
+                        gpu.copy_f32(x_gpu.buffer(), last, h.buffer_mut(), 0, rows_out * embd)?;
+                        if std::mem::take(&mut residual_to_add) {
+                            gpu.add(h.buffer_mut(), 0, o.buffer(), last, rows_out * embd)?;
+                        }
+                        std::mem::swap(&mut x_gpu, &mut h);
+                        (skip, n) = (n - rows_out, rows_out);
+                    }
+                    let window = c.swa_layers[il];
+                    // The block's own sizes and the cache layer it reads, as in `forward`.
+                    let shape = c.layers[il];
+                    let (qw, kvw, d) = (shape.q_width(), shape.kv_width(), shape.d);
+                    let stores_kv = il < c.n_layer_kv;
+                    let source = c.kv_layer(il);
+                    // Where this block's new rows go: after the cache's, counted from the window's first row kept.
+                    let store_at = if windowed.get(il).copied().unwrap_or(false) {
+                        start + skip - base_of(skip)
+                    } else {
+                        start + skip
                     };
-                    if let (Some(at), Some((copy, _))) = (split, made.as_mut()) {
-                        gpu.conv_history_at(mixed.buffer(), &kv.conv[il], copy, conv_at[il], at - 1, cw, ssm.d_conv)?;
+                    // The tables of this block's kind (cos and sin, the tokens' visible runs and their bounds), from
+                    // the first token still in the pass.
+                    let (cs_at, block_ranges, bounds_at) = if window {
+                        (
+                            table.len() + skip * (table_swa.len() / all),
+                            &ranges_swa[skip..skip + n],
+                            bounds_swa_at + 2 * skip,
+                        )
+                    } else {
+                        (skip * (table.len() / all), &ranges[skip..skip + n], bounds_at + 2 * skip)
+                    };
+
+                    // h = rms_norm(x) * attn_norm, after the block before's last residual where that is still to add
+                    // (`residual_to_add`): the two are one launch then, as inside a block.
+                    // k2-horizon's group norm (`residual_norm`) takes the residual in a launch of its own.
+                    let groups = c.norm_groups;
+                    // qwen4exp: PLE's block, then the mixer in place of the norm (`hyper.rs`); its inject values wait for the
+                    // combine after the token mixer.
+                    let mut inject_attn = None;
+                    if let (Some(hw), Some(gh)) = (&self.hyper, &g.hyper) {
+                        let hb = &hw.blocks[il];
+                        if let Some(ple) = &hb.ple {
+                            let state = hyper_state.as_deref_mut().expect("qwen4exp's state is lent to the GPU pass");
+                            self.ple_gpu(gpu, hw, ple, x_gpu.buffer_mut(), tokens, state)?;
+                        }
+                        let mut inj = gpu.scratch(n * streams)?;
+                        let (r, mix) = (x_gpu.buffer(), &hb.attn);
+                        self.hc_mix_gpu(gpu, mix, &gh.blocks[il][0], r, 0, n, h.buffer_mut(), Some(inj.buffer_mut()))?;
+                        inject_attn = Some(inj);
+                    } else if std::mem::take(&mut residual_to_add) {
+                        if groups > 1 {
+                            gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
+                            gpu.rms_norm_groups(
+                                x_gpu.buffer(),
+                                0,
+                                h.buffer_mut(),
+                                0,
+                                &gb.attn_norm,
+                                n,
+                                embd,
+                                groups,
+                                c.eps,
+                            )?;
+                        } else {
+                            gpu.add_rms_norm(
+                                x_gpu.buffer_mut(),
+                                o.buffer(),
+                                h.buffer_mut(),
+                                &gb.attn_norm,
+                                n,
+                                embd,
+                                c.eps,
+                            )?;
+                        }
+                    } else {
+                        gpu.rms_norm_groups(
+                            x_gpu.buffer(),
+                            0,
+                            h.buffer_mut(),
+                            0,
+                            &gb.attn_norm,
+                            n,
+                            embd,
+                            groups,
+                            c.eps,
+                        )?;
                     }
-                    gpu.ssm_conv(
-                        mixed.buffer(),
-                        &mut kv.conv[il],
-                        &lin.conv,
-                        conv_out.buffer_mut(),
-                        n,
-                        cw,
-                        ssm.d_conv,
-                        true,
-                        conv_snap,
-                    )?;
-                    gpu.l2_norm_rows(conv_out.buffer_mut(), 0, n, ssm.n_k_heads, ssm.d_state, cw, c.eps)?;
-                    gpu.l2_norm_rows(conv_out.buffer_mut(), kd, n, ssm.n_k_heads, ssm.d_state, cw, c.eps)?;
+                    let (qkv, attn_out, gated) = match &block.mixer {
+                        Mixer::Attention { qkv, attn_out, gated, .. } => (qkv, attn_out, *gated),
+                        Mixer::Mla(m) => {
+                            let ml = c.mla.expect("a latent-attention block has its sizes");
+                            let mut a2 = gpu.scratch(n * c.n_head * ml.d_v)?;
+                            self.latent_attention_on_gpu(
+                                gpu,
+                                m,
+                                gb,
+                                h.buffer(),
+                                &mut a2,
+                                n,
+                                il,
+                                start + skip,
+                                kv,
+                                kq_scale,
+                                (cs.buffer(), cs_at, block_ranges, bounds_at),
+                            )?;
+                            // bailingmoe3: one sigmoid gate per head on its d_v values (`forward`).
+                            if let (Some(hg), Some(ghg)) = (&m.head_gate, &gb.head_gate) {
+                                self.linear_on_gpu(gpu, hg, ghg, h.buffer(), n, gate.buffer_mut(), 0, 0)?;
+                                gpu.head_gate(a2.buffer_mut(), gate.buffer(), n * c.n_head * ml.d_v, ml.d_v)?;
+                            }
+                            self.linear_on_gpu(gpu, &m.attn_out, &gb.attn_out, a2.buffer(), n, o.buffer_mut(), 0, 0)?;
+                            self.feed_forward_on_gpu(
+                                gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
+                            )?;
+                            residual_to_add = true;
+                            break 'part;
+                        }
+                        Mixer::Linear(la) => {
+                            // `Model::linear_attention`, step for step, into `o`.
+                            let lin = gb.linear.as_ref().expect("a linear-attention block has its tensors on the GPU");
+                            let ssm = c.ssm.expect("qwen35 has the ssm sizes");
+                            let (cw, kd, hv, di) =
+                                (ssm.conv_width(), ssm.n_k_heads * ssm.d_state, ssm.n_v_heads, ssm.d_inner);
+                            // apply_group, so linear_group: always `v * s + b`.
+                            let mut hin = FastInput::new(self, h.buffer(), 0, embd, n);
+                            for ((l, gl), (dst, width)) in [&la.qkv, &la.gate, &la.beta, &la.alpha]
+                                .into_iter()
+                                .zip(&gb.qkv)
+                                .zip([(&mut mixed, cw), (&mut z, di), (&mut beta, hv), (&mut alpha, hv)])
+                            {
+                                let s = l.scale.as_ref().map_or(1.0, |s| s[0]);
+                                let bias = gl.bias.as_ref();
+                                let w = self.weights(l, n)?;
+                                product_into(gpu, &mut hin, &w, 0, width, dst.buffer_mut(), 0, width, bias, true, s)?;
+                            }
+                            gpu.ssm_gates(beta.buffer_mut(), alpha.buffer_mut(), &lin.dt_bias, &lin.a, hv, n * hv)?;
+                            let window = kv.window.as_mut();
+                            let (conv_snap, matrix_snap) = match (snap_slot, window) {
+                                (Some(first), Some(w)) => {
+                                    (Some((&mut w.conv[il], first)), Some((&mut w.matrices[il], first)))
+                                }
+                                _ => (None, None),
+                            };
+                            if let (Some(at), Some((copy, _))) = (split, made.as_mut()) {
+                                gpu.conv_history_at(
+                                    mixed.buffer(),
+                                    &kv.conv[il],
+                                    copy,
+                                    conv_at[il],
+                                    at - 1,
+                                    cw,
+                                    ssm.d_conv,
+                                )?;
+                            }
+                            gpu.ssm_conv(
+                                mixed.buffer(),
+                                &mut kv.conv[il],
+                                &lin.conv,
+                                conv_out.buffer_mut(),
+                                n,
+                                cw,
+                                ssm.d_conv,
+                                true,
+                                conv_snap,
+                            )?;
+                            gpu.l2_norm_rows(conv_out.buffer_mut(), 0, n, ssm.n_k_heads, ssm.d_state, cw, c.eps)?;
+                            gpu.l2_norm_rows(conv_out.buffer_mut(), kd, n, ssm.n_k_heads, ssm.d_state, cw, c.eps)?;
+                            let fast = self.precision == super::Precision::Fast;
+                            let (hk, ds) = (ssm.n_k_heads, ssm.d_state);
+                            let (q, a, b) = (conv_out.buffer(), alpha.buffer(), beta.buffer());
+                            if let (Some(at), Some((copy, _))) = (split, made.as_mut()) {
+                                let state = &mut kv.matrices[il];
+                                gpu.gated_delta(
+                                    q,
+                                    a,
+                                    b,
+                                    state,
+                                    lin_out.buffer_mut(),
+                                    at,
+                                    hv,
+                                    hk,
+                                    ds,
+                                    cw,
+                                    fast,
+                                    None,
+                                    0,
+                                )?;
+                                gpu.copy_f32(state, 0, copy, matrices_at[il], hv * ds * ds)?;
+                                gpu.gated_delta(
+                                    q,
+                                    a,
+                                    b,
+                                    state,
+                                    lin_out.buffer_mut(),
+                                    n - at,
+                                    hv,
+                                    hk,
+                                    ds,
+                                    cw,
+                                    fast,
+                                    None,
+                                    at,
+                                )?;
+                            } else {
+                                let state = &mut kv.matrices[il];
+                                gpu.gated_delta(
+                                    q,
+                                    a,
+                                    b,
+                                    state,
+                                    lin_out.buffer_mut(),
+                                    n,
+                                    hv,
+                                    hk,
+                                    ds,
+                                    cw,
+                                    fast,
+                                    matrix_snap,
+                                    0,
+                                )?;
+                            }
+                            gpu.rms_norm_in_place(lin_out.buffer_mut(), 0, &lin.norm, n * hv, ssm.d_state, c.eps)?;
+                            // qwen4exp's output gate is sigmoid(z), qwen35's silu(z).
+                            if la.sigmoid_gate {
+                                gpu.sigmoid_mul(lin_out.buffer_mut(), 0, z.buffer(), 0, n * di)?;
+                            } else {
+                                gpu.silu_mul(lin_out.buffer_mut(), 0, z.buffer(), 0, n * di)?;
+                            }
+                            self.linear_on_gpu(gpu, &la.out, &gb.attn_out, lin_out.buffer(), n, o.buffer_mut(), 0, 0)?;
+                            if let Some(norm) = &gb.post_attn_norm {
+                                gpu.rms_norm_in_place(o.buffer_mut(), 0, norm, n, embd, c.eps)?;
+                            }
+                            if let Some(inj) = inject_attn.take() {
+                                let bufs = (&mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o);
+                                self.hyper_feed_forward_gpu(gpu, g, block, gb, bufs, n, il, inj)?;
+                                break 'part;
+                            }
+                            self.feed_forward_on_gpu(
+                                gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
+                            )?;
+                            residual_to_add = true;
+                            break 'part;
+                        }
+                        Mixer::Kda(kda) => {
+                            // `Model::kda_attention`, step for step, into `o`.
+                            let lin = gb.linear.as_ref().expect("a KDA block has its tensors on the GPU");
+                            let ssm = c.ssm.expect("bailingmoe3 has its KDA sizes");
+                            let (cw, hs, heads, ds) = (ssm.conv_width(), ssm.d_inner, ssm.n_v_heads, ssm.d_state);
+                            // apply_group, so linear_group: always `v * s + b`. Q, K and V side by side in `mixed` (rows
+                            // of cw); the decay projection in `kda_decay`, beta in `beta`, the output gate in `z`.
+                            let mut hin = FastInput::new(self, h.buffer(), 0, embd, n);
+                            let mut product = |l: &Linear,
+                                               gl: &GpuLinear,
+                                               dst: &mut crate::kernels::gpu::GpuBuffer,
+                                               at: usize,
+                                               rows: usize,
+                                               ld| {
+                                let s = l.scale.as_ref().map_or(1.0, |s| s[0]);
+                                let w = self.weights(l, n)?;
+                                product_into(gpu, &mut hin, &w, 0, rows, dst, at, ld, gl.bias.as_ref(), true, s)
+                            };
+                            for (i, l) in [&kda.q, &kda.k, &kda.v].into_iter().enumerate() {
+                                product(l, &gb.qkv[i], mixed.buffer_mut(), i * hs, hs, cw)?;
+                            }
+                            product(&kda.f_a, &gb.qkv[3], kda_decay.buffer_mut(), 0, hs, hs)?;
+                            product(&kda.beta, &gb.qkv[4], beta.buffer_mut(), 0, heads, heads)?;
+                            product(&kda.g_a, &gb.qkv[5], z.buffer_mut(), 0, hs, hs)?;
+                            // The decay factor of each key channel, and sigmoid(beta).
+                            let lower = c.kda_gate_lower_bound;
+                            gpu.kda_gates(
+                                kda_decay.buffer_mut(),
+                                beta.buffer_mut(),
+                                &lin.dt_bias,
+                                &lin.a,
+                                heads,
+                                ds,
+                                lower,
+                                n * hs,
+                                n * heads,
+                            )?;
+                            let window = kv.window.as_mut();
+                            let (conv_snap, matrix_snap) = match (snap_slot, window) {
+                                (Some(first), Some(w)) => {
+                                    (Some((&mut w.conv[il], first)), Some((&mut w.matrices[il], first)))
+                                }
+                                _ => (None, None),
+                            };
+                            if let (Some(at), Some((copy, _))) = (split, made.as_mut()) {
+                                gpu.conv_history_at(
+                                    mixed.buffer(),
+                                    &kv.conv[il],
+                                    copy,
+                                    conv_at[il],
+                                    at - 1,
+                                    cw,
+                                    ssm.d_conv,
+                                )?;
+                            }
+                            gpu.ssm_conv(
+                                mixed.buffer(),
+                                &mut kv.conv[il],
+                                &lin.conv,
+                                conv_out.buffer_mut(),
+                                n,
+                                cw,
+                                ssm.d_conv,
+                                true,
+                                conv_snap,
+                            )?;
+                            gpu.l2_norm_rows(conv_out.buffer_mut(), 0, n, heads, ds, cw, c.eps)?;
+                            gpu.l2_norm_rows(conv_out.buffer_mut(), hs, n, heads, ds, cw, c.eps)?;
+                            let (q, d, b) = (conv_out.buffer(), kda_decay.buffer(), beta.buffer());
+                            if let (Some(at), Some((copy, _))) = (split, made.as_mut()) {
+                                let state = &mut kv.matrices[il];
+                                gpu.gated_delta_kda(q, d, b, state, lin_out.buffer_mut(), at, heads, ds, cw, None, 0)?;
+                                gpu.copy_f32(state, 0, copy, matrices_at[il], heads * ds * ds)?;
+                                gpu.gated_delta_kda(
+                                    q,
+                                    d,
+                                    b,
+                                    state,
+                                    lin_out.buffer_mut(),
+                                    n - at,
+                                    heads,
+                                    ds,
+                                    cw,
+                                    None,
+                                    at,
+                                )?;
+                            } else {
+                                let state = &mut kv.matrices[il];
+                                gpu.gated_delta_kda(
+                                    q,
+                                    d,
+                                    b,
+                                    state,
+                                    lin_out.buffer_mut(),
+                                    n,
+                                    heads,
+                                    ds,
+                                    cw,
+                                    matrix_snap,
+                                    0,
+                                )?;
+                            }
+                            gpu.rms_norm_in_place(lin_out.buffer_mut(), 0, &lin.norm, n * heads, ds, c.eps)?;
+                            gpu.sigmoid_mul(lin_out.buffer_mut(), 0, z.buffer(), 0, n * hs)?;
+                            self.linear_on_gpu(gpu, &kda.out, &gb.attn_out, lin_out.buffer(), n, o.buffer_mut(), 0, 0)?;
+                            self.feed_forward_on_gpu(
+                                gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
+                            )?;
+                            residual_to_add = true;
+                            break 'part;
+                        }
+                        Mixer::ShortConv(sc) => {
+                            // `Model::short_conv`, step for step, into `o`.
+                            let kernels_gpu =
+                                gb.short_conv.as_ref().expect("a convolution block has its kernels on the GPU");
+                            // Linear::apply, so linear_rows: `v * s + b` only with a scale or a bias.
+                            let affine = sc.in_proj.scale.is_some() || sc.in_proj.bias.is_some();
+                            let s = sc.in_proj.scale.as_ref().map_or(1.0, |s| s[0]);
+                            let bias = gb.qkv[0].bias.as_ref();
+                            let (w, mut hin) =
+                                (&self.weights(&sc.in_proj, n)?, FastInput::new(self, h.buffer(), 0, embd, n));
+                            // One token: the three parts in one launch that lays each out (no `finish`, which took 3
+                            // launches a block).
+                            let parts = vec![
+                                (w, 0, embd, sc_b.buffer_mut(), bias, affine, s),
+                                (w, embd, embd, sc_c.buffer_mut(), bias, affine, s),
+                                (w, 2 * embd, embd, sc_x.buffer_mut(), bias, affine, s),
+                            ];
+                            let merged = products_one_merged(gpu, &mut hin, parts)?;
+                            let whole = !merged && !hin.lays_out(gpu, w);
+                            if whole {
+                                self.products_parts(
+                                    gpu,
+                                    &[(w, 0, 3 * embd)],
+                                    h.buffer(),
+                                    0,
+                                    n * embd,
+                                    n,
+                                    by.buffer_mut(),
+                                )?;
+                            }
+                            for (part, dst) in
+                                [&mut sc_b, &mut sc_c, &mut sc_x].into_iter().enumerate().filter(|_| !merged)
+                            {
+                                let (to, first) = (dst.buffer_mut(), part * embd);
+                                if whole {
+                                    gpu.finish(by.buffer(), 0, to, 0, bias, n, embd, first, embd, affine, s)?;
+                                } else {
+                                    product_into(gpu, &mut hin, w, first, embd, to, 0, embd, bias, affine, s)?;
+                                }
+                            }
+                            // b * xs, the convolution with no activation, then c * y.
+                            gpu.mul(sc_b.buffer_mut(), 0, sc_x.buffer(), 0, n * embd)?;
+                            let conv_snap = match (snap_slot, kv.window.as_mut()) {
+                                (Some(first), Some(w)) => Some((&mut w.conv[il], first)),
+                                _ => None,
+                            };
+                            if let (Some(at), Some((copy, _))) = (split, made.as_mut()) {
+                                gpu.conv_history_at(
+                                    sc_b.buffer(),
+                                    &kv.conv[il],
+                                    copy,
+                                    conv_at[il],
+                                    at - 1,
+                                    embd,
+                                    c.l_cache,
+                                )?;
+                            }
+                            gpu.ssm_conv(
+                                sc_b.buffer(),
+                                &mut kv.conv[il],
+                                kernels_gpu,
+                                sc_y.buffer_mut(),
+                                n,
+                                embd,
+                                c.l_cache,
+                                false,
+                                conv_snap,
+                            )?;
+                            gpu.mul(sc_y.buffer_mut(), 0, sc_c.buffer(), 0, n * embd)?;
+                            self.linear_on_gpu(
+                                gpu,
+                                &sc.out_proj,
+                                &gb.attn_out,
+                                sc_y.buffer(),
+                                n,
+                                o.buffer_mut(),
+                                0,
+                                0,
+                            )?;
+                            // lfm3's post-norm after either mixer, as `forward`.
+                            if let Some(norm) = &gb.post_attn_norm {
+                                gpu.rms_norm_in_place(o.buffer_mut(), 0, norm, n, embd, c.eps)?;
+                            }
+                            self.feed_forward_on_gpu(
+                                gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
+                            )?;
+                            residual_to_add = true;
+                            break 'part;
+                        }
+                    };
+                    // Q, K and V. qwen35's query rows hold, per head, d query values and then d gate values: `finish`
+                    // then lays out the two halves of each head separately.
+                    let q_rows = if gated { 2 * qw } else { qw };
+                    // Without a gated query, each product writes its results where they belong, affine step included.
+                    // With one, the products go to `by`: where the query rows start there, the first row of them, and
+                    // how to lay them out.
+                    let mut q_done = false;
+                    let (q_src_at, q_first, q_affine, q_scale_value, q_bias) = match qkv {
+                        // `linear_group`: always `v * s + b`.
+                        Qkv::Separate { q: lq, k: lk, v: lv } if !gated => {
+                            let sc = |l: &Linear| l.scale.as_ref().map_or(1.0, |s| s[0]);
+                            let mut hin = FastInput::new(self, h.buffer(), 0, embd, n);
+                            let bq = gb.qkv[0].bias.as_ref();
+                            // One token: Q, K and V in one launch where they can share it.
+                            let merged = match (lk, lv) {
+                                (Some(lk), Some(lv)) if n == 1 => {
+                                    let (wq, wk, wv) =
+                                        (self.weights(lq, n)?, self.weights(lk, n)?, self.weights(lv, n)?);
+                                    let (bk, bv) = (gb.qkv[1].bias.as_ref(), gb.qkv[2].bias.as_ref());
+                                    let parts = vec![
+                                        (&wq, 0, qw, q.buffer_mut(), bq, true, sc(lq)),
+                                        (&wk, 0, kvw, k.buffer_mut(), bk, true, sc(lk)),
+                                        (&wv, 0, kvw, v.buffer_mut(), bv, true, sc(lv)),
+                                    ];
+                                    products_one_merged(gpu, &mut hin, parts)?
+                                }
+                                _ => false,
+                            };
+                            if !merged {
+                                product_into(
+                                    gpu,
+                                    &mut hin,
+                                    &self.weights(lq, n)?,
+                                    0,
+                                    qw,
+                                    q.buffer_mut(),
+                                    0,
+                                    qw,
+                                    bq,
+                                    true,
+                                    sc(lq),
+                                )?;
+                                if let Some(lk) = lk {
+                                    let bk = gb.qkv[1].bias.as_ref();
+                                    let w = self.weights(lk, n)?;
+                                    product_into(gpu, &mut hin, &w, 0, kvw, k.buffer_mut(), 0, kvw, bk, true, sc(lk))?;
+                                    match lv {
+                                        Some(lv) => {
+                                            let (bv, to) = (gb.qkv[2].bias.as_ref(), v.buffer_mut());
+                                            let w = self.weights(lv, n)?;
+                                            product_into(gpu, &mut hin, &w, 0, kvw, to, 0, kvw, bv, true, sc(lv))?
+                                        }
+                                        // gemma4 without attn_v: V is K's projection. One token computes it again; for
+                                        // many, `finish` of one "token" of n * kvw outputs is a copy.
+                                        None if n == 1 => {
+                                            let to = v.buffer_mut();
+                                            let w = self.weights(lk, n)?;
+                                            product_into(gpu, &mut hin, &w, 0, kvw, to, 0, kvw, bk, true, sc(lk))?
+                                        }
+                                        None => gpu.finish(
+                                            k.buffer(),
+                                            0,
+                                            v.buffer_mut(),
+                                            0,
+                                            None,
+                                            1,
+                                            n * kvw,
+                                            0,
+                                            n * kvw,
+                                            false,
+                                            1.0,
+                                        )?,
+                                    }
+                                }
+                            }
+                            q_done = true;
+                            (0, 0, true, 1.0, None)
+                        }
+                        Qkv::Separate { q: lq, k: lk, v: lv } => {
+                            // Q, and K and V when the block has them (`forward`'s three cases).
+                            // The views must live until the launch: streamed weights are copied in for it.
+                            let mut held = vec![(self.weights(lq, n)?, q_rows)];
+                            for l in lk.iter().chain(lv.iter()) {
+                                held.push((self.weights(l, n)?, kvw));
+                            }
+                            let parts: Vec<_> = held.iter().map(|(w, rows)| (w, 0, *rows)).collect();
+                            self.products_parts(gpu, &parts, h.buffer(), 0, n * embd, n, by.buffer_mut())?;
+                            // linear_group: always `v * s + b`.
+                            let finish =
+                                |gpu: &Gpu,
+                                 l: &Linear,
+                                 gl: &GpuLinear,
+                                 at: usize,
+                                 dst: &mut crate::kernels::gpu::GpuBuffer| {
+                                    let s = l.scale.as_ref().map_or(1.0, |s| s[0]);
+                                    gpu.finish(by.buffer(), at, dst, 0, gl.bias.as_ref(), n, kvw, 0, kvw, true, s)
+                                };
+                            if let Some(lk) = lk {
+                                finish(gpu, lk, &gb.qkv[1], q_rows * n, k.buffer_mut())?;
+                                match lv {
+                                    Some(lv) => finish(gpu, lv, &gb.qkv[2], (q_rows + kvw) * n, v.buffer_mut())?,
+                                    // gemma4 without attn_v: V is K's projection, laid out a second time.
+                                    None => finish(gpu, lk, &gb.qkv[1], q_rows * n, v.buffer_mut())?,
+                                }
+                            }
+                            (0, 0, true, lq.scale.as_ref().map_or(1.0, |s| s[0]), gb.qkv[0].bias.as_ref())
+                        }
+                        Qkv::Fused(fused) => {
+                            let held = self.weights(fused, n)?;
+                            let w = &held;
+                            // linear_rows: `v * s + b` only with a scale or a bias.
+                            let affine = fused.scale.is_some() || fused.bias.is_some();
+                            let s = fused.scale.as_ref().map_or(1.0, |s| s[0]);
+                            let bias = gb.qkv[0].bias.as_ref();
+                            let mut hin = FastInput::new(self, h.buffer(), 0, embd, n);
+                            // One token: Q, K and V, rows of the one matrix, in one launch that lays each out (no
+                            // `finish`), where they can share it.
+                            let merged = !gated && n == 1 && {
+                                let parts = vec![
+                                    (w, 0, qw, q.buffer_mut(), bias, affine, s),
+                                    (w, qw, kvw, k.buffer_mut(), bias, affine, s),
+                                    (w, qw + kvw, kvw, v.buffer_mut(), bias, affine, s),
+                                ];
+                                products_one_merged(gpu, &mut hin, parts)?
+                            };
+                            if merged {
+                                q_done = true;
+                            } else if gated || !hin.lays_out(gpu, w) {
+                                let rows = q_rows + 2 * kvw;
+                                self.products_parts(gpu, &[(w, 0, rows)], h.buffer(), 0, n * embd, n, by.buffer_mut())?;
+                                gpu.finish(by.buffer(), 0, k.buffer_mut(), 0, bias, n, kvw, q_rows, kvw, affine, s)?;
+                                gpu.finish(
+                                    by.buffer(),
+                                    0,
+                                    v.buffer_mut(),
+                                    0,
+                                    bias,
+                                    n,
+                                    kvw,
+                                    q_rows + kvw,
+                                    kvw,
+                                    affine,
+                                    s,
+                                )?;
+                            } else {
+                                product_into(gpu, &mut hin, w, 0, qw, q.buffer_mut(), 0, qw, bias, affine, s)?;
+                                product_into(gpu, &mut hin, w, qw, kvw, k.buffer_mut(), 0, kvw, bias, affine, s)?;
+                                product_into(gpu, &mut hin, w, qw + kvw, kvw, v.buffer_mut(), 0, kvw, bias, affine, s)?;
+                                q_done = true;
+                            }
+                            (0, 0, affine, s, bias)
+                        }
+                    };
+                    if gated {
+                        for head in 0..c.n_head {
+                            let first = q_first + 2 * d * head;
+                            gpu.finish(
+                                by.buffer(),
+                                q_src_at,
+                                q.buffer_mut(),
+                                head * d,
+                                q_bias,
+                                n,
+                                d,
+                                first,
+                                qw,
+                                q_affine,
+                                q_scale_value,
+                            )?;
+                            gpu.finish(
+                                by.buffer(),
+                                q_src_at,
+                                gate.buffer_mut(),
+                                head * d,
+                                q_bias,
+                                n,
+                                d,
+                                first + d,
+                                qw,
+                                q_affine,
+                                q_scale_value,
+                            )?;
+                        }
+                    } else if !q_done {
+                        gpu.finish(
+                            by.buffer(),
+                            q_src_at,
+                            q.buffer_mut(),
+                            0,
+                            q_bias,
+                            n,
+                            qw,
+                            q_first,
+                            qw,
+                            q_affine,
+                            q_scale_value,
+                        )?;
+                    }
+                    // gemma4: V divided by its RMS per head, with no weight. Then the query's and the keys' norms; all of
+                    // them in one launch (`Gpu::rms_norm_parts`).
+                    // UPSTREAM llama.cpp f6d944f6d5d3 src/models/gemma4.cpp llama_model_gemma4::graph::graph
+                    let mut norms: Vec<(&mut crate::kernels::gpu::GpuBuffer, usize, &GpuVec)> = Vec::new();
+                    if gemma4 && stores_kv {
+                        let ones = &g.ones.iter().find(|(size, _)| *size == d).expect("ones for every head size").1;
+                        norms.push((v.buffer_mut(), n * shape.n_head_kv, ones));
+                    }
+                    // hunyuan-dense's come after RoPE (below).
+                    let norm_after_rope = c.arch.traits().qk_norm_after_rope;
+                    if !norm_after_rope {
+                        if let Some(qn) = &gb.q_norm {
+                            norms.push((q.buffer_mut(), n * shape.n_head, qn));
+                        }
+                        if let Some(kn) = &gb.k_norm {
+                            norms.push((k.buffer_mut(), n * shape.n_head_kv, kn));
+                        }
+                    }
+                    if !norms.is_empty() {
+                        gpu.rms_norm_parts(&mut norms, d, c.eps)?;
+                    }
+                    // A quantised cache: Q and K rotated after RoPE, V before it is stored, by a Hadamard transform of each
+                    // head's chunks; the output rotated back below. Stored as blocks of 32, read back as F16 for the
+                    // attention.
+                    // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-graph.cpp llm_graph_context::build_attn
+                    // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-kv-cache.cpp llama_kv_cache::llama_kv_cache: when it rotates
+                    let (kt, vt) = kv.types;
+                    let (rot_k, rot_v) = (kt.rotation(d, true), vt.rotation(d, false));
+                    // Where K and V are both quantised and rotated, the rotations and the stores are one launch (the same
+                    // bits; `TENSLIB_ONE_STORE=0` keeps them apart).
+                    let together = stores_kv && rot_k > 0 && rot_v > 0 && rot_v <= rot_k && one_store();
+                    // And where that launch's chunks are whole heads, RoPE and the query's scale are in it too
+                    // (`KvRope`: the same bits; `TENSLIB_ROPE_IN_STORE=0` keeps them apart), unless norms come between.
+                    let rope_in_store = together
+                        && c.rope_layers[il]
+                        && !norm_after_rope
+                        && rot_k == d
+                        && shape.n_rot.is_multiple_of(2)
+                        && shape.n_rot <= d
+                        && rope_in_store();
+                    // smollm3's every fourth block does not rotate, as in `forward`.
+                    // UPSTREAM llama.cpp f6d944f6d5d3 src/models/smollm3.cpp llama_model_smollm3::load_arch_hparams
+                    if c.rope_layers[il] && !rope_in_store {
+                        if stores_kv {
+                            let (hq, hk, rot) = (shape.n_head, shape.n_head_kv, shape.n_rot);
+                            gpu.rope_qk(q.buffer_mut(), k.buffer_mut(), cs.buffer(), cs_at, n, hq, hk, d, rot, neox)?;
+                        } else {
+                            gpu.rope(q.buffer_mut(), 0, cs.buffer(), cs_at, n, shape.n_head, d, shape.n_rot, neox)?;
+                        }
+                    }
+                    // hunyuan-dense normalises K and Q after RoPE, not before, as in `forward`.
+                    // UPSTREAM llama.cpp f6d944f6d5d3 src/models/hunyuan-vl.cpp llama_model_hunyuan_vl::graph::graph
+                    if norm_after_rope {
+                        let mut norms: Vec<(&mut crate::kernels::gpu::GpuBuffer, usize, &GpuVec)> = Vec::new();
+                        if let Some(kn) = &gb.k_norm {
+                            norms.push((k.buffer_mut(), n * shape.n_head_kv, kn));
+                        }
+                        if let Some(qn) = &gb.q_norm {
+                            norms.push((q.buffer_mut(), n * shape.n_head, qn));
+                        }
+                        if !norms.is_empty() {
+                            gpu.rms_norm_parts(&mut norms, d, c.eps)?;
+                        }
+                    }
+                    if let (Some(s), false) = (q_scale, rope_in_store) {
+                        gpu.scale(q.buffer_mut(), 0, n * qw, s)?;
+                    }
+                    if together {
+                        let kvs = &mut *kv;
+                        let stores = (&mut kvs.k[il], &mut kvs.v[il]);
+                        let (widths, rotations) = ((qw, kvw), (rot_k, rot_v));
+                        let rope = rope_in_store.then_some(crate::kernels::gpu::steps::KvRope {
+                            cs: cs.buffer(),
+                            cs_at,
+                            n_rot: shape.n_rot,
+                            neox,
+                            q_scale,
+                        });
+                        gpu.kv_rotate_store(
+                            q.buffer_mut(),
+                            k.buffer(),
+                            v.buffer(),
+                            stores,
+                            store_at,
+                            n,
+                            widths,
+                            rotations,
+                            (kt, vt),
+                            rope,
+                        )?;
+                    }
+                    if rot_k > 0 && !together {
+                        gpu.fwht(q.buffer_mut(), 0, n * qw, rot_k)?;
+                        if stores_kv {
+                            gpu.fwht(k.buffer_mut(), 0, n * kvw, rot_k)?;
+                        }
+                    }
+                    if rot_v > 0 && stores_kv && !together {
+                        gpu.fwht(v.buffer_mut(), 0, n * kvw, rot_v)?;
+                    }
+                    if stores_kv && !together {
+                        let kvs = &mut *kv;
+                        let (kd, vd) = (&mut kvs.k[il], &mut kvs.v[il]);
+                        if kt.is_quantised() || vt.is_quantised() {
+                            for (x, dst, ty) in [(k.buffer(), kd, kt), (v.buffer(), vd, vt)] {
+                                if ty.is_quantised() {
+                                    gpu.kv_store_quant(x, dst, store_at, n, kvw, ty)?;
+                                } else {
+                                    gpu.kv_store(x, 0, dst, store_at * kvw, n * kvw)?;
+                                }
+                            }
+                        } else {
+                            gpu.kv_store2(k.buffer(), v.buffer(), kd, vd, store_at * kvw, n * kvw)?;
+                        }
+                    }
+                    let source_kvw = c.kv_source_shape(il).kv_width();
+                    let cached = block_ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
+                    // The least start of the tokens' runs: no attention kernel reads a row before it, so only the rows from it
+                    // on are converted (a sliding window's layer converts its window, not the whole cache).
+                    let first = block_ranges.iter().filter(|&&(lo, hi)| lo < hi).map(|&(lo, _)| lo).min().unwrap_or(0);
+                    // The fast mode's decode kernels read a quantised cache directly where K and V share a type; elsewhere (a
+                    // prompt, mixed types) its rows are made F16 first.
                     let fast = self.precision == super::Precision::Fast;
-                    let (hk, ds) = (ssm.n_k_heads, ssm.d_state);
-                    let (q, a, b) = (conv_out.buffer(), alpha.buffer(), beta.buffer());
-                    if let (Some(at), Some((copy, _))) = (split, made.as_mut()) {
-                        let state = &mut kv.matrices[il];
-                        gpu.gated_delta(q, a, b, state, lin_out.buffer_mut(), at, hv, hk, ds, cw, fast, None, 0)?;
-                        gpu.copy_f32(state, 0, copy, matrices_at[il], hv * ds * ds)?;
-                        gpu.gated_delta(q, a, b, state, lin_out.buffer_mut(), n - at, hv, hk, ds, cw, fast, None, at)?;
+                    let group = shape.n_head / c.kv_source_shape(il).n_head_kv.max(1);
+                    let direct = kt.is_quantised() && kt == vt && Gpu::reads_quantised(fast, n, d, group);
+                    let k_half = if kt.is_quantised() && !direct {
+                        Some(gpu.kv_dequant_half(&kv.k[source], first, cached, source_kvw, kt)?)
                     } else {
-                        let state = &mut kv.matrices[il];
-                        gpu.gated_delta(q, a, b, state, lin_out.buffer_mut(), n, hv, hk, ds, cw, fast, matrix_snap, 0)?;
-                    }
-                    gpu.rms_norm_in_place(lin_out.buffer_mut(), 0, &lin.norm, n * hv, ssm.d_state, c.eps)?;
-                    // qwen4exp's output gate is sigmoid(z), qwen35's silu(z).
-                    if la.sigmoid_gate {
-                        gpu.sigmoid_mul(lin_out.buffer_mut(), 0, z.buffer(), 0, n * di)?;
+                        None
+                    };
+                    let v_half = if vt.is_quantised() && !direct {
+                        Some(gpu.kv_dequant_half(&kv.v[source], first, cached, source_kvw, vt)?)
                     } else {
-                        gpu.silu_mul(lin_out.buffer_mut(), 0, z.buffer(), 0, n * di)?;
+                        None
+                    };
+                    // qwen4exp's QSA: the indexer's choice and the attention over the chosen rows, on the CPU (`hyper.rs`).
+                    let qsa = self.hyper.as_ref().and_then(|hw| hw.blocks[il].indexer.as_ref());
+                    let done = match qsa {
+                        Some(indexer) => {
+                            let state = hyper_state.as_deref_mut().expect("qwen4exp's state is lent to the GPU pass");
+                            let caches = (&kv.k[source], &kv.v[source]);
+                            let (hb, qb, sizes) = (h.buffer(), q.buffer(), (il, n, cached));
+                            let a = a.buffer_mut();
+                            self.qsa_attention_gpu(
+                                gpu, indexer, hb, qb, caches, a, sizes, rope4, &cpos, state, kq_scale,
+                            )?
+                        }
+                        None => false,
+                    };
+                    if !done {
+                        gpu.attention(
+                            q.buffer(),
+                            0,
+                            k_half.as_ref().map_or(&kv.k[source], |b| b.buffer()),
+                            v_half.as_ref().map_or(&kv.v[source], |b| b.buffer()),
+                            block_ranges,
+                            cs.buffer(),
+                            bounds_at,
+                            a.buffer_mut(),
+                            0,
+                            shape.n_head,
+                            c.kv_source_shape(il).n_head_kv,
+                            d,
+                            kq_scale,
+                            self.precision == super::Precision::Fast,
+                            gb.sinks.as_ref(),
+                            if direct { kt } else { Default::default() },
+                        )?;
                     }
-                    self.linear_on_gpu(gpu, &la.out, &gb.attn_out, lin_out.buffer(), n, o.buffer_mut(), 0, 0)?;
+                    if rot_v > 0 {
+                        gpu.fwht(a.buffer_mut(), 0, n * qw, rot_v)?;
+                    }
+                    if gated {
+                        gpu.sigmoid_mul(a.buffer_mut(), 0, gate.buffer(), 0, n * qw)?;
+                    }
+                    // spark2_5: one sigmoid gate per head, from the block's normed input `h` (`forward`); muse-glimmer: one
+                    // for each value of the output.
+                    if let (Mixer::Attention { head_gate: Some(hg), .. }, Some(ghg)) = (&block.mixer, &gb.head_gate) {
+                        self.linear_on_gpu(gpu, hg, ghg, h.buffer(), n, gate.buffer_mut(), 0, 0)?;
+                        if c.arch.traits().head_gate == crate::model::traits::HeadGate::Full {
+                            gpu.sigmoid_mul(a.buffer_mut(), 0, gate.buffer(), 0, n * qw)?;
+                        } else {
+                            gpu.head_gate(a.buffer_mut(), gate.buffer(), n * qw, d)?;
+                        }
+                    }
+                    self.linear_on_gpu(gpu, attn_out, &gb.attn_out, a.buffer(), n, o.buffer_mut(), 0, 0)?;
                     if let Some(norm) = &gb.post_attn_norm {
-                        gpu.rms_norm_in_place(o.buffer_mut(), 0, norm, n, embd, c.eps)?;
+                        // muse-glimmer's post-norms have an epsilon of their own, as `forward`.
+                        let eps = c.arch.traits().post_norm_eps.unwrap_or(c.eps);
+                        gpu.rms_norm_in_place(o.buffer_mut(), 0, norm, n, embd, eps)?;
+                    }
+                    // granite's residual scale on the attention output, then (below) on the feed-forward's, as `forward`.
+                    if c.residual_scale != 0.0 {
+                        gpu.scale(o.buffer_mut(), 0, n * embd, c.residual_scale)?;
                     }
                     if let Some(inj) = inject_attn.take() {
                         let bufs = (&mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o);
                         self.hyper_feed_forward_gpu(gpu, g, block, gb, bufs, n, il, inj)?;
-                        continue;
+                        break 'part;
                     }
                     self.feed_forward_on_gpu(
                         gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
                     )?;
-                    residual_to_add = true;
-                    continue;
-                }
-                Mixer::Kda(kda) => {
-                    // `Model::kda_attention`, step for step, into `o`.
-                    let lin = gb.linear.as_ref().expect("a KDA block has its tensors on the GPU");
-                    let ssm = c.ssm.expect("bailingmoe3 has its KDA sizes");
-                    let (cw, hs, heads, ds) = (ssm.conv_width(), ssm.d_inner, ssm.n_v_heads, ssm.d_state);
-                    // apply_group, so linear_group: always `v * s + b`. Q, K and V side by side in `mixed` (rows
-                    // of cw); the decay projection in `kda_decay`, beta in `beta`, the output gate in `z`.
-                    let mut hin = FastInput::new(self, h.buffer(), 0, embd, n);
-                    let mut product = |l: &Linear,
-                                       gl: &GpuLinear,
-                                       dst: &mut crate::kernels::gpu::GpuBuffer,
-                                       at: usize,
-                                       rows: usize,
-                                       ld| {
-                        let s = l.scale.as_ref().map_or(1.0, |s| s[0]);
-                        let w = self.weights(l, n)?;
-                        product_into(gpu, &mut hin, &w, 0, rows, dst, at, ld, gl.bias.as_ref(), true, s)
-                    };
-                    for (i, l) in [&kda.q, &kda.k, &kda.v].into_iter().enumerate() {
-                        product(l, &gb.qkv[i], mixed.buffer_mut(), i * hs, hs, cw)?;
+                    if c.residual_scale != 0.0 {
+                        gpu.scale(o.buffer_mut(), 0, n * embd, c.residual_scale)?;
                     }
-                    product(&kda.f_a, &gb.qkv[3], kda_decay.buffer_mut(), 0, hs, hs)?;
-                    product(&kda.beta, &gb.qkv[4], beta.buffer_mut(), 0, heads, heads)?;
-                    product(&kda.g_a, &gb.qkv[5], z.buffer_mut(), 0, hs, hs)?;
-                    // The decay factor of each key channel, and sigmoid(beta).
-                    let lower = c.kda_gate_lower_bound;
-                    gpu.kda_gates(
-                        kda_decay.buffer_mut(),
-                        beta.buffer_mut(),
-                        &lin.dt_bias,
-                        &lin.a,
-                        heads,
-                        ds,
-                        lower,
-                        n * hs,
-                        n * heads,
-                    )?;
-                    let window = kv.window.as_mut();
-                    let (conv_snap, matrix_snap) = match (snap_slot, window) {
-                        (Some(first), Some(w)) => (Some((&mut w.conv[il], first)), Some((&mut w.matrices[il], first))),
-                        _ => (None, None),
-                    };
-                    if let (Some(at), Some((copy, _))) = (split, made.as_mut()) {
-                        gpu.conv_history_at(mixed.buffer(), &kv.conv[il], copy, conv_at[il], at - 1, cw, ssm.d_conv)?;
-                    }
-                    gpu.ssm_conv(
-                        mixed.buffer(),
-                        &mut kv.conv[il],
-                        &lin.conv,
-                        conv_out.buffer_mut(),
-                        n,
-                        cw,
-                        ssm.d_conv,
-                        true,
-                        conv_snap,
-                    )?;
-                    gpu.l2_norm_rows(conv_out.buffer_mut(), 0, n, heads, ds, cw, c.eps)?;
-                    gpu.l2_norm_rows(conv_out.buffer_mut(), hs, n, heads, ds, cw, c.eps)?;
-                    let (q, d, b) = (conv_out.buffer(), kda_decay.buffer(), beta.buffer());
-                    if let (Some(at), Some((copy, _))) = (split, made.as_mut()) {
-                        let state = &mut kv.matrices[il];
-                        gpu.gated_delta_kda(q, d, b, state, lin_out.buffer_mut(), at, heads, ds, cw, None, 0)?;
-                        gpu.copy_f32(state, 0, copy, matrices_at[il], heads * ds * ds)?;
-                        gpu.gated_delta_kda(q, d, b, state, lin_out.buffer_mut(), n - at, heads, ds, cw, None, at)?;
+                    // The block's second residual, x += o, which `feed_forward_on_gpu` leaves to add: at once where
+                    // the block has more steps on x, and otherwise with the next block's norm.
+                    let adds_features = deepstack.is_some() && il < c.n_deepstack;
+                    if block.per_layer.is_some() || block.out_scale.is_some() || adds_features {
+                        gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
                     } else {
-                        let state = &mut kv.matrices[il];
-                        gpu.gated_delta_kda(q, d, b, state, lin_out.buffer_mut(), n, heads, ds, cw, matrix_snap, 0)?;
+                        residual_to_add = true;
                     }
-                    gpu.rms_norm_in_place(lin_out.buffer_mut(), 0, &lin.norm, n * heads, ds, c.eps)?;
-                    gpu.sigmoid_mul(lin_out.buffer_mut(), 0, z.buffer(), 0, n * hs)?;
-                    self.linear_on_gpu(gpu, &kda.out, &gb.attn_out, lin_out.buffer(), n, o.buffer_mut(), 0, 0)?;
-                    self.feed_forward_on_gpu(
-                        gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
-                    )?;
-                    residual_to_add = true;
-                    continue;
-                }
-                Mixer::ShortConv(sc) => {
-                    // `Model::short_conv`, step for step, into `o`.
-                    let kernels_gpu = gb.short_conv.as_ref().expect("a convolution block has its kernels on the GPU");
-                    // Linear::apply, so linear_rows: `v * s + b` only with a scale or a bias.
-                    let affine = sc.in_proj.scale.is_some() || sc.in_proj.bias.is_some();
-                    let s = sc.in_proj.scale.as_ref().map_or(1.0, |s| s[0]);
-                    let bias = gb.qkv[0].bias.as_ref();
-                    let (w, mut hin) = (&self.weights(&sc.in_proj, n)?, FastInput::new(self, h.buffer(), 0, embd, n));
-                    // One token: the three parts in one launch that lays each out (no `finish`, which took 3
-                    // launches a block).
-                    let parts = vec![
-                        (w, 0, embd, sc_b.buffer_mut(), bias, affine, s),
-                        (w, embd, embd, sc_c.buffer_mut(), bias, affine, s),
-                        (w, 2 * embd, embd, sc_x.buffer_mut(), bias, affine, s),
-                    ];
-                    let merged = products_one_merged(gpu, &mut hin, parts)?;
-                    let whole = !merged && !hin.lays_out(gpu, w);
-                    if whole {
-                        self.products_parts(gpu, &[(w, 0, 3 * embd)], h.buffer(), 0, n * embd, n, by.buffer_mut())?;
-                    }
-                    for (part, dst) in [&mut sc_b, &mut sc_c, &mut sc_x].into_iter().enumerate().filter(|_| !merged) {
-                        let (to, first) = (dst.buffer_mut(), part * embd);
-                        if whole {
-                            gpu.finish(by.buffer(), 0, to, 0, bias, n, embd, first, embd, affine, s)?;
-                        } else {
-                            product_into(gpu, &mut hin, w, first, embd, to, 0, embd, bias, affine, s)?;
-                        }
-                    }
-                    // b * xs, the convolution with no activation, then c * y.
-                    gpu.mul(sc_b.buffer_mut(), 0, sc_x.buffer(), 0, n * embd)?;
-                    let conv_snap = match (snap_slot, kv.window.as_mut()) {
-                        (Some(first), Some(w)) => Some((&mut w.conv[il], first)),
-                        _ => None,
-                    };
-                    if let (Some(at), Some((copy, _))) = (split, made.as_mut()) {
-                        gpu.conv_history_at(sc_b.buffer(), &kv.conv[il], copy, conv_at[il], at - 1, embd, c.l_cache)?;
-                    }
-                    gpu.ssm_conv(
-                        sc_b.buffer(),
-                        &mut kv.conv[il],
-                        kernels_gpu,
-                        sc_y.buffer_mut(),
-                        n,
-                        embd,
-                        c.l_cache,
-                        false,
-                        conv_snap,
-                    )?;
-                    gpu.mul(sc_y.buffer_mut(), 0, sc_c.buffer(), 0, n * embd)?;
-                    self.linear_on_gpu(gpu, &sc.out_proj, &gb.attn_out, sc_y.buffer(), n, o.buffer_mut(), 0, 0)?;
-                    // lfm3's post-norm after either mixer, as `forward`.
-                    if let Some(norm) = &gb.post_attn_norm {
-                        gpu.rms_norm_in_place(o.buffer_mut(), 0, norm, n, embd, c.eps)?;
-                    }
-                    self.feed_forward_on_gpu(
-                        gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
-                    )?;
-                    residual_to_add = true;
-                    continue;
-                }
-            };
-            // Q, K and V. qwen35's query rows hold, per head, d query values and then d gate values: `finish`
-            // then lays out the two halves of each head separately.
-            let q_rows = if gated { 2 * qw } else { qw };
-            // Without a gated query, each product writes its results where they belong, affine step included.
-            // With one, the products go to `by`: where the query rows start there, the first row of them, and
-            // how to lay them out.
-            let mut q_done = false;
-            let (q_src_at, q_first, q_affine, q_scale_value, q_bias) = match qkv {
-                // `linear_group`: always `v * s + b`.
-                Qkv::Separate { q: lq, k: lk, v: lv } if !gated => {
-                    let sc = |l: &Linear| l.scale.as_ref().map_or(1.0, |s| s[0]);
-                    let mut hin = FastInput::new(self, h.buffer(), 0, embd, n);
-                    let bq = gb.qkv[0].bias.as_ref();
-                    // One token: Q, K and V in one launch where they can share it.
-                    let merged = match (lk, lv) {
-                        (Some(lk), Some(lv)) if n == 1 => {
-                            let (wq, wk, wv) = (self.weights(lq, n)?, self.weights(lk, n)?, self.weights(lv, n)?);
-                            let (bk, bv) = (gb.qkv[1].bias.as_ref(), gb.qkv[2].bias.as_ref());
-                            let parts = vec![
-                                (&wq, 0, qw, q.buffer_mut(), bq, true, sc(lq)),
-                                (&wk, 0, kvw, k.buffer_mut(), bk, true, sc(lk)),
-                                (&wv, 0, kvw, v.buffer_mut(), bv, true, sc(lv)),
-                            ];
-                            products_one_merged(gpu, &mut hin, parts)?
-                        }
-                        _ => false,
-                    };
-                    if !merged {
-                        product_into(
+                    // gemma4's per-layer term and output scale, as `per_layer_output` and `forward`.
+                    if let (Some(plb), Some((inp_gate, proj, post_norm))) = (&block.per_layer, &gb.per_layer) {
+                        self.linear_on_gpu(
                             gpu,
-                            &mut hin,
-                            &self.weights(lq, n)?,
+                            &plb.inp_gate,
+                            inp_gate,
+                            x_gpu.buffer(),
+                            n,
+                            per_gate.buffer_mut(),
                             0,
-                            qw,
-                            q.buffer_mut(),
                             0,
-                            qw,
-                            bq,
-                            true,
-                            sc(lq),
                         )?;
-                        if let Some(lk) = lk {
-                            let bk = gb.qkv[1].bias.as_ref();
-                            let w = self.weights(lk, n)?;
-                            product_into(gpu, &mut hin, &w, 0, kvw, k.buffer_mut(), 0, kvw, bk, true, sc(lk))?;
-                            match lv {
-                                Some(lv) => {
-                                    let (bv, to) = (gb.qkv[2].bias.as_ref(), v.buffer_mut());
-                                    let w = self.weights(lv, n)?;
-                                    product_into(gpu, &mut hin, &w, 0, kvw, to, 0, kvw, bv, true, sc(lv))?
-                                }
-                                // gemma4 without attn_v: V is K's projection. One token computes it again; for
-                                // many, `finish` of one "token" of n * kvw outputs is a copy.
-                                None if n == 1 => {
-                                    let to = v.buffer_mut();
-                                    let w = self.weights(lk, n)?;
-                                    product_into(gpu, &mut hin, &w, 0, kvw, to, 0, kvw, bk, true, sc(lk))?
-                                }
-                                None => gpu.finish(
-                                    k.buffer(),
-                                    0,
-                                    v.buffer_mut(),
-                                    0,
-                                    None,
-                                    1,
-                                    n * kvw,
-                                    0,
-                                    n * kvw,
-                                    false,
-                                    1.0,
-                                )?,
-                            }
-                        }
+                        let gelu = Some((2.0 / std::f32::consts::PI).sqrt());
+                        let per = per_blocks.as_ref().expect("gemma4's per-layer vectors, made above");
+                        gpu.gate(per_gate.buffer_mut(), 0, per.buffer(), (il * all + skip) * pl, n * pl, gelu)?;
+                        self.linear_on_gpu(gpu, &plb.proj, proj, per_gate.buffer(), n, o.buffer_mut(), 0, 0)?;
+                        gpu.rms_norm_in_place(o.buffer_mut(), 0, post_norm, n, embd, c.eps)?;
+                        gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
                     }
-                    q_done = true;
-                    (0, 0, true, 1.0, None)
-                }
-                Qkv::Separate { q: lq, k: lk, v: lv } => {
-                    // Q, and K and V when the block has them (`forward`'s three cases).
-                    // The views must live until the launch: streamed weights are copied in for it.
-                    let mut held = vec![(self.weights(lq, n)?, q_rows)];
-                    for l in lk.iter().chain(lv.iter()) {
-                        held.push((self.weights(l, n)?, kvw));
+                    if let Some(s) = block.out_scale {
+                        gpu.scale(x_gpu.buffer_mut(), 0, n * embd, s)?;
                     }
-                    let parts: Vec<_> = held.iter().map(|(w, rows)| (w, 0, *rows)).collect();
-                    self.products_parts(gpu, &parts, h.buffer(), 0, n * embd, n, by.buffer_mut())?;
-                    // linear_group: always `v * s + b`.
-                    let finish =
-                        |gpu: &Gpu, l: &Linear, gl: &GpuLinear, at: usize, dst: &mut crate::kernels::gpu::GpuBuffer| {
-                            let s = l.scale.as_ref().map_or(1.0, |s| s[0]);
-                            gpu.finish(by.buffer(), at, dst, 0, gl.bias.as_ref(), n, kvw, 0, kvw, true, s)
-                        };
-                    if let Some(lk) = lk {
-                        finish(gpu, lk, &gb.qkv[1], q_rows * n, k.buffer_mut())?;
-                        match lv {
-                            Some(lv) => finish(gpu, lv, &gb.qkv[2], (q_rows + kvw) * n, v.buffer_mut())?,
-                            // gemma4 without attn_v: V is K's projection, laid out a second time.
-                            None => finish(gpu, lk, &gb.qkv[1], q_rows * n, v.buffer_mut())?,
-                        }
+                    // qwen3vl adds the DeepStack features after the block, as in `forward`.
+                    // UPSTREAM llama.cpp f6d944f6d5d3 src/models/qwen3vl.cpp llama_model_qwen3vl::graph::graph
+                    if let Some(ds) = deepstack.as_ref().filter(|_| adds_features) {
+                        gpu.add(x_gpu.buffer_mut(), 0, ds.buffer(), il * n * embd, n * embd)?;
                     }
-                    (0, 0, true, lq.scale.as_ref().map_or(1.0, |s| s[0]), gb.qkv[0].bias.as_ref())
                 }
-                Qkv::Fused(fused) => {
-                    let held = self.weights(fused, n)?;
-                    let w = &held;
-                    // linear_rows: `v * s + b` only with a scale or a bias.
-                    let affine = fused.scale.is_some() || fused.bias.is_some();
-                    let s = fused.scale.as_ref().map_or(1.0, |s| s[0]);
-                    let bias = gb.qkv[0].bias.as_ref();
-                    let mut hin = FastInput::new(self, h.buffer(), 0, embd, n);
-                    // One token: Q, K and V, rows of the one matrix, in one launch that lays each out (no
-                    // `finish`), where they can share it.
-                    let merged = !gated && n == 1 && {
-                        let parts = vec![
-                            (w, 0, qw, q.buffer_mut(), bias, affine, s),
-                            (w, qw, kvw, k.buffer_mut(), bias, affine, s),
-                            (w, qw + kvw, kvw, v.buffer_mut(), bias, affine, s),
-                        ];
-                        products_one_merged(gpu, &mut hin, parts)?
-                    };
-                    if merged {
-                        q_done = true;
-                    } else if gated || !hin.lays_out(gpu, w) {
-                        let rows = q_rows + 2 * kvw;
-                        self.products_parts(gpu, &[(w, 0, rows)], h.buffer(), 0, n * embd, n, by.buffer_mut())?;
-                        gpu.finish(by.buffer(), 0, k.buffer_mut(), 0, bias, n, kvw, q_rows, kvw, affine, s)?;
-                        gpu.finish(by.buffer(), 0, v.buffer_mut(), 0, bias, n, kvw, q_rows + kvw, kvw, affine, s)?;
-                    } else {
-                        product_into(gpu, &mut hin, w, 0, qw, q.buffer_mut(), 0, qw, bias, affine, s)?;
-                        product_into(gpu, &mut hin, w, qw, kvw, k.buffer_mut(), 0, kvw, bias, affine, s)?;
-                        product_into(gpu, &mut hin, w, qw + kvw, kvw, v.buffer_mut(), 0, kvw, bias, affine, s)?;
-                        q_done = true;
+                if by_block.is_some() {
+                    if std::mem::take(&mut residual_to_add) {
+                        gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
                     }
-                    (0, 0, affine, s, bias)
-                }
-            };
-            if gated {
-                for head in 0..c.n_head {
-                    let first = q_first + 2 * d * head;
-                    gpu.finish(
-                        by.buffer(),
-                        q_src_at,
-                        q.buffer_mut(),
-                        head * d,
-                        q_bias,
-                        n,
-                        d,
-                        first,
-                        qw,
-                        q_affine,
-                        q_scale_value,
-                    )?;
-                    gpu.finish(
-                        by.buffer(),
-                        q_src_at,
-                        gate.buffer_mut(),
-                        head * d,
-                        q_bias,
-                        n,
-                        d,
-                        first + d,
-                        qw,
-                        q_affine,
-                        q_scale_value,
-                    )?;
-                }
-            } else if !q_done {
-                gpu.finish(
-                    by.buffer(),
-                    q_src_at,
-                    q.buffer_mut(),
-                    0,
-                    q_bias,
-                    n,
-                    qw,
-                    q_first,
-                    qw,
-                    q_affine,
-                    q_scale_value,
-                )?;
-            }
-            // gemma4: V divided by its RMS per head, with no weight. Then the query's and the keys' norms; all of
-            // them in one launch (`Gpu::rms_norm_parts`).
-            // UPSTREAM llama.cpp f6d944f6d5d3 src/models/gemma4.cpp llama_model_gemma4::graph::graph
-            let mut norms: Vec<(&mut crate::kernels::gpu::GpuBuffer, usize, &GpuVec)> = Vec::new();
-            if gemma4 && stores_kv {
-                let ones = &g.ones.iter().find(|(size, _)| *size == d).expect("ones for every head size").1;
-                norms.push((v.buffer_mut(), n * shape.n_head_kv, ones));
-            }
-            // hunyuan-dense's come after RoPE (below).
-            let norm_after_rope = c.arch.traits().qk_norm_after_rope;
-            if !norm_after_rope {
-                if let Some(qn) = &gb.q_norm {
-                    norms.push((q.buffer_mut(), n * shape.n_head, qn));
-                }
-                if let Some(kn) = &gb.k_norm {
-                    norms.push((k.buffer_mut(), n * shape.n_head_kv, kn));
+                    std::mem::swap(&mut x_gpu, &mut xs[part]);
                 }
             }
-            if !norms.is_empty() {
-                gpu.rms_norm_parts(&mut norms, d, c.eps)?;
-            }
-            // A quantised cache: Q and K rotated after RoPE, V before it is stored, by a Hadamard transform of each
-            // head's chunks; the output rotated back below. Stored as blocks of 32, read back as F16 for the
-            // attention.
-            // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-graph.cpp llm_graph_context::build_attn
-            // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-kv-cache.cpp llama_kv_cache::llama_kv_cache: when it rotates
-            let (kt, vt) = kv.types;
-            let (rot_k, rot_v) = (kt.rotation(d, true), vt.rotation(d, false));
-            // Where K and V are both quantised and rotated, the rotations and the stores are one launch (the same
-            // bits; `TENSLIB_ONE_STORE=0` keeps them apart).
-            let together = stores_kv && rot_k > 0 && rot_v > 0 && rot_v <= rot_k && one_store();
-            // And where that launch's chunks are whole heads, RoPE and the query's scale are in it too
-            // (`KvRope`: the same bits; `TENSLIB_ROPE_IN_STORE=0` keeps them apart), unless norms come between.
-            let rope_in_store = together
-                && c.rope_layers[il]
-                && !norm_after_rope
-                && rot_k == d
-                && shape.n_rot.is_multiple_of(2)
-                && shape.n_rot <= d
-                && rope_in_store();
-            // smollm3's every fourth block does not rotate, as in `forward`.
-            // UPSTREAM llama.cpp f6d944f6d5d3 src/models/smollm3.cpp llama_model_smollm3::load_arch_hparams
-            if c.rope_layers[il] && !rope_in_store {
-                if stores_kv {
-                    let (hq, hk, rot) = (shape.n_head, shape.n_head_kv, shape.n_rot);
-                    gpu.rope_qk(q.buffer_mut(), k.buffer_mut(), cs.buffer(), cs_at, n, hq, hk, d, rot, neox)?;
-                } else {
-                    gpu.rope(q.buffer_mut(), 0, cs.buffer(), cs_at, n, shape.n_head, d, shape.n_rot, neox)?;
-                }
-            }
-            // hunyuan-dense normalises K and Q after RoPE, not before, as in `forward`.
-            // UPSTREAM llama.cpp f6d944f6d5d3 src/models/hunyuan-vl.cpp llama_model_hunyuan_vl::graph::graph
-            if norm_after_rope {
-                let mut norms: Vec<(&mut crate::kernels::gpu::GpuBuffer, usize, &GpuVec)> = Vec::new();
-                if let Some(kn) = &gb.k_norm {
-                    norms.push((k.buffer_mut(), n * shape.n_head_kv, kn));
-                }
-                if let Some(qn) = &gb.q_norm {
-                    norms.push((q.buffer_mut(), n * shape.n_head, qn));
-                }
-                if !norms.is_empty() {
-                    gpu.rms_norm_parts(&mut norms, d, c.eps)?;
-                }
-            }
-            if let (Some(s), false) = (q_scale, rope_in_store) {
-                gpu.scale(q.buffer_mut(), 0, n * qw, s)?;
-            }
-            if together {
-                let kvs = &mut *kv;
-                let stores = (&mut kvs.k[il], &mut kvs.v[il]);
-                let (widths, rotations) = ((qw, kvw), (rot_k, rot_v));
-                let rope = rope_in_store.then_some(crate::kernels::gpu::steps::KvRope {
-                    cs: cs.buffer(),
-                    cs_at,
-                    n_rot: shape.n_rot,
-                    neox,
-                    q_scale,
-                });
-                gpu.kv_rotate_store(
-                    q.buffer_mut(),
-                    k.buffer(),
-                    v.buffer(),
-                    stores,
-                    store_at,
-                    n,
-                    widths,
-                    rotations,
-                    (kt, vt),
-                    rope,
-                )?;
-            }
-            if rot_k > 0 && !together {
-                gpu.fwht(q.buffer_mut(), 0, n * qw, rot_k)?;
-                if stores_kv {
-                    gpu.fwht(k.buffer_mut(), 0, n * kvw, rot_k)?;
-                }
-            }
-            if rot_v > 0 && stores_kv && !together {
-                gpu.fwht(v.buffer_mut(), 0, n * kvw, rot_v)?;
-            }
-            if stores_kv && !together {
-                let kvs = &mut *kv;
-                let (kd, vd) = (&mut kvs.k[il], &mut kvs.v[il]);
-                if kt.is_quantised() || vt.is_quantised() {
-                    for (x, dst, ty) in [(k.buffer(), kd, kt), (v.buffer(), vd, vt)] {
-                        if ty.is_quantised() {
-                            gpu.kv_store_quant(x, dst, store_at, n, kvw, ty)?;
-                        } else {
-                            gpu.kv_store(x, 0, dst, store_at * kvw, n * kvw)?;
-                        }
-                    }
-                } else {
-                    gpu.kv_store2(k.buffer(), v.buffer(), kd, vd, store_at * kvw, n * kvw)?;
-                }
-            }
-            let source_kvw = c.kv_source_shape(il).kv_width();
-            let cached = block_ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
-            // The least start of the tokens' runs: no attention kernel reads a row before it, so only the rows from it
-            // on are converted (a sliding window's layer converts its window, not the whole cache).
-            let first = block_ranges.iter().filter(|&&(lo, hi)| lo < hi).map(|&(lo, _)| lo).min().unwrap_or(0);
-            // The fast mode's decode kernels read a quantised cache directly where K and V share a type; elsewhere (a
-            // prompt, mixed types) its rows are made F16 first.
-            let fast = self.precision == super::Precision::Fast;
-            let group = shape.n_head / c.kv_source_shape(il).n_head_kv.max(1);
-            let direct = kt.is_quantised() && kt == vt && Gpu::reads_quantised(fast, n, d, group);
-            let k_half = if kt.is_quantised() && !direct {
-                Some(gpu.kv_dequant_half(&kv.k[source], first, cached, source_kvw, kt)?)
-            } else {
-                None
-            };
-            let v_half = if vt.is_quantised() && !direct {
-                Some(gpu.kv_dequant_half(&kv.v[source], first, cached, source_kvw, vt)?)
-            } else {
-                None
-            };
-            // qwen4exp's QSA: the indexer's choice and the attention over the chosen rows, on the CPU (`hyper.rs`).
-            let qsa = self.hyper.as_ref().and_then(|hw| hw.blocks[il].indexer.as_ref());
-            let done = match qsa {
-                Some(indexer) => {
-                    let state = hyper_state.as_deref_mut().expect("qwen4exp's state is lent to the GPU pass");
-                    let caches = (&kv.k[source], &kv.v[source]);
-                    let (hb, qb, sizes) = (h.buffer(), q.buffer(), (il, n, cached));
-                    let a = a.buffer_mut();
-                    self.qsa_attention_gpu(gpu, indexer, hb, qb, caches, a, sizes, rope4, &cpos, state, kq_scale)?
-                }
-                None => false,
-            };
-            if !done {
-                gpu.attention(
-                    q.buffer(),
-                    0,
-                    k_half.as_ref().map_or(&kv.k[source], |b| b.buffer()),
-                    v_half.as_ref().map_or(&kv.v[source], |b| b.buffer()),
-                    block_ranges,
-                    cs.buffer(),
-                    bounds_at,
-                    a.buffer_mut(),
-                    0,
-                    shape.n_head,
-                    c.kv_source_shape(il).n_head_kv,
-                    d,
-                    kq_scale,
-                    self.precision == super::Precision::Fast,
-                    gb.sinks.as_ref(),
-                    if direct { kt } else { Default::default() },
-                )?;
-            }
-            if rot_v > 0 {
-                gpu.fwht(a.buffer_mut(), 0, n * qw, rot_v)?;
-            }
-            if gated {
-                gpu.sigmoid_mul(a.buffer_mut(), 0, gate.buffer(), 0, n * qw)?;
-            }
-            // spark2_5: one sigmoid gate per head, from the block's normed input `h` (`forward`); muse-glimmer: one
-            // for each value of the output.
-            if let (Mixer::Attention { head_gate: Some(hg), .. }, Some(ghg)) = (&block.mixer, &gb.head_gate) {
-                self.linear_on_gpu(gpu, hg, ghg, h.buffer(), n, gate.buffer_mut(), 0, 0)?;
-                if c.arch.traits().head_gate == crate::model::traits::HeadGate::Full {
-                    gpu.sigmoid_mul(a.buffer_mut(), 0, gate.buffer(), 0, n * qw)?;
-                } else {
-                    gpu.head_gate(a.buffer_mut(), gate.buffer(), n * qw, d)?;
-                }
-            }
-            self.linear_on_gpu(gpu, attn_out, &gb.attn_out, a.buffer(), n, o.buffer_mut(), 0, 0)?;
-            if let Some(norm) = &gb.post_attn_norm {
-                // muse-glimmer's post-norms have an epsilon of their own, as `forward`.
-                let eps = c.arch.traits().post_norm_eps.unwrap_or(c.eps);
-                gpu.rms_norm_in_place(o.buffer_mut(), 0, norm, n, embd, eps)?;
-            }
-            // granite's residual scale on the attention output, then (below) on the feed-forward's, as `forward`.
-            if c.residual_scale != 0.0 {
-                gpu.scale(o.buffer_mut(), 0, n * embd, c.residual_scale)?;
-            }
-            if let Some(inj) = inject_attn.take() {
-                let bufs = (&mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o);
-                self.hyper_feed_forward_gpu(gpu, g, block, gb, bufs, n, il, inj)?;
-                continue;
-            }
-            self.feed_forward_on_gpu(
-                gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
-            )?;
-            if c.residual_scale != 0.0 {
-                gpu.scale(o.buffer_mut(), 0, n * embd, c.residual_scale)?;
-            }
-            // The block's second residual, x += o, which `feed_forward_on_gpu` leaves to add: at once where
-            // the block has more steps on x, and otherwise with the next block's norm.
-            let adds_features = deepstack.is_some() && il < c.n_deepstack;
-            if block.per_layer.is_some() || block.out_scale.is_some() || adds_features {
-                gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
-            } else {
-                residual_to_add = true;
-            }
-            // gemma4's per-layer term and output scale, as `per_layer_output` and `forward`.
-            if let (Some(plb), Some((inp_gate, proj, post_norm))) = (&block.per_layer, &gb.per_layer) {
-                self.linear_on_gpu(gpu, &plb.inp_gate, inp_gate, x_gpu.buffer(), n, per_gate.buffer_mut(), 0, 0)?;
-                let gelu = Some((2.0 / std::f32::consts::PI).sqrt());
-                let per = per_blocks.as_ref().expect("gemma4's per-layer vectors, made above");
-                gpu.gate(per_gate.buffer_mut(), 0, per.buffer(), (il * all + skip) * pl, n * pl, gelu)?;
-                self.linear_on_gpu(gpu, &plb.proj, proj, per_gate.buffer(), n, o.buffer_mut(), 0, 0)?;
-                gpu.rms_norm_in_place(o.buffer_mut(), 0, post_norm, n, embd, c.eps)?;
-                gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
-            }
-            if let Some(s) = block.out_scale {
-                gpu.scale(x_gpu.buffer_mut(), 0, n * embd, s)?;
-            }
-            // qwen3vl adds the DeepStack features after the block, as in `forward`.
-            // UPSTREAM llama.cpp f6d944f6d5d3 src/models/qwen3vl.cpp llama_model_qwen3vl::graph::graph
-            if let Some(ds) = deepstack.as_ref().filter(|_| adds_features) {
-                gpu.add(x_gpu.buffer_mut(), 0, ds.buffer(), il * n * embd, n * embd)?;
-            }
+        }
+        if let Some(mut last) = xs.pop() {
+            std::mem::swap(&mut x_gpu, &mut last);
         }
         if let Some(visits) = &taps {
             // In the drafter's order.

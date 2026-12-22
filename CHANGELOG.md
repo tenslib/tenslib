@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.1
+
+- **Long prompts are faster where a model does not fit on an NVIDIA GPU.** A prompt was run in calls of up to 1,024
+  tokens, each copying in every weight that stayed in CPU memory. Now the calls are the parts of one pass, which takes
+  all of them through a block before the next block, and the block's weights are copied once. RTX 5060 Ti, fast mode,
+  prompts of 3,482 tokens, tokens a second before and after: gemma-4-26B with 7 GiB of the GPU free 869 to 2,135, with
+  11 GiB 1,186 to 2,377, with 15 GiB 1,641 to 2,535. Mixtures and dense models: Qwen3-30B-A3B 426 to 1,513 with 8 GiB
+  for its weights, Llama-3.1-8B 1,806 to 2,852 with 3 GiB (2,650 tokens). The exact mode gains less, and nothing where
+  its arithmetic is what takes the time. Generation, placement and prompts of one call are as before.
+  The copies are kept in GPU memory that is free when the prompt begins; where that is short the parts are smaller, and
+  a fast-mode reply can then differ from 0.4.0's, as it can with any other cut of a prompt. Exact-mode results are
+  unchanged. Not for qwen4exp, inkling2_loop, nemotron_h_moe, gemma4's E2B and E4B, or gpt-oss, which are read as
+  before. `TENSLIB_BY_BLOCK=0` in the environment turns it off.
+- **A long prompt being read stops sooner when it is cancelled** (such models only): within a block rather than a call.
+  What was read of it is then read again by the next request.
+
 ## 0.4.0
 
 - **Stores of experts on an NVIDIA GPU, for mixtures whose experts do not all fit**

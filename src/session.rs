@@ -44,6 +44,8 @@ use serde_json::Value;
 use crate::formats::hf_dir::HfDirectory;
 use crate::formats::{self, policy::ReadOptions};
 use crate::grammar::{Grammar, Matcher, Vocabulary};
+#[cfg(feature = "cuda")]
+use crate::model::ReadByBlock;
 use crate::model::{Logits, Model, config::ModelConfig, hf_checkpoint::HfCheckpoint, kv_cache::KvCache};
 use crate::sampling::{Sampler, SamplerParams, UserSet};
 use crate::tokenizer::{StreamDecoder, Tokenizer, gguf::GgufTokenizer, hf::HfTokenizer, hf_sidecars};
@@ -1155,6 +1157,10 @@ pub struct Session {
     prompt_disk: Option<prompt_store::DiskStore>,
     /// A beginning of the prompt being run to write to disk once it has run: its length and hash.
     prompt_disk_pending: Option<(usize, u64)>,
+    /// Whether prompts are read block by block where that saves copies (`Model::forward_by_block`): until such a pass
+    /// runs out of GPU memory.
+    #[cfg(feature = "cuda")]
+    by_block: bool,
     /// The device and the limit for weights the session was opened with, to place the model by again when it comes
     /// back to the GPU ([`Session::return_to_gpu`]).
     placed_by: (DeviceChoice, Option<u64>, ExpertStore),
@@ -1653,8 +1659,10 @@ fn place(
         let streamed = if stream || (experts_split && stream_experts) { model.stream_rest_to(&gpu) } else { (0, 0, 0) };
         if stream {
             gpu.set_staging_budget(staging - SMALL_TENSORS);
+            model.set_copy_room(staging - SMALL_TENSORS);
         } else if experts_split && stream_experts {
             gpu.set_staging_budget(expert_staging);
+            model.set_copy_room(expert_staging);
         }
         let before_small = gpu.available_for_weights();
         let whole = !folded
@@ -2631,6 +2639,8 @@ impl Session {
             prompt_disk,
             prompt_disk_pending: None,
             release,
+            #[cfg(feature = "cuda")]
+            by_block: true,
             placed_by: (options.device, options.gpu_weight_bytes, options.expert_store),
             gpu_return: None,
         })
@@ -4245,6 +4255,13 @@ impl Session {
         Ok(logits)
     }
 
+    /// Whether these tokens of a prompt may be read block by block (`Model::forward_by_block`): no picture among them, no
+    /// drafter that reads the hidden states of every row, and no such pass has run out of memory.
+    #[cfg(feature = "cuda")]
+    fn reads_by_block(&self, tokens: &[u32]) -> bool {
+        self.by_block && !self.reads_hidden() && tokens.iter().all(|&t| t < pictures::FIRST)
+    }
+
     /// Moves the session to the CPU after the GPU ran out of memory (`error`) part-way through a call, and
     /// rebuilds the cache there from `context`, the tokens whose results the conversation has so far; returns the
     /// logits after the last of them. The model's GPU memory, its cache's and the draft model are given up, which
@@ -4567,7 +4584,12 @@ impl Session {
         } else {
             [shared..prompt.len(), 0..0]
         };
+        // The prompt's tokens the sampler has been told of: a pass begun again does not tell it twice.
+        let mut accepted = shared;
         'runs: for run in runs {
+            #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+            let mut run = run;
+            let whole_run = !run.is_empty();
             // The fewest calls of at most `prompt_batch` tokens, as equal as possible: a short last call costs
             // nearly as much as a full one (on the GPU, fewer than 16 tokens use neither the tensor cores nor
             // the tiled attention; 523 tokens took 10 + 12 + 5.4 ms as 256 + 256 + 11).
@@ -4580,7 +4602,61 @@ impl Session {
                 );
             }
             let whole = self.model.config().reads_pictures_both_ways();
-            for chunk in pictures::chunks(&prompt[run.clone()], run.len().div_ceil(calls), whole) {
+            #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+            let mut size = run.len().div_ceil(calls);
+            // Where weights are copied in for a prompt, its calls are the parts of one pass that copies them once
+            // (`Model::forward_by_block`), as many of them as it takes; what it leaves is run in calls, as here.
+            #[cfg(feature = "cuda")]
+            while calls > 1 && run.len() > size && self.reads_by_block(&prompt[run.clone()]) {
+                let from = self.cache.len();
+                let at = within.then_some(stable);
+                let tokens = &prompt[run.clone()];
+                match self.model.forward_by_block(tokens, &mut self.cache, size, at, self.checkpoint.as_ref(), cancel) {
+                    ReadByBlock::Read(after, n, checkpoint) => {
+                        logits = after;
+                        if within && from < stable && stable < from + n {
+                            self.checkpoint = checkpoint;
+                        } else if within && from + n == stable {
+                            self.checkpoint = Some(self.cache.checkpoint()?);
+                        }
+                        let read = &prompt[run.start..run.start + n];
+                        self.cached.extend_from_slice(read);
+                        for (i, &t) in read.iter().enumerate() {
+                            if run.start + i >= accepted {
+                                self.sampler.accept(t);
+                            }
+                        }
+                        accepted = accepted.max(run.start + n);
+                        run.start += n;
+                        if cancel.load(Ordering::Relaxed) {
+                            break 'runs;
+                        }
+                    }
+                    ReadByBlock::NotHere => break,
+                    ended => {
+                        // The cache is back at the pass's start, or at the last checkpoint, or empty.
+                        self.cached.truncate(self.cache.len());
+                        if self.checkpoint.as_ref().is_some_and(|c| c.len() > self.cache.len()) {
+                            self.checkpoint = None;
+                        }
+                        match ended {
+                            ReadByBlock::Failed(error) if gpu_out_of_memory(&error) => {
+                                log::info!(
+                                    "the GPU ran out of memory for a prompt read block by block ({error}): it is read \
+                                     in calls from here on"
+                                );
+                                self.by_block = false;
+                                self.model.release_gpu_pools();
+                                run.start = self.cache.len();
+                                size = run.len().div_ceil(run.len().div_ceil(self.prompt_batch(run.len())).max(1));
+                            }
+                            ReadByBlock::Failed(error) => return Err(error),
+                            _ => break 'runs,
+                        }
+                    }
+                }
+            }
+            for chunk in pictures::chunks(&prompt[run.clone()], size, whole) {
                 let (from, to) = (self.cache.len(), self.cache.len() + chunk.len());
                 let inside = within && from < stable && stable < to && self.cache.checkpoint_within(stable);
                 logits = self.forward_recovering(chunk)?;
@@ -4590,14 +4666,17 @@ impl Session {
                     self.checkpoint = Some(self.cache.checkpoint()?);
                 }
                 self.cached.extend_from_slice(chunk);
-                for &t in chunk.iter().filter(|&&t| t < pictures::FIRST) {
-                    self.sampler.accept(t);
+                for (i, &t) in chunk.iter().enumerate().filter(|&(_, &t)| t < pictures::FIRST) {
+                    if from + i >= accepted {
+                        self.sampler.accept(t);
+                    }
                 }
+                accepted = accepted.max(to);
                 if cancel.load(Ordering::Relaxed) {
                     break 'runs;
                 }
             }
-            if run.end == stable && !run.is_empty() {
+            if run.end == stable && whole_run {
                 self.checkpoint = Some(self.cache.checkpoint()?);
             }
         }
