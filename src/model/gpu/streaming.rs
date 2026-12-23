@@ -391,10 +391,11 @@ impl Streaming {
             }
             // A copy made now while others are queued takes memory a queued one may reuse, so it is released the same
             // way.
-            Ok(now()?.map(|weights| kernels::cuda::Prefetched { weights, copies: Arc::clone(&self.copies) }))
+            let made = with_pools_trimmed(gpu, now)?;
+            Ok(made.map(|weights| kernels::cuda::Prefetched { weights, copies: Arc::clone(&self.copies) }))
         };
         let copy = match get() {
-            Err(Error::Mem(tensmem::MemError::OutOfMemory { .. })) if self.give_up_kept() => {
+            Err(error) if out_of_gpu_memory(&error) && self.give_up_kept() => {
                 log::debug!(
                     "out of GPU memory for a copy: the block's kept copies given back, each part copies its own"
                 );
@@ -434,18 +435,20 @@ impl Streaming {
                 break;
             }
             let host = source.runs()?;
-            // SAFETY: `host` is the model's weights, unchanged while the model lives, which is longer than this
-            // forward call; `finish` waits for the stream before the call returns.
-            let staged = unsafe {
-                kernels::cuda::GpuWeights::stage_runs_async(
-                    gpu,
-                    source.dtype,
-                    &host,
-                    source.row_bytes,
-                    source.cols,
-                    &self.copies,
-                )
-            }?
+            let staged = with_pools_trimmed(gpu, || {
+                // SAFETY: `host` is the model's weights, unchanged while the model lives, which is longer than this
+                // forward call; `finish` waits for the stream before the call returns.
+                Ok(unsafe {
+                    kernels::cuda::GpuWeights::stage_runs_async(
+                        gpu,
+                        source.dtype,
+                        &host,
+                        source.row_bytes,
+                        source.cols,
+                        &self.copies,
+                    )
+                }?)
+            })?
             .expect("streamed matrices have a GPU kernel (Matrix::stream_to)");
             let done = gpu.device().new_event()?;
             self.copies.record(&done)?;
@@ -469,7 +472,14 @@ impl Streaming {
         let (_, weights, done, bytes) = state.queued.remove(at).expect("found above");
         state.queued_bytes -= bytes;
         gpu.device().default_stream().wait(&done)?;
-        self.fill(gpu, state, None)?;
+        // The copies queued ahead only save time: where there is no memory for the next, it is asked for when it is
+        // needed, and this one, which is here, is used.
+        match self.fill(gpu, state, None) {
+            Err(error) if out_of_gpu_memory(&error) => {
+                log::debug!("out of GPU memory for a copy ahead of its use ({error}): it is made when it is needed");
+            }
+            other => other?,
+        }
         Ok(Some(kernels::cuda::Prefetched { weights, copies: Arc::clone(&self.copies) }))
     }
 
@@ -480,6 +490,26 @@ impl Streaming {
         self.copies.synchronize()?;
         drop(state);
         Ok(())
+    }
+}
+
+/// Whether `error` says that the GPU has no memory left.
+fn out_of_gpu_memory(error: &Error) -> bool {
+    matches!(error, Error::Mem(tensmem::MemError::OutOfMemory { .. }))
+}
+
+/// What `copy` makes; made again, where the GPU has no memory for it, after the working memory kept for reuse is given
+/// back. A copy that finds no memory frees the copies kept (tensmath-cuda), but not the buffers of the calls before
+/// it, whose sizes change as the context grows: with a few MiB missing, a prompt of Qwen3.5-35B-A3B on 11 GiB failed
+/// beside them, and the session went on on the CPU at a tenth of the speed.
+fn with_pools_trimmed<T>(gpu: &Arc<Gpu>, copy: impl Fn() -> Result<T>) -> Result<T> {
+    match copy() {
+        Err(error) if out_of_gpu_memory(&error) => {
+            log::debug!("out of GPU memory for a copy ({error}): the working memory kept for reuse given back");
+            gpu.trim_pools();
+            copy()
+        }
+        other => other,
     }
 }
 

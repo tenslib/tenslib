@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.2
+
+- **Fixed: 0.4.1 could read a long prompt more slowly than 0.4.0** where little of an NVIDIA GPU was left beside a model
+  much too large for it: gemma-4-26B Q4_K_M with 7 GiB free, 249 tokens a second against 411. Reading block by block
+  was chosen where it copied nearly as much as calls do, and could fill the GPU to its last MiB. It is now weighed by
+  what it copies, with a margin, and calls are used where it saves little. In 61 cases (11 models, 3 to 15.3 GiB free)
+  no prompt is slower than in calls, and 50 are 1.2 to 4.7 times as fast. In a few cases with little room the margin
+  gives up a gain 0.4.1 had.
+- **Fixed: parts of a prompt too short to be worth copying experts for** were computed by the CPU, when the point from
+  which copying pays was measured again after the parts had been cut.
+- **Fixed: a long prompt could leave the GPU for the CPU while memory kept for reuse was still there** (all versions;
+  Qwen3.5-35B-A3B Q4_K_M with 11 GiB free: 54 tokens a second, now about 470). That memory is given back first.
+- **Fixed: an error in place of a reply** where another program took the last of the GPU's memory just before a model's
+  first prompt: the session goes on on the CPU, as it does when memory runs out later.
+
 ## 0.4.1
 
 - **Long prompts are faster where a model does not fit on an NVIDIA GPU.** A prompt was run in calls of up to 1,024

@@ -924,6 +924,7 @@ impl Model {
         #[cfg(feature = "cuda")]
         if let Some(s) = &g.streaming
             && n >= REFINE_FROM_TOKENS
+            && by_block.is_none()
         {
             s.refine(self.precision)?;
         }

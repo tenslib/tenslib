@@ -28,6 +28,18 @@ const STATE_BYTES: usize = 64 << 20;
 /// GPU memory left free beside what a pass is known to need.
 const SPARE_BYTES: u64 = 32 << 20;
 
+/// How much less than planned may be kept in the end, when a pass is weighed against calls ([`Fitting::copied`]): the
+/// pools' buffers of sizes no longer used take room that no plan counts. DECISION: gemma-4-26B Q4_K_M with 7 GiB free,
+/// its experts partly in stores, planned to keep 141 of 576 MiB and filled the GPU to the last 2 MiB: with buffers freed
+/// and made again all the time it read 3,490 tokens at 250 tokens/s, against 411 in calls.
+const UNSURE_BYTES: u64 = 64 << 20;
+
+/// The most a pass may copy, as a share of what the same tokens copy in calls; with less to save the prompt is read in
+/// calls, whose copies are all queued ahead of their use. DECISION: measured on gemma-4-26B and Qwen3.5-35B-A3B with
+/// little of the GPU free: at 0.70 to 0.83 a pass was 1.1 to 1.4 times as fast as calls, at 0.88 to 0.98 slower (0.83 to
+/// 0.96). Keeping half of the copies, the rule before, let ten parts of 350 tokens copy as much as five calls did.
+const COPIED_AT_MOST: f64 = 0.85;
+
 /// The fewest tokens of a part where the parts are made smaller for want of memory.
 const SHORTEST_PART: usize = 192;
 
@@ -51,6 +63,9 @@ struct Fitting {
     tokens: usize,
     /// The bytes of a block's copies there is room to keep.
     keep: u64,
+    /// What a block's copies come to, as a share of those of the same tokens in calls: what is kept (taken as
+    /// [`UNSURE_BYTES`] less than there is room for) is copied once, the rest for every part.
+    copied: f64,
 }
 
 /// Whether prompts are read block by block where that saves copies: always, unless the environment sets
@@ -58,6 +73,12 @@ struct Fitting {
 fn by_block() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("TENSLIB_BY_BLOCK").is_none_or(|v| v != "0"))
+}
+
+/// What a block's copies of `missing` bytes come to in a pass of `parts` parts that keeps `keep` of them (copied once;
+/// the rest for every part), as a share of what they come to in `calls` calls.
+fn copied_share(keep: u64, missing: u64, parts: usize, calls: usize) -> f64 {
+    (keep + parts as u64 * (missing - keep)) as f64 / (calls as u64 * missing) as f64
 }
 
 impl Model {
@@ -95,6 +116,11 @@ impl Model {
         if missing == 0 {
             return ReadByBlock::NotHere;
         }
+        // Measured before the parts are cut, not when the pass begins: a part of fewer tokens than it says is computed
+        // by the CPU.
+        if let Err(error) = streaming.refine(self.precision) {
+            return ReadByBlock::Failed(error);
+        }
         let gpu = &g.gpu;
         // What is free as it is, first: the memory the session holds against other programs
         // (`Gpu::hold_working_memory`) is let go only where the room is not there without it, with what the pools keep.
@@ -105,8 +131,7 @@ impl Model {
             gpu.trim_pools();
             chosen = self.parts_that_fit(streaming, cache, tokens.len(), part, missing, free());
         }
-        // Keeping less than half would save less than half the copies, and those made again are not queued ahead.
-        let Some(Fitting { parts, tokens: n, keep }) = chosen.filter(|c| 2 * c.keep >= missing) else {
+        let Some(Fitting { parts, tokens: n, keep, .. }) = chosen.filter(|c| c.copied <= COPIED_AT_MOST) else {
             log::debug!("the prompt is read in calls: there is too little room to keep a block's copies");
             return ReadByBlock::NotHere;
         };
@@ -150,8 +175,8 @@ impl Model {
 
     /// How the first of `tokens` tokens are cut so that `free` bytes of the GPU hold a part's working memory and a
     /// block's copies (`missing` bytes): in parts of `part` tokens, or of a half or a quarter of that where they do
-    /// not. With the copies made once, smaller parts cost little. The cut that keeps the most copies; `None` for fewer
-    /// than two parts.
+    /// not. With the copies made once, smaller parts cost little. The cut that copies the least; `None` for fewer than
+    /// two parts.
     fn parts_that_fit(
         &self,
         streaming: &Streaming,
@@ -183,17 +208,19 @@ impl Model {
                 + self.half_cache_bytes(cache, start + n)
                 + SPARE_BYTES;
             let keep = free.saturating_sub(needs).min(missing);
+            let sure = free.saturating_sub(needs + UNSURE_BYTES).min(missing);
+            let copied = copied_share(sure, missing, parts.len(), n.div_ceil(part));
             log::debug!(
                 "{n} tokens of a prompt in {} parts of {size}: {} of {} MiB of a block's copies could be kept ({} MiB \
-                 of the GPU free, {} MiB needed)",
+                 of the GPU free, {} MiB needed), {copied:.2} of the copies of calls",
                 parts.len(),
                 keep >> 20,
                 missing >> 20,
                 free >> 20,
                 needs >> 20
             );
-            if best.as_ref().is_none_or(|b| keep > b.keep) {
-                best = Some(Fitting { parts, tokens: n, keep });
+            if best.as_ref().is_none_or(|b| copied < b.copied) {
+                best = Some(Fitting { parts, tokens: n, keep, copied });
             }
             if keep == missing {
                 break;
@@ -258,5 +285,21 @@ impl Model {
         let widest = self.config.kv_widths().into_iter().max().unwrap_or(0);
         let quantised = usize::from(kv.types.0.is_quantised()) + usize::from(kv.types.1.is_quantised());
         (quantised * 2 * widest * tokens) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything kept is copied once for all the calls; nothing kept, once a part. The case that was slower than calls:
+    /// more than half kept, and twice as many parts as calls.
+    #[test]
+    fn a_pass_is_weighed_by_what_it_copies() {
+        assert_eq!(copied_share(548, 548, 5, 5), 0.2);
+        assert_eq!(copied_share(0, 548, 5, 5), 1.0);
+        assert_eq!(copied_share(0, 548, 10, 5), 2.0);
+        assert!(copied_share(303, 548, 10, 5) > COPIED_AT_MOST);
+        assert!(copied_share(172, 548, 5, 5) < COPIED_AT_MOST);
     }
 }

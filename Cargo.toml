@@ -1,6 +1,6 @@
 [package]
 name = "tenslib"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.99"
 description = "Run large language models locally on the CPU or an NVIDIA GPU: GGUF and Hugging Face models, chat, tool calls, pictures and embeddings."

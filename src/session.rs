@@ -1282,9 +1282,17 @@ impl Drop for GpuRelease {
 }
 
 /// Whether `error` is a GPU running out of memory, which a session recovers from by moving to the CPU
-/// (`Session::leave_gpu`).
+/// (`Session::leave_gpu`). The driver says so of an allocation, and, with its error 2, of its own needs: it loads a
+/// kernel when the kernel is first used, so another program that took the GPU's last memory just before a model's first
+/// prompt made that prompt fail.
 fn gpu_out_of_memory(error: &Error) -> bool {
-    matches!(error, Error::Mem(tensmem::MemError::OutOfMemory { device, .. }) if device.kind() == tensmem::DeviceKind::Cuda)
+    match error {
+        Error::Mem(tensmem::MemError::OutOfMemory { device, .. }) => device.kind() == tensmem::DeviceKind::Cuda,
+        Error::Mem(tensmem::MemError::Driver { device, message, .. }) => {
+            device.kind() == tensmem::DeviceKind::Cuda && message.ends_with("(CUDA error 2)")
+        }
+        _ => false,
+    }
 }
 
 /// The most likely token of `logits` (the first of the highest): a drafter's proposal.
