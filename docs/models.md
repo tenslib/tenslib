@@ -4,42 +4,34 @@
 
 These all run on the processor and with a graphics card, in both modes. In exact mode the results are the same on each.
 
-A few are far too big for my computers. For those I made a tiny model with random weights and the same structure, and compared that with a
-reference implementation. The table says which.
+A few are far too big for my computers. For those I made a tiny model with random weights and the same structure, and checked that
+instead. They're marked with a star.
 
-| architecture | models | GGUF | Hugging Face directory |
-|---|---|---|---|
-| llama | Llama 2, Llama 3 (3.1, 3.2), Mistral, Mixtral (mixture of experts), TinyLlama, SmolLM2 | yes | yes |
-| qwen2 | Qwen2, Qwen2.5 | yes | yes |
-| qwen3 | Qwen3 | yes | yes |
-| qwen3moe | Qwen3 with experts in every block (Qwen3-30B-A3B) | yes | yes |
-| qwen2vl | Qwen2.5-VL (checked on Qwen2.5-VL-3B): qwen2's blocks with multi-section RoPE, and pictures through its projector file (a tower with window attention); RMSNorm with the file's epsilon | yes | yes, with its own tower (Qwen2_5_VLForConditionalGeneration) |
-| qwen3vl | Qwen3-VL (dense; checked on Qwen3-VL-8B): qwen3's blocks with Qwen 3.5's multi-section RoPE, and pictures through its projector file (or the directory's own tower), whose DeepStack features the first blocks add | yes | yes |
-| qwen35, qwen35moe | Qwen 3.5, dense (linear attention with a recurrent state) and with experts, and models built on them | yes | yes |
-| bert, nomic-bert, nomic-bert-moe | Encoders that make embeddings, with no chat (`tenslib::encoder::Encoder`; the products of the blocks on the GPU, the rest on the CPU): BERT (bge-small-en-v1.5; WordPiece), XLM-RoBERTa on the same graph (bge-m3, and the reranker bge-reranker-v2-m3 with its classification head; SentencePiece Unigram), nomic-bert (nomic-embed-text-v1.5; RoPE, gated feed-forward) and nomic-bert-moe (nomic-embed-text-v2-moe: eight experts, two used, in every second block; from a GGUF file without the publisher's experts' bias, which GGUF files leave out; from the publisher's directory with that bias and the exact GELU) | yes | BERT, XLM-RoBERTa and Nomic BERT encoders and rerankers (safetensors weights; a WordPiece `tokenizer.json` or a `sentencepiece.bpe.model`) |
-| qwen4exp | Qwen4-35B-A3B (checked on its UD-Q3_K_XL file) and Qwen3.8-Flash-Next (360 GB in BF16, so checked on a small random model only): qwen35moe's blocks with hyper-connections (several residual streams, a mixer in place of each norm), QSA sparse attention and PLE n-gram embeddings; on a GPU the pass runs there but QSA's choice and attention and PLE's block, which run on the CPU, and with an F16 cache; its MTP block drafts (from the model's file or a file of its own); no pictures | yes | not yet |
-| qwen3next | Qwen3-Next (80B-A3B, Qwen3-Coder-Next): qwen35moe's blocks with its key heads shared by consecutive value heads. Checked on a small random model with the structure (no real checkpoint fits a desktop GPU); files written before the split of `ssm_in` are read too (the same bits as a newer file) | yes | yes (read without the MTP head: its tensors are left out) |
-| deepseek2 | DeepSeek-V2 and V2-Lite, and the DeepSeek-V3 class (checked on GLM-4.7-Flash; DeepSeek-V3, R1 and Kimi K2 use the same graph): multi-head latent attention, routed and shared experts | yes | DeepSeek-V2 and V2-Lite, and GLM-4.7-Flash with its MTP block; not yet DeepSeek-V3's FP8 checkpoints or the OCR and VL variants |
-| gpt-oss | gpt-oss-20b: attention sinks, window attention, MXFP4 experts | yes | yes (its MXFP4 experts repacked into GGUF's layout) |
-| gemma3 | Gemma 3 (text) | yes | yes |
-| gemma4 | Gemma 4 (text), including the 26B A4B mixture of experts | yes | yes |
-| phi3 | Phi-3 mini, Phi-3.5 mini, Phi-4 mini | yes | yes |
-| lfm2, lfm2moe | LFM2 and LFM2.5, dense and with experts (short convolutions with a small recurrent state) | yes | yes |
-| lfm3 | LFM3 | yes | yes |
-| spark2_5 | Spark X2.5 | yes | yes |
-| granite | Granite 3 and 4 (dense) | yes | yes |
-| smollm3 | SmolLM3 | yes | yes |
-| k2-horizon | K2-Horizon (dense) | yes | yes |
-| mellum | Mellum2 | yes | yes |
-| flint | Flint | yes | yes |
-| bailingmoe3 | Ling 3.0: mostly linear-attention (KDA) blocks, every fourth latent attention, with experts | yes | yes |
-| hunyuan-dense | Hunyuan dense (Hy-MT2-7B, a translation model): llama's blocks with the Q and K norms after RoPE | yes | yes |
-| inkling2_loop | Inkling-2-Mini (Thinking Machines; 128 experts, NVFP4): no RoPE (a learned relative-position bias), short convolutions, attention over depth in place of the residual stream, and a core of 12 layers run three times. Its own pass runs on the GPU (or the CPU), with as many experts there as fit; a GGUF file with NVFP4 experts. Its chat format, with thinking and tool calls, is tenschat's | yes | yes: its NVFP4 experts kept and repacked, its MXFP8 ones decoded |
-| deepseek4 | DeepSeek-V4 (Flash, Pro; far larger than this project's machines, so checked on a small random model of its structure, against a reference implementation: logits within 3e-6 over a 222-token prompt): four copies of the hidden state mixed by hyper-connections, attention over a sliding window plus compressed rows chosen by a lightning indexer, sinks, grouped low-rank output, experts routed by sqrt(softplus) or a token-hash table with a clamped SwiGLU; runs on the CPU (its products may use the GPU), text only, no MTP drafting | yes | yes: the published FP8 checkpoint (its FP8 weights dequantized and held as Q8_0) and its FP4 experts (repacked into MXFP4) |
-| deepseek41 | DeepSeek-V4.1 (Flash; checked the same way on a small random model, logits within 3e-6 of the reference over a 222-token prompt): deepseek4's blocks with the copies read one sublayer late, compressed rows made in listed source blocks and chosen by listed indexers within candidate blocks, and Engram's hashed n-gram embeddings; runs on the CPU (its products may use the GPU), text only | yes | yes: the published FP8 checkpoint (dequantized to BF16, exactly), its FP4 experts (MXFP4) and its Engram tables and keys, computed from the checkpoint |
-| glm5-next | GLM-5.3-Flash (checked on a small random model of its structure, against a reference implementation: logits within 1.2e-5 over a 222-token prompt): four hyper-connection copies read out by their mean, KDA linear-attention blocks and latent-attention blocks without RoPE over the positions a k-pool indexer selects, sigmoid-routed experts with clamped SwiGLU; runs on the CPU (its products may use the GPU), text only, no MTP drafting | yes | yes, the published FP8 checkpoint too (its FP8 weights dequantized to F32) |
-| muse-glimmer | Muse Glimmer (text; checked on Muse-Glimmer-30B at 4 bits and on a small random model of its structure): window blocks with RoPE and full blocks without positions, a sigmoid output gate, norms after both sublayers | yes | yes |
-| nemotron_h_moe | Nemotron 3.5 Lightning (text): Mamba-2, attention and mixture-of-experts blocks, one sublayer each; no positions in the attention blocks; squared-ReLU experts chosen by sigmoid scores. Files with latent expert inputs are refused for now; on the GPU the cache's keys and values are F16 | yes | yes |
+| Models | GGUF | Hugging Face folder |
+|---|---|---|
+| Llama 2 and 3 (3.1, 3.2), Mistral, Mixtral, TinyLlama, SmolLM2 | yes | yes |
+| Qwen2, Qwen2.5, Qwen3, Qwen3-30B-A3B | yes | yes |
+| Qwen 3.5, with and without experts | yes | yes |
+| Qwen3-Next, Qwen3-Coder-Next * | yes | yes |
+| Qwen4-35B-A3B, Qwen3.8-Flash-Next | yes | not yet |
+| Qwen2.5-VL, Qwen3-VL (dense) | yes | yes |
+| Gemma 3 (text), Gemma 4 | yes | yes |
+| Phi-3 mini, Phi-3.5 mini, Phi-4 mini | yes | yes |
+| gpt-oss-20b | yes | yes |
+| DeepSeek-V2, V2-Lite, GLM-4.7-Flash | yes | yes |
+| DeepSeek-V3, R1, Kimi K2 (not tried) | yes | not yet |
+| DeepSeek-V4, V4.1 and GLM-5.3-Flash * | yes | yes |
+| LFM2, LFM2.5, LFM3 | yes | yes |
+| Granite 3 and 4 (dense) | yes | yes |
+| Muse Glimmer (text), Nemotron 3.5 Lightning (text) | yes | yes |
+| Inkling-2-Mini | yes | yes |
+| SmolLM3, Spark X2.5, K2-Horizon (dense), Mellum2, Flint, Ling 3.0 | yes | yes |
+| Hunyuan dense (Hy-MT2-7B, for translating) | yes | yes |
+| **For embeddings and reranking:** Qwen3-Embedding, BERT (bge), XLM-RoBERTa (bge-m3, bge-reranker-v2-m3), nomic-embed-text | yes | yes |
+
+\* Checked on a tiny model, as the real one is too big for my computers.
+
+"Yes" doesn't mean every file of it works. The [details for each model](#details-for-each-model) are further down.
 
 **Pictures** work with Qwen 3.5, Qwen3-VL, Qwen2.5-VL and Gemma 4 (E2B, E4B and the larger ones), using a projector file or the Hugging Face folder.
 Audio and video don't work yet.
@@ -66,7 +58,7 @@ A folder with `config.json`, `*.safetensors`, and `tokenizer.json` or `tokenizer
 tokens come from `generation_config.json`, as in transformers.
 
 - **Already quantised folders** (bitsandbytes, GPTQ, AWQ) don't work. The exceptions are gpt-oss (MXFP4) and Inkling-2 (NVFP4 and MXFP8), and the FP8
-  ones in the table.
+  ones of DeepSeek-V4, V4.1 and GLM-5.3-Flash.
 - **Folders that hold several models in one** only work for Qwen 3.5, Gemma 4, Qwen3-VL and Qwen2.5-VL.
 - **Large MoE models can need disk space.** Some folders store every expert separately, and tenslib needs them joined up. If that would take more than half
   of your free memory, it writes them to temporary files in `~/.cache/tenslib` (or `$XDG_CACHE_HOME/tenslib`). For Qwen3-30B-A3B that's 57 GB. The space is
@@ -98,3 +90,65 @@ presence penalties, and set a seed. DRY and infill aren't there yet.
 
 A `Session` remembers the conversation, so each new turn only reads what's new. Models that keep a running state (Qwen 3.5, LFM2) can't rewind it, so it's
 saved after each prompt. A new turn then only reads the last reply and your new message.
+
+## Details for each model
+
+This is for when you want to know exactly what's covered, or you're working on the code. The names in brackets are the ones GGUF files use
+(`general.architecture`).
+
+### Qwen
+
+- **Qwen2 and Qwen3** (`qwen2`, `qwen3`, `qwen3moe`): nothing unusual. Qwen3-30B-A3B has experts in every block.
+- **Qwen2.5-VL** (`qwen2vl`): checked on the 3B. Its picture part looks at the picture in windows.
+- **Qwen3-VL** (`qwen3vl`): checked on the 8B. Some of what the picture part sees is added into the model's first blocks (DeepStack).
+- **Qwen 3.5** (`qwen35`, `qwen35moe`): most blocks use linear attention, which keeps a running state instead of remembering every token.
+  Models built on it work too.
+- **Qwen3-Next** (`qwen3next`): Qwen 3.5's blocks, with key heads shared between value heads. Older files, from before `ssm_in` was split in
+  two, give the same results as newer ones. The MTP block isn't read from a Hugging Face folder.
+- **Qwen4-35B-A3B and Qwen3.8-Flash-Next** (`qwen4exp`): Qwen 3.5's blocks with several additions.
+  - Several copies of the hidden state side by side, mixed at each step (hyper-connections).
+  - Attention that picks which tokens to look at (QSA), and a table of word patterns (PLE). Choosing the tokens and looking up the table
+    are done on the processor, and so is QSA's attention in exact mode.
+  - The cache is always 16-bit on a graphics card.
+  - The MTP block can guess ahead, from the model's file or one of its own.
+  - Pictures don't work yet.
+  - I checked Qwen4-35B-A3B with the UD-Q3_K_XL file. Qwen3.8-Flash-Next is 360 GB at full size, so its results were checked on a tiny model.
+    The real one does run, as a 1-bit file (UD-IQ1_S) on a 16 GB card.
+
+### DeepSeek and GLM
+
+- **DeepSeek-V2 and GLM-4.7-Flash** (`deepseek2`): checked on the real models. DeepSeek-V3, R1 and Kimi K2 are built the same way, so their GGUF
+  files should work, but I haven't been able to try one. From Hugging Face folders, DeepSeek-V3's FP8 files and the OCR and vision versions
+  don't work yet. GLM-4.7-Flash's MTP block does.
+- **DeepSeek-V4** (`deepseek4`), **V4.1** (`deepseek41`) and **GLM-5.3-Flash** (`glm5-next`):
+  - They run on the processor, and a graphics card can help with the matrix products. Text only, and the MTP block isn't used.
+  - The folders as published work. They store weights in FP8, which are turned into Q8_0 for V4, BF16 for V4.1 (which loses nothing) and F32
+    for GLM. The FP4 experts of V4 and V4.1 become MXFP4.
+  - On the tiny models, the scores were within 3e-6 of a reference implementation for V4 and V4.1, and 1.2e-5 for GLM, over a 222-token prompt.
+  - What's inside, for the curious. **V4:** four copies of the hidden state, a sliding window plus compressed older rows picked by an indexer, and
+    experts chosen by score or from a table of tokens. **V4.1:** the same with the copies read one step later, and a hashed table of word
+    patterns (Engram). **GLM-5.3-Flash:** four copies averaged at the end, a mix of linear and latent attention, and an indexer that picks
+    positions.
+
+### Others
+
+- **Gemma 4** (`gemma4`): includes the 26B A4B, which has experts.
+- **gpt-oss** (`gpt-oss`): the MXFP4 experts in the Hugging Face folder are rearranged the way GGUF has them, with no change to the values.
+- **LFM2 and LFM2.5** (`lfm2`, `lfm2moe`): with and without experts. They use short convolutions with a small running state.
+- **Ling 3.0** (`bailingmoe3`): mostly linear attention, with latent attention in every fourth block, and experts.
+- **Muse Glimmer** (`muse-glimmer`): checked on the 30B at 4 bits, and a tiny model.
+- **Nemotron 3.5 Lightning** (`nemotron_h_moe`): a mix of Mamba-2, attention and expert blocks. The cache is always 16-bit on a graphics card.
+  Files whose experts take a smaller (latent) input are refused for now.
+- **Inkling-2-Mini** (`inkling2_loop`): 128 experts, and 12 layers that are run three times over. It runs on a graphics card with as many experts
+  there as fit. From a Hugging Face folder the NVFP4 experts are kept as they are, and the MXFP8 ones are decoded.
+- **Hunyuan dense** (`hunyuan-dense`): Llama's blocks, with the query and key norms after the rotary positions.
+
+### Embeddings and reranking
+
+The BERT family (`bert`, `nomic-bert`, `nomic-bert-moe`) runs through `tenslib::encoder::Encoder`. These don't chat. The matrix products run on a
+graphics card, and the rest on the processor.
+
+- **Checked on** bge-small-en-v1.5, bge-m3, bge-reranker-v2-m3, nomic-embed-text-v1.5 and nomic-embed-text-v2-moe.
+- **Hugging Face folders** need safetensors weights, and a WordPiece `tokenizer.json` or a `sentencepiece.bpe.model`.
+- **nomic-embed-text-v2-moe** has eight experts, two of them used, in every second block. GGUF files of it leave out the experts' bias. The
+  Hugging Face folder has it, and uses the exact GELU, so its results are closer to the original.

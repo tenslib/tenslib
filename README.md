@@ -181,11 +181,15 @@ Audio and video aren't supported yet.
 ## Exact and fast
 
 <!-- speed:tenslib modes -->
-| | exact | fast (the default) |
+| | Exact | Fast (the default) |
 |---|---|---|
-| arithmetic | every product and sum in float32, in one defined order, with the weights decoded exactly | before each product with quantised weights the activations are rounded to 8-bit integers in blocks of 32 or 256 values and multiplied as integers; with BF16 weights they are rounded to bfloat16; on the GPU, a prompt's attention rounds to f16, and Qwen 3.5's prompts use a chunked delta rule on RTX 30 series and later cards ([docs/modes.md](docs/modes.md) lists them all) |
-| the same reply on every device (with the same seed) | yes, bit for bit | each device repeats its own results, but the CPU's and the GPU's can differ |
-| speed (a mid-range RTX 50 series GPU (16 GB) and an 8-core 10th-generation Intel desktop CPU) | the reference the fast mode is measured against | on the GPU, generation 12% faster than exact (-1% to 63%) and prompts 4.4 times as fast (1.0 to 8.7), median of 26 models; on the CPU, generation 1% faster (-2% to 13%) and prompts 1.7 times as fast (0.9 to 2.3), median of 8 |
+| The same reply on every device (with the same seed) | yes, to the last bit | not always |
+| Reading a prompt on a graphics card | | 4.4 times as fast (1.0 to 8.7) |
+| Writing a reply there | | 12% faster (-1% to 63%) |
+| Reading a prompt on the processor | | 1.7 times as fast (0.9 to 2.3) |
+| Writing a reply there | | 1% faster (-2% to 13%) |
+
+(The middle of 26 models on a mid-range RTX 50 series GPU (16 GB), and of 8 on an 8-core 10th-generation Intel desktop CPU, with the lowest and highest.)
 <!-- speed:end -->
 
 The rounding in fast mode moves the model's scores by about 0.2 to 1.2 on most models. You'd rarely notice, but where two words
