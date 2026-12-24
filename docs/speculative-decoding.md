@@ -1,71 +1,75 @@
-# Speculative decoding
+# Guessing ahead (speculative decoding)
 
-`SessionOptions::draft` gives a session a smaller model with the same vocabulary (`DraftOptions`). The draft
-proposes up to `max_tokens` tokens (3 by default), each its most likely; the session's model checks them all in
-one call, and the sampler draws each position's token from the model's own probabilities in turn, exactly as it
-would without a draft, keeping the proposals while they are what it draws. The first token that differs becomes the
-next token, and both models' caches go back to the tokens kept.
+A model writes one token at a time, and each one means reading the whole model from memory. If something quicker can guess the next
+few tokens, the model can check them all in one go, which costs little more than working out one.
 
-So the reply is the model's own, token for token, with any sampling settings; only the speed changes. It pays where
-the model is slow to step and the draft guesses it well: for example Llama-3.1-8B drafted by Llama-3.2-1B, or
-Qwen3.5-4B by Qwen3.5-0.8B, generate about one and a half times as fast.
+**The reply is still the model's own.** Each token is drawn from the model's own probabilities, just as it would be without
+guessing, and a guess is only kept if it's the token that was drawn. The first wrong guess, and everything after it, is thrown away.
 
-## Exactly the same reply
+There are four ways to guess. Only one is used at a time: a draft model or Gemma 4 assistant if you give one, then the model's MTP
+block, then the conversation itself.
 
-- **In the exact mode**, always: a token's logits do not depend on the tokens computed with it.
-- **In the fast mode**, on dense models. A mixture of experts' products differ a little with the tokens computed
-  together, as a prompt's do with where it is cut. And a model larger than the GPU has less room beside its
-  draft, so a few more of its matrices stay on the CPU, which rounds differently; its reply matches the reply
-  without a draft when both are given the same `gpu_weight_bytes`.
+| Way | How to turn it on | Good for |
+|---|---|---|
+| A smaller model | `SessionOptions::draft` | a big, slow model with a small one from the same family |
+| A Gemma 4 assistant | `SessionOptions::draft` | Gemma 4 |
+| The model's own MTP block | `SessionOptions::mtp` | Qwen 3.5, 3.6 and Qwen4 files that have one |
+| The conversation itself (prompt lookup) | `SessionOptions::lookup` | editing code or text, quoting |
 
-Models with a recurrent state (Qwen 3.5, LFM2) keep their states after each token of a check in GPU memory, and go
-back to the state after the tokens kept; nothing is computed differently.
+## A smaller model
 
-## When it is not used
+The two models must share a vocabulary. The small one guesses up to `max_tokens` tokens (3 by default).
 
-With a warning saying why, where it would be slower or cannot work:
+Llama-3.1-8B with Llama-3.2-1B guessing, or Qwen3.5-4B with Qwen3.5-0.8B, writes about one and a half times as fast.
 
-- a draft of more than a quarter of the model's size (its steps cost what it saves);
-- a mixture of experts whose experts do not all fit on the GPU beside the draft (checking several tokens reads
-  several tokens' experts on the CPU);
-- the exact mode with products on the CPU (exact CPU products of several tokens cost about as much as each alone);
-- a model with a recurrent state held in CPU memory;
-- a draft with another vocabulary, or one that does not fit wholly on the GPU.
+It isn't used, and a warning says why, when it would be slower or can't work:
 
-## Other drafters
+- the small model is more than a quarter of the big one's size
+- it has another vocabulary, or doesn't fit wholly on the graphics card
+- the big model is an MoE whose experts don't all fit on the card beside it, as checking several tokens then means reading several
+  tokens' experts on the processor
+- it's exact mode with part of the work on the processor, where checking several tokens costs about as much as working them out
+- the big model keeps a running state (Qwen 3.5, LFM2) and that's in the computer's memory
 
-Whatever proposes the tokens, the check is the same, so the reply is the model's own
-in each case. Only one drafter is used at a time: a draft model or a Gemma 4 assistant, else the MTP block, else
-prompt lookup.
+## A Gemma 4 assistant
 
-**Prompt lookup** (`SessionOptions::lookup`, off by default; a program may turn it on for every request, as tensrun
-does): the tokens that followed the last time the reply's latest few tokens appeared in the conversation are
-proposed. It costs nothing to propose, so it pays wherever a reply repeats what is already there (editing code or
-text, quoting): two to three times as fast there, about as fast elsewhere. Not used under the same conditions as a
-draft model.
+Google makes small helper models for Gemma 4 (`google/gemma-4-E2B-it-assistant` and others). As GGUF files they're called
+`gemma4-assistant`, and some come in a model's repository as an "MTP" file. Give one as the draft (`DraftOptions`).
 
-**The model's own MTP block** (`SessionOptions::mtp`, the number of tokens to draft, 3 a good choice): Qwen 3.5, 3.6
-and Qwen4 files may keep a multi-token-prediction block after their language blocks (`nextn_predict_layers` 1;
-converted from the publisher's directory, or published as "MTP" files). It is run as a model of one block
-(`model::MtpHead`, on the model's GPU) with its own cache, fed each token with the model's hidden state of the
-position before (for Qwen4, all its residual streams); each draft is cut to the room left in the context and in the
-reply's token limit. Its drafts were checked round by round against a reference implementation's, on the models checked.
-The head may also come as a file of its own beside the model (the head's block, the embedding and the output, as
-unsloth publishes `mtp-Qwen4-35B-A3B-Q8_0.gguf`): given as the draft (`DraftOptions`), it drafts the same way. Room is
-kept on the GPU for the head where the whole model fits beside it. On Qwen3.5-4B (Q8_0, a mid-range RTX 50 series
-GPU) it makes generation in the fast mode 15% to 75% faster, depending on how predictable the reply is (79 tokens/s
-alone, 91 to 140 with it); in the exact mode, where a check of several tokens costs more, from 10% slower to a third
-faster. On a model as small as Qwen3.5-0.8B a step costs too little for it to pay. It needs the GPU (the model's
-recurrent state is kept after each token of a check there), is not used where some of a mixture's experts are on the
-CPU (a check then reads each token's experts there: Qwen4-35B-A3B on a 16 GB GPU went from 59 tokens/s to 47 to 65),
-and is not used beside a draft model.
+An assistant has no memory of its own. It looks at the big model's, along with what that model made of the last token
+(`model::Assistant`), so it's small and quick. On a graphics card, the whole of the big model must be there.
 
-**A Gemma 4 assistant** (given as the draft: `DraftOptions`): Google publishes small assistant models beside Gemma 4
-(`google/gemma-4-E2B-it-assistant` and others; `gemma4-assistant` GGUF files, converted from the publisher's
-directory or shipped in a model's repository as an "MTP" file). An assistant has no cache of its own: its few blocks
-compute a query only and attend to the model's own stored keys and values, fed with the model's embedding of a token
-and its hidden state of the position before (`model::Assistant`). Every draft step is at the same position, and
-nothing is kept between rounds. It runs where the model's cache is (on the GPU, the whole model must be there), with
-the model's mode. On gemma-4-E2B-it (Q8_0, a mid-range RTX 50 series GPU) it makes generation in the fast mode about
-25% faster with one proposal at a time, about 58% of them kept; in the exact mode a check of several tokens of so
-small a model costs nearly what it saves, and generation is slower.
+gemma-4-E2B-it (Q8_0, on an RTX 5060 Ti) writes about 25% faster in fast mode with one guess at a time, and about 58% of the guesses
+are right. In exact mode it's slower.
+
+## The model's own MTP block
+
+Some Qwen 3.5, 3.6 and Qwen4 files have an extra block made for guessing (multi-token prediction). Set `SessionOptions::mtp` to how
+many tokens it should guess: 3 is a good choice. If the block comes as a separate file, such as `mtp-Qwen4-35B-A3B-Q8_0.gguf`, give
+that as the draft instead.
+
+Qwen3.5-4B (Q8_0, on an RTX 5060 Ti) goes from 79 tokens a second to between 91 and 140 in fast mode, depending on how predictable
+the reply is. In exact mode it's anywhere from 10% slower to a third faster.
+
+It needs a graphics card. It isn't used when some of an MoE model's experts are in the computer's memory (Qwen4-35B-A3B on a 16 GB
+card went from 59 tokens a second to between 47 and 65), or beside a draft model. It isn't worth it on very small models such as
+Qwen3.5-0.8B.
+
+In the code it's `model::MtpHead`: a model of one block with its own cache, given each token along with the big model's hidden state
+from the position before (for Qwen4, all of its residual streams). I checked its guesses round by round against a reference
+implementation.
+
+## The conversation itself
+
+This looks for the last place the same few tokens came up, and guesses that what followed will follow again. It costs nothing to
+try. Where a reply repeats something it's two to three times as fast, and elsewhere about the same.
+
+It's off by default in the library (tensrun turns it on). It isn't used in the same cases as a smaller model.
+
+## Is it really the same reply?
+
+- **In exact mode, always.**
+- **In fast mode, yes for ordinary models.** An MoE model's results change very slightly with how many tokens are worked out
+  together, so its reply can change now and then.
+- **A model too big for the card** has less room when there's a draft model beside it, so a bit more of it runs on the processor,
+  which rounds differently. Give both runs the same `gpu_weight_bytes` if you want to compare them.

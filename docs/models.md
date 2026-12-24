@@ -1,9 +1,11 @@
-# Supported models and files
+# What tenslib can run
 
-## Architectures
+## Models
 
-Every architecture runs on the CPU and on an NVIDIA GPU, in both modes, with the same results on each in the exact
-mode.
+These all run on the processor and with a graphics card, in both modes. In exact mode the results are the same on each.
+
+A few are far too big for my computers. For those I made a tiny model with random weights and the same structure, and compared that with a
+reference implementation. The table says which.
 
 | architecture | models | GGUF | Hugging Face directory |
 |---|---|---|---|
@@ -39,56 +41,60 @@ mode.
 | muse-glimmer | Muse Glimmer (text; checked on Muse-Glimmer-30B at 4 bits and on a small random model of its structure): window blocks with RoPE and full blocks without positions, a sigmoid output gate, norms after both sublayers | yes | yes |
 | nemotron_h_moe | Nemotron 3.5 Lightning (text): Mamba-2, attention and mixture-of-experts blocks, one sublayer each; no positions in the attention blocks; squared-ReLU experts chosen by sigmoid scores. Files with latent expert inputs are refused for now; on the GPU the cache's keys and values are F16 | yes | yes |
 
-Pictures for Qwen 3.5, Qwen3-VL, Qwen2.5-VL and Gemma 4 (E2B, E4B and the larger ones), through a projector file or
-the directory's own tower (the README's "Pictures"); no audio or video.
+**Pictures** work with Qwen 3.5, Qwen3-VL, Qwen2.5-VL and Gemma 4 (E2B, E4B and the larger ones), using a projector file or the Hugging Face folder.
+Audio and video don't work yet.
 
-## Model files
+## Files
 
-- **GGUF**, in every GGUF number format: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, the K formats (Q2_K to Q6_K),
-  MXFP4, NVFP4 and F8_E4M3 (each with its per-tensor or per-expert `.scale`), and the IQ and TQ formats (27 block
-  formats in all). On the GPU the weights stay in their stored format (every one but Q1_0 and Q2_0), so a model
-  takes about its file size in GPU memory. A model split into parts (`...-00001-of-00003.gguf`) opens by its first
-  part, the others found beside it by name, or from a list in `SessionOptions::parts` where a store names them
-  otherwise (Ollama's blobs).
-- **Hadamard-folded GGUF files** (`prism.hadamard.*`, PrismML's Bonsai files such as Ternary-Bonsai-2-9B-Q2_0): the
-  folded weights' inputs and the latent token embeddings are rotated by the file's Hadamard transform, for llama,
-  qwen3, qwen35, qwen3next and lfm3 files. The forward pass runs on the CPU, with the matrix products on the GPU
-  where its kernels take the format (Q2_0 and Q1_0 from tensmath-cuda 0.2.2); folded experts are not read yet.
-  PrismML's own number formats (PQ2_0, PTQ1_0 and the others) are refused.
-- **safetensors** files.
-- **Hugging Face directories** (`config.json`, `*.safetensors`, and `tokenizer.json` or a SentencePiece
-  `tokenizer.model`), read as they are: nothing is converted on disk. tenslib describes the directory in GGUF terms
-  in memory, including the values derived from `config.json` (Llama 3's RoPE factors, the partial-RoPE factors of
-  Gemma 4 and LFM3, Phi's long and short RoPE factors). Sampling defaults and stop tokens come from
-  `generation_config.json`, as in transformers. A Qwen3 reranker (Qwen3-Reranker-0.6B) is read with the "yes" and
-  "no" rows of its output head as `cls.output` and the named `rerank` template (`Session::rerank`). A mixture of
-  experts stored one tensor per expert has its experts stacked, block by block; where the stacks come to more than
-  half the memory free (Qwen3-30B-A3B's are 57 GB), they are written to files in the cache directory
-  (`$XDG_CACHE_HOME/tenslib`, else `~/.cache/tenslib`), deleted at once and read through a mapping, so that disk
-  space as large as the stacks is needed while the model is open. Not read: quantised checkpoints (bitsandbytes,
-  GPTQ, AWQ) but gpt-oss's MXFP4 and Inkling-2's NVFP4 and MXFP8 experts, and composite checkpoints other than Qwen
-  3.5's, Gemma 4's, Qwen3-VL's and Qwen2.5-VL's.
+### GGUF
 
-By default a file must follow its format strictly. `ReadOptions` accepts files that break rules where they can still
-be read, with a warning; files with odd vocabulary keys (an out-of-range special token id, unknown token types) load
-with a warning in either case.
+Every GGUF number format works: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, the K formats (Q2_K to Q6_K), MXFP4, NVFP4 and F8_E4M3 (with their
+`.scale` tensors, for a whole tensor or for each expert), and the IQ and TQ formats. That's 27 block formats.
 
-## Tokenizers, chat templates and sampling
+On a graphics card the weights stay as they are in the file (except Q1_0 and Q2_0), so a model takes up about as much memory as its file.
 
-- **GGUF vocabularies**: BPE with every GGUF pre-tokenizer type (all 64: Llama 3, Qwen, DeepSeek, Mistral's
-  Tekken and the rest) and SentencePiece-style vocabularies (Llama 2), with token attributes and end-of-generation
-  tokens. Not yet: the bert, t5, rwkv, plamo and hybriddna vocabulary kinds (refused when loading).
-- **Hugging Face `tokenizer.json`** (BPE, Unigram, WordPiece, WordLevel) with `tokenizer_config.json` and the other
-  files beside it; a directory with only a SentencePiece `tokenizer.model` is tokenised with that model's own
-  vocabulary and scores.
-- **Chat templates**: the model's own Jinja template, rendered in a sandbox with no access to files, processes or
-  the network, with the Python string methods real templates use.
-- **Sampling**: a configurable chain of samplers: temperature (and dynamic temperature), top-k, top-p, min-p,
-  typical, top-n-sigma, XTC, mirostat, adaptive-p and the repeat, frequency and presence penalties, with a seed. Not
-  yet: DRY and infill.
+If a model is split into parts (`...-00001-of-00003.gguf`), open the first and the others are found by name. If they're called something else, as in
+Ollama's store, list them in `SessionOptions::parts`.
 
-## Sessions
+**PrismML's Bonsai files** (such as Ternary-Bonsai-2-9B-Q2_0) store some weights folded, with a Hadamard transform. These work for llama, qwen3, qwen35,
+qwen3next and lfm3 models. They run on the processor, with the matrix products on the graphics card. Folded experts, and PrismML's own number formats
+(PQ2_0, PTQ1_0 and the others), don't work yet.
 
-`session::Session` keeps a conversation: it renders the template, reuses the cached prefix of the conversation
-between turns, and streams the reply's text as it becomes final. For models with a recurrent state (Qwen 3.5,
-LFM2) it keeps that state after each prompt, so a new turn runs only the last reply and the new message.
+### Hugging Face folders
+
+A folder with `config.json`, `*.safetensors`, and `tokenizer.json` or `tokenizer.model` is read as it is, with no converting. Sampling settings and stop
+tokens come from `generation_config.json`, as in transformers.
+
+- **Already quantised folders** (bitsandbytes, GPTQ, AWQ) don't work. The exceptions are gpt-oss (MXFP4) and Inkling-2 (NVFP4 and MXFP8), and the FP8
+  ones in the table.
+- **Folders that hold several models in one** only work for Qwen 3.5, Gemma 4, Qwen3-VL and Qwen2.5-VL.
+- **Large MoE models can need disk space.** Some folders store every expert separately, and tenslib needs them joined up. If that would take more than half
+  of your free memory, it writes them to temporary files in `~/.cache/tenslib` (or `$XDG_CACHE_HOME/tenslib`). For Qwen3-30B-A3B that's 57 GB. The space is
+  given back when the model closes.
+- **Qwen3-Reranker-0.6B** works as a reranker, with `Session::rerank`.
+
+### Files that break the rules
+
+Normally a file has to follow its format properly, or it's refused. `ReadOptions` lets you accept ones that don't, where they can still be read, and you get
+a warning. Small oddities in the vocabulary, such as a special token number that's out of range, only ever give a warning.
+
+## Tokenizers
+
+- **In GGUF files:** BPE with every GGUF pre-tokenizer (all 64 of them: Llama 3, Qwen, DeepSeek, Mistral's Tekken and the rest), SentencePiece (Llama 2),
+  Unigram (bge-m3) and WordPiece (BERT). The rwkv, plamo2 and hybriddna kinds don't work, and are refused when you load the model.
+- **In Hugging Face folders:** a `tokenizer.json` with a BPE model, along with the settings in the files beside it, or a SentencePiece `tokenizer.model`.
+  The embedding models in the table also work with their WordPiece or Unigram ones.
+
+## Chat templates
+
+The model's own template is used. It runs in a sandbox, so it can't reach your files, other programs or the network.
+
+## Sampling
+
+You can combine temperature (and dynamic temperature), top-k, top-p, min-p, typical, top-n-sigma, XTC, mirostat, adaptive-p, and the repeat, frequency and
+presence penalties, and set a seed. DRY and infill aren't there yet.
+
+## Conversations
+
+A `Session` remembers the conversation, so each new turn only reads what's new. Models that keep a running state (Qwen 3.5, LFM2) can't rewind it, so it's
+saved after each prompt. A new turn then only reads the last reply and your new message.
