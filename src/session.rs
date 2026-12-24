@@ -1647,16 +1647,59 @@ fn place(
             }
             _ => 0,
         };
+        let stores_room = store;
+        // Of the stores' room, what a long prompt needs to be read block by block (`Model::forward_by_block`), where the
+        // memory left free anyway does not hold it. DECISION: the prompts gain far more than the replies lose. Tokens a
+        // second for a prompt of 3,490 tokens and a reply (fast mode, RTX 5060 Ti), the stores whole and with this left:
+        // gemma-4-26B Q4_K_M on 8 GiB 453 / 56 and 1,366 / 52, on 11 GiB 648 / 87 and 1,721 / 85; Qwen4-35B-A3B on 7 GiB
+        // 302 / 41 and 605 / 45. Not in the exact mode, whose prompts its arithmetic holds back, nor for more than a
+        // tenth of the stores, nor where the caller says how large they are.
+        let store = match (store, model.expert_store_shape()) {
+            (1.., Some((_, block_bytes, _)))
+                if expert_store == ExpertStore::Auto && model.precision() == crate::model::Precision::Fast =>
+            {
+                let for_experts = room.saturating_sub(kv + SMALL_TENSORS + expert_staging + core);
+                let (beyond, with_stores) = model.left_of_experts_room(for_experts - store);
+                // Free when a prompt begins, whatever is placed: the working memory's reserve and the room for copies;
+                // and what the whole blocks leave. The small tensors' allowance goes on what is not counted.
+                let free = PROMPT_WORKING_BYTES as u64 + (128 << 20) + expert_staging + beyond;
+                let held = |store: u64| store / (with_stores as u64).max(1);
+                let tokens = LONG_PROMPT.min(*n_ctx);
+                let mut left = store;
+                // A smaller store holds less of a block, whose copies then take more: twice is enough.
+                for _ in 0..2 {
+                    let missing = block_bytes.saturating_sub(held(left));
+                    let wanted = model.prompt_room(&gpu, tokens, missing, expert_staging).unwrap_or(0);
+                    left = store.saturating_sub(wanted.saturating_sub(free));
+                }
+                let missing = block_bytes.saturating_sub(held(left));
+                log::debug!(
+                    "a prompt of {tokens} tokens block by block: {} MiB expected free, {} MiB wanted for {} MiB of a block's \
+                     copies, {} of {} MiB of the stores to be left",
+                    free >> 20,
+                    model.prompt_room(&gpu, tokens, missing, expert_staging).unwrap_or(0) >> 20,
+                    missing >> 20,
+                    (store - left) >> 20,
+                    store >> 20
+                );
+                if store - left <= store / 10 { left } else { store }
+            }
+            _ => store,
+        };
         if store > 0 {
             model.set_expert_cache(store);
-            log::debug!("{} MiB of the GPU left for stores of the experts in CPU memory", store >> 20);
+            log::debug!(
+                "{} MiB of the GPU left for stores of the experts in CPU memory, and {} MiB of their room for long prompts",
+                store >> 20,
+                (stores_room - store) >> 20
+            );
         }
         let limit = if whole_fits {
             None
         } else if experts_split && stream_experts {
-            Some(room - kv - SMALL_TENSORS - expert_staging - store)
+            Some(room - kv - SMALL_TENSORS - expert_staging - stores_room)
         } else if experts_split {
-            Some(room - kv - SMALL_TENSORS - store)
+            Some(room - kv - SMALL_TENSORS - stores_room)
         } else if stream {
             Some(room - kv - SMALL_TENSORS - staging)
         } else {
@@ -1871,6 +1914,10 @@ fn place_on_metal(
     );
     Ok(if whole { format!("{device} ({name})") } else { format!("{device} ({name}; matrix products only)") })
 }
+
+/// The prompt that placement leaves room to read block by block: longer ones are read in several passes of about as much.
+#[cfg(feature = "cuda")]
+const LONG_PROMPT: usize = 4096;
 
 /// How many tokens of a prompt the GPU pass of `model` takes in one call, with `cached` tokens in the cache and
 /// `tokens` more to come: the largest of 1024, 768, 512, 384 and 256 whose working memory stays within
@@ -4623,7 +4670,7 @@ impl Session {
                     ReadByBlock::Read(after, n, checkpoint) => {
                         logits = after;
                         if within && from < stable && stable < from + n {
-                            self.checkpoint = checkpoint;
+                            self.checkpoint = checkpoint.map(|c| *c);
                         } else if within && from + n == stable {
                             self.checkpoint = Some(self.cache.checkpoint()?);
                         }

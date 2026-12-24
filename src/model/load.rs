@@ -829,6 +829,8 @@ impl Model {
             #[cfg(feature = "cuda")]
             copy_room: 0,
             #[cfg(feature = "cuda")]
+            planned_for: None,
+            #[cfg(feature = "cuda")]
             measured_rates: None,
             precision: Precision::Exact,
             fp4_prompts: false,

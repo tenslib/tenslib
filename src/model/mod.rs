@@ -565,6 +565,9 @@ pub struct Model {
     /// The room left for the copies of streamed weights ([`Model::set_copy_room`]).
     #[cfg(feature = "cuda")]
     copy_room: u64,
+    /// The GPU this model is being placed on, while the room for its prompts is worked out ([`Model::prompt_room`]).
+    #[cfg(feature = "cuda")]
+    planned_for: Option<std::sync::Arc<kernels::gpu::Gpu>>,
     /// The rates measured for placement planning (`Model::measure_rates`), which streaming reuses.
     #[cfg(feature = "cuda")]
     measured_rates: Option<crate::plan::Rates>,

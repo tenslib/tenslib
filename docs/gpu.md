@@ -44,9 +44,10 @@ part.
 So tenslib does it the other way round. Every part goes through the first block, then every part goes through the second, and so
 on, and each block's weights are only copied once. The results are the same as sending the same parts through in turn.
 
-It needs some free memory on the card for the copies. If there isn't much, the parts get smaller, or it goes back to the obvious
-way. Qwen4 (qwen4exp), Inkling-2 (inkling2_loop) and Nemotron (nemotron_h_moe) always use the obvious way for now. To compare the
-two, `TENSLIB_BY_BLOCK=0` in the environment turns this off.
+It needs some free memory on the card for the copies. With an MoE model in fast mode, tenslib sets some aside when it loads, if that
+takes no more than a tenth of the room it would have used for experts. If there isn't enough, the parts get smaller, or it goes back
+to the obvious way. Inkling-2 (inkling2_loop) and Nemotron (nemotron_h_moe) always use the obvious way for now. To compare the two,
+`TENSLIB_BY_BLOCK=0` in the environment turns this off.
 
 ## Memory
 

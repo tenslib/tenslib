@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "tenslib"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "fancy-regex",
  "half",

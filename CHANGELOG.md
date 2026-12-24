@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0
+
+- **Long prompts to Qwen4 (qwen4exp) are read block by block**, as other models' have been since 0.4.1, where the model
+  does not fit on an NVIDIA GPU. RTX 5060 Ti, fast mode, a prompt of 3,874 tokens to Qwen4-35B-A3B (UD-Q3_K_XL), tokens a
+  second before and after: 224 to 817 with 7 GiB of the GPU free, 308 to 939 with 11 GiB.
+- **The next turn of a chat with Qwen4 reads only what is new.** The whole conversation was read again every turn (4,143
+  tokens in a test, now 273).
+- **Long prompts to other mixtures are faster at sizes of GPU memory where they had gained nothing.** The stores of
+  experts took nearly all the memory, and none was left to read a prompt block by block. Some is now set aside when the
+  model is loaded, in the fast mode: gemma-4-26B Q4_K_M with 8 GiB free 458 to 1,369, with 12 GiB 757 to 1,892;
+  Qwen3.5-35B-A3B Q4_K_M with 11 GiB free 534 to 1,649. The stores are at most a tenth smaller, and generation up to 12%
+  slower (most often under 5%). `SessionOptions::expert_store` with a size of your own sets nothing aside. In 66 cases (12
+  models, 3 to 15.3 GiB free) no prompt is slower than in 0.4.2.
+- In the fast mode a reply can differ from 0.4.2's where a prompt is cut into other parts. Exact-mode results are unchanged.
+
 ## 0.4.2
 
 - **Fixed: 0.4.1 could read a long prompt more slowly than 0.4.0** where little of an NVIDIA GPU was left beside a model

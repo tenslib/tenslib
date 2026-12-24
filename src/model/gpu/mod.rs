@@ -1003,10 +1003,16 @@ impl Model {
         }
         // qwen4exp: the residual is `streams` copies of each token's embedding (`hyper.rs`), which `x_gpu` holds from
         // here on (placed rows are the streams already).
-        if self.hyper.is_some() && !placed {
+        let in_streams = |x: crate::kernels::gpu::pool::PooledBuffer, n: usize| -> Result<_> {
+            if self.hyper.is_none() || placed {
+                return Ok(x);
+            }
             let mut r = gpu.scratch(n * streams * embd)?;
-            gpu.copy_cols(x_gpu.buffer(), embd, 0, streams, r.buffer_mut(), embd, 0, embd, n * streams, false)?;
-            x_gpu = r;
+            gpu.copy_cols(x.buffer(), embd, 0, streams, r.buffer_mut(), embd, 0, embd, n * streams, false)?;
+            Ok(r)
+        };
+        if by_block.is_none() {
+            x_gpu = in_streams(x_gpu, n)?;
         }
         // gemma4's per-layer vectors (`Model::per_layer_inputs`): the table's rows and their scale the same way,
         // the rest once x is there (below).
@@ -1193,8 +1199,6 @@ impl Model {
         // cut there ran before (`Session`). The steps of every other kind take all the tokens at once.
         // A model that only reads this cache (a Gemma 4 assistant) leaves its checkpoint to the model it belongs to.
         let asked = if c.reads_only() { None } else { kv.within.take() };
-        // qwen4exp's state on the CPU (PLE's, QSA's) cannot be cut inside a call: no checkpoint is made within one.
-        let asked = asked.filter(|_| self.hyper.is_none());
         if self.hyper.is_some() && (kv.types.0.is_quantised() || kv.types.1.is_quantised()) {
             return Err(Error::Unsupported {
                 path: Default::default(),
@@ -1207,6 +1211,10 @@ impl Model {
             None => None,
         };
         let split = split.filter(|_| made.is_some());
+        // qwen4exp's state on the CPU is cut back to the checkpoint after the call (`KvCache::take_checkpoint_within`).
+        if let Some(state) = hyper_state.as_deref_mut() {
+            state.back_to = split.map(|at| start + at);
+        }
         // A call split for a checkpoint keeps no window's states (it closes the window).
         let snap_slot = if split.is_some() || by_block.is_some() {
             kv.window_slot(0, usize::MAX)
@@ -1229,7 +1237,7 @@ impl Model {
                 let mut x = gpu.scratch(m * embd)?;
                 gpu.decode_rows(&self.token_embd, &tokens[first..first + m], x.buffer_mut(), 0)?;
                 scale_embedded(x.buffer_mut(), m)?;
-                xs.push(x);
+                xs.push(in_streams(x, m)?);
             }
         }
         let n_parts = by_block.map_or(1, |b| b.parts.len());
@@ -1339,6 +1347,7 @@ impl Model {
                         let hb = &hw.blocks[il];
                         if let Some(ple) = &hb.ple {
                             let state = hyper_state.as_deref_mut().expect("qwen4exp's state is lent to the GPU pass");
+                            let tokens = &tokens[skip..skip + n];
                             self.ple_gpu(gpu, hw, ple, x_gpu.buffer_mut(), tokens, state)?;
                         }
                         let mut inj = gpu.scratch(n * streams)?;
@@ -2080,7 +2089,7 @@ impl Model {
                             let state = hyper_state.as_deref_mut().expect("qwen4exp's state is lent to the GPU pass");
                             let caches = (&kv.k[source], &kv.v[source]);
                             let (hb, qb, sizes) = (h.buffer(), q.buffer(), (il, n, cached));
-                            let a = a.buffer_mut();
+                            let (a, rope4) = (a.buffer_mut(), &rope4[skip..skip + n]);
                             self.qsa_attention_gpu(
                                 gpu, indexer, hb, qb, caches, a, sizes, rope4, &cpos, state, kq_scale,
                             )?

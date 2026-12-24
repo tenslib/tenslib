@@ -269,6 +269,7 @@ mod tests {
             history_rows: 2,
             history_width: 1,
             spare: 2,
+            back_to: None,
         };
         // Three back would need a row before the first kept: refused, nothing changed.
         assert!(!state.truncate(4, 1));
@@ -276,6 +277,23 @@ mod tests {
         // Two back leaves the two rows that end at token 2.
         assert!(state.truncate(4, 2));
         assert_eq!((state.history.as_slice(), state.tokens.as_slice()), (&[1.0, 2.0][..], &[7, 8][..]));
+    }
+
+    /// A call with a checkpoint inside it keeps the rows after the checkpoint too, however long it is, and its state can
+    /// then be cut back there; a call without one keeps what the next call reads and the spare rows.
+    #[test]
+    fn ple_history_reaches_a_checkpoint_inside_a_call() {
+        let mut state = HyperState { history_rows: 2, history_width: 1, spare: 1, ..HyperState::empty(1, 1) };
+        assert_eq!(state.rows_to_keep(9), 3);
+        state.back_to = Some(4);
+        assert_eq!(state.rows_to_keep(9), 7);
+        // A checkpoint ahead of this part of the prompt, or fewer rows back than the spare ones, asks for no more.
+        assert_eq!((state.rows_to_keep(3), state.rows_to_keep(5)), (3, 3));
+        // The rows after tokens 3 to 9, and back to the checkpoint after token 4: the two rows that end there.
+        state.tokens = (1..=9).collect();
+        state.history = (3..=9).map(|t| t as f32).collect();
+        assert!(state.truncate(9, 4));
+        assert_eq!((state.history.as_slice(), state.tokens.as_slice()), (&[3.0, 4.0][..], &[1, 2, 3, 4][..]));
     }
 }
 
@@ -301,6 +319,9 @@ pub(crate) struct HyperState {
     /// How many rows beyond those `history` keeps, so that the cache can go back that many tokens
     /// ([`KvCache::prepare_rewind`]).
     pub(crate) spare: usize,
+    /// For the call in progress, the length a checkpoint is asked for inside it ([`KvCache::checkpoint_within`]):
+    /// `history` then also keeps the rows after it, so that the state after the call can be cut back to it.
+    pub(crate) back_to: Option<usize>,
 }
 
 impl HyperState {
@@ -312,6 +333,12 @@ impl HyperState {
             spare,
             ..HyperState::default()
         }
+    }
+
+    /// How many rows of the convolution's input to keep after a call that leaves `len` tokens: those the next call reads,
+    /// and those to go back by.
+    pub(crate) fn rows_to_keep(&self, len: usize) -> usize {
+        self.history_rows + self.spare.max(self.back_to.map_or(0, |at| len.saturating_sub(at)))
     }
 
     /// Whether [`HyperState::truncate`] can go back from `from` tokens to `to`: the convolution's history keeps the rows.
@@ -1139,10 +1166,18 @@ impl KvCache {
                 kv.made.take()
             });
             if let Some((len, saved)) = made {
+                // qwen4exp's state on the CPU, as it was after the first `len` tokens.
+                let mut hyper = self.hyper.clone();
+                if let Some(state) = &mut hyper {
+                    if !state.truncate(self.len(), len) {
+                        return None;
+                    }
+                    state.back_to = None;
+                }
                 return Some(Checkpoint {
                     len,
                     recurrent: self.recurrent.clone(),
-                    hyper: self.hyper.clone(),
+                    hyper,
                     gpu: Some(std::sync::Arc::new(saved)),
                     window: None,
                 });

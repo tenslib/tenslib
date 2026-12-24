@@ -321,9 +321,8 @@ impl Model {
                 r[t * width + ch] += gated[t * width + ch] + silu;
             }
         }
-        // The last `hist` rows are what the next call needs; `spare` more are kept for going back
-        // (`KvCache::prepare_rewind`).
-        let kept = (hist + state.spare).min(full.len() / width);
+        // The last `hist` rows are what the next call needs; more are kept for going back (`HyperState::rows_to_keep`).
+        let kept = state.rows_to_keep(first + n).min(full.len() / width);
         state.history = full[full.len() - kept * width..].to_vec();
         Ok(())
     }

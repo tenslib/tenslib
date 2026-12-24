@@ -163,6 +163,14 @@ impl Model {
         Some((blocks.len(), largest, largest / n_expert))
     }
 
+    /// What [`Model::place`] leaves of `room` bytes for experts, and how many blocks' experts it leaves on the CPU: the
+    /// blocks are taken in order, and one that does not fit is passed over for a smaller one after it.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn left_of_experts_room(&mut self, room: u64) -> (u64, usize) {
+        let (_, experts) = self.matrices_split_mut();
+        experts_left(room, experts.iter().map(|b| b.iter().map(|m| m.byte_len() as u64).sum()))
+    }
+
     /// Leaves `bytes` of GPU memory, already kept free of weights by the caller, for stores of the experts that stay
     /// in CPU memory (`gpu::expert_cache`); taken when the GPU pass is set up (`Model::enable_gpu_forward`).
     #[cfg(feature = "cuda")]
@@ -256,7 +264,12 @@ impl Model {
         return self.precision == Precision::Fast
             && self.config.mla.is_none()
             && n >= kernels::gpu::FLASH_FROM
-            && self.gpu_forward.as_ref().is_some_and(|g| g.gpu().flash_takes(d));
+            && self
+                .gpu_forward
+                .as_ref()
+                .map(|g| g.gpu())
+                .or(self.planned_for.as_ref())
+                .is_some_and(|g| g.flash_takes(d));
         #[cfg(not(feature = "cuda"))]
         {
             let _ = (d, n);
@@ -822,6 +835,12 @@ impl Drop for ReadAhead {
     }
 }
 
+/// [`Model::left_of_experts_room`] for blocks whose experts are `blocks` bytes each.
+#[cfg(feature = "cuda")]
+fn experts_left(room: u64, blocks: impl Iterator<Item = u64>) -> (u64, usize) {
+    blocks.fold((room, 0), |(left, out), bytes| if bytes <= left { (left - bytes, out) } else { (left, out + 1) })
+}
+
 /// The share of expert calls a store misses when it holds a fraction `f` of each block's experts: fitted to replies
 /// of 200 tokens on gemma-4-26B (Q4_K_M, Q8_0) and Qwen3.8-Flash-Next, stores starting from the first experts
 /// (2026-12-20; f 0.15 0.18, 0.31 0.11, 0.45 0.047, 0.56 0.026, 0.65 0.017).
@@ -890,6 +909,14 @@ pub(crate) fn expert_store_room(
 #[cfg(all(test, feature = "cuda"))]
 mod store_tests {
     use super::expert_store_room;
+
+    /// A block that does not fit is passed over, and a smaller one after it takes the room.
+    #[test]
+    fn a_smaller_block_takes_what_a_larger_one_leaves() {
+        assert_eq!(super::experts_left(100, [40, 70, 50, 20].into_iter()), (10, 2));
+        assert_eq!(super::experts_left(0, [40, 70].into_iter()), (0, 2));
+        assert_eq!(super::experts_left(200, [40, 70].into_iter()), (90, 0));
+    }
 
     /// The split the rule takes for the three measured cases, and none where the model fits or a store would be
     /// too small to hold two tokens' experts.
