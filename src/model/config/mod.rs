@@ -169,6 +169,8 @@ pub struct ModelConfig {
     pub glm5: Option<Glm5Config>,
     /// nemotron_h_moe's Mamba-2 sizes and block kinds; `None` for every other architecture.
     pub nemotron: Option<NemotronConfig>,
+    /// nemochonk's own sizes and block kinds; `None` for every other architecture.
+    pub nemochonk: Option<NemochonkConfig>,
     /// For each language block, whether it is linear attention (qwen35, bailingmoe3's KDA blocks) or a short
     /// convolution (lfm2); all false otherwise.
     pub recurrent: Vec<bool>,
@@ -323,6 +325,8 @@ pub struct PleConfig {
     pub kernel: usize,
     /// `ple.eos_token_id`: the token that ends an n-gram's context.
     pub eos: u32,
+    /// `ple.image_token_id`: what a picture's place counts as in an n-gram; the end token where a file has none.
+    pub image: u32,
     /// `embedding_length_per_layer_input`: the width of a hash head's embedding row.
     pub d: usize,
     /// `ple.layer_multipliers`: the hash's multiplier for each position of the n-gram.
@@ -455,6 +459,59 @@ impl NemotronConfig {
     /// A Mamba-2 head's size.
     pub fn head_size(&self) -> usize {
         self.d_inner / self.n_ssm_head
+    }
+}
+
+/// The feed-forward of a nemochonk block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChonkFfn {
+    /// None: the block is its mixer alone.
+    None,
+    /// `ffn_up`, the activation and `ffn_down`.
+    Dense,
+    /// The experts and the shared expert.
+    Experts,
+}
+
+/// NemoChonk's sizes beside the shared ones (architecture `nemochonk`).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct NemochonkConfig {
+    /// `hyper_connection.count`: the residual streams.
+    pub streams: usize,
+    /// The recurrent blocks' heads (`ssm.group_count`), a key's values (`ssm.state_size`), a value's
+    /// (`ssm.inner_size` over the heads) and the updates a token (3, fixed in the graph).
+    pub(crate) delta: crate::model::nemochonk::DeltaSizes,
+    /// `ssm.conv_kernel`: the convolution's taps.
+    pub d_conv: usize,
+    /// `ssm.decay_min`: the least log decay; 0: none.
+    pub decay_min: f32,
+    /// `moe_latent_size`: the experts' width.
+    pub latent: usize,
+    /// Whether the experts are chosen by the router's logits plus the bias (`router_bias_space` "logit"), not by their
+    /// sigmoids plus it ("score").
+    pub bias_on_logits: bool,
+    /// The activation's bound (16, fixed in the graph).
+    pub relu_clamp: f32,
+    /// `attention.indexer.head_count`, `key_length` and `top_k`, and the epsilon of its LayerNorms
+    /// (`attention.layer_norm_epsilon`).
+    pub idx_heads: usize,
+    /// See `idx_heads`.
+    pub idx_d: usize,
+    /// See `idx_heads`.
+    pub idx_top_k: usize,
+    /// See `idx_heads`.
+    pub ln_eps: f32,
+    /// Each block's feed-forward; its mixer is recurrent where `attention.head_count_kv` is 0
+    /// ([`ModelConfig::is_recurrent`]).
+    pub ffn: Vec<ChonkFfn>,
+}
+
+impl NemochonkConfig {
+    /// The convolution's channels: Q, then each update's K, then each update's V.
+    pub fn conv_channels(&self) -> usize {
+        let s = self.delta;
+        s.heads * (s.d + s.updates * (s.d + s.v))
     }
 }
 
@@ -748,6 +805,7 @@ impl ModelConfig {
             || arch.is_deepseek4()
             || arch == Architecture::Glm5Next
             || arch == Architecture::NemotronHMoe
+            || arch == Architecture::Nemochonk
         {
             uint("nextn_predict_layers").unwrap_or(0)
         } else {
@@ -793,6 +851,7 @@ impl ModelConfig {
                     | Architecture::Inkling2Loop
                     | Architecture::Glm5Next
                     | Architecture::NemotronHMoe
+                    | Architecture::Nemochonk
             ) || arch.is_qwen35()
                 || arch.is_deepseek4()
                 || arch.is_lfm2();
@@ -831,6 +890,7 @@ impl ModelConfig {
                 | Architecture::Inkling2Loop
                 | Architecture::Glm5Next
                 | Architecture::NemotronHMoe
+                | Architecture::Nemochonk
         ) || arch.is_deepseek4();
         if !latent && (d_v != d || (n_rot != d && !partial_rotation)) {
             return Err(rule(format!("key_length {d}, value_length {d_v}, rope.dimension_count {n_rot}")));
@@ -885,6 +945,7 @@ impl ModelConfig {
             | Architecture::Deepseek41
             | Architecture::Glm5Next
             | Architecture::NemotronHMoe
+            | Architecture::Nemochonk
             | Architecture::GptOss => (uint("expert_count").unwrap_or(0), per_layer("expert_used_count", 0)?),
             _ => (0, 0),
         };
@@ -989,6 +1050,21 @@ impl ModelConfig {
                 )));
             }
             (exp, uint("expert_shared_feed_forward_length").unwrap_or(0))
+        } else if arch == Architecture::Nemochonk {
+            // nemochonk: expert_feed_forward_length has a value a block, 0 where it has no experts; the shared expert is as
+            // wide as an expert.
+            // UPSTREAM llama.cpp b3c4781 src/models/nemochonk.cpp llama_model_nemochonk::load_arch_hparams
+            let widths = per_layer_values("expert_feed_forward_length", 0)?;
+            let exp = widths.iter().copied().max().unwrap_or(0);
+            if widths.iter().any(|&w| w != 0 && w != exp)
+                || exp > 0 && (n_expert == 0 || n_expert_used == 0 || n_expert_used > n_expert)
+            {
+                return Err(rule(format!(
+                    "{} has {n_expert} experts, {n_expert_used} used, of widths {widths:?}",
+                    key("expert_count")
+                )));
+            }
+            (exp, exp)
         } else if arch == Architecture::GptOss {
             // gpt-oss: expert_feed_forward_length and attention.sliding_window are required, and a file with 0
             // experts or 0 used is refused.
@@ -1358,6 +1434,26 @@ impl ModelConfig {
             }
             nemotron = Some(nm);
         }
+        let mut nemochonk = None;
+        if arch == Architecture::Nemochonk {
+            let kv_heads = per_layer_values("attention.head_count_kv", 0)?;
+            let widths = per_layer_values("feed_forward_length", 0)?;
+            let experts = per_layer_values("expert_feed_forward_length", 0)?;
+            let ck = archs::nemochonk(metadata, path, n_layer, &widths, &experts)?;
+            // UPSTREAM llama.cpp b3c4781 src/models/nemochonk.cpp llama_model_nemochonk::load_arch_hparams
+            gating = MoeGating::Sigmoid;
+            moe_renormalise = get("expert_weights_norm").and_then(TypedValue::as_bool).unwrap_or(false);
+            let scale = float("expert_weights_scale").unwrap_or(0.0);
+            moe_weights_scale = if scale == 0.0 { 1.0 } else { scale };
+            // Only an attention block keeps K and V, of one head.
+            for (il, layer) in layers.iter_mut().enumerate() {
+                (layer.n_head, layer.n_head_kv, layer.n_rot, layer.n_ff) = (n_head, kv_heads[il], 0, widths[il]);
+                if kv_heads[il] > 1 || d_v != d {
+                    return Err(rule(format!("block {il} has {} key heads of {d} and {d_v} values", kv_heads[il])));
+                }
+            }
+            nemochonk = Some(ck);
+        }
         let (mut n_layer_kv, mut n_embd_per_layer) = (n_layer, 0);
         if arch == Architecture::Gemma4 {
             let heads = per_layer_values("attention.head_count", 0)?;
@@ -1449,6 +1545,8 @@ impl ModelConfig {
         } else if let Some(nm) = &nemotron {
             // A Mamba-2 block keeps a recurrent state (sized by `ModelConfig::recurrent_sizes`).
             ([0; 4], nm.blocks.iter().map(|&b| b == NemotronBlock::Mamba).collect(), None)
+        } else if nemochonk.is_some() {
+            ([0; 4], layers.iter().map(|l| l.n_head_kv == 0).collect(), None)
         } else {
             ([0; 4], vec![false; n_layer], None)
         };
@@ -1594,6 +1692,7 @@ impl ModelConfig {
             deepseek4,
             glm5,
             nemotron,
+            nemochonk,
             recurrent,
             ssm,
             l_cache,
@@ -1612,6 +1711,11 @@ impl ModelConfig {
         })
     }
 
+    /// The width the experts work in: the model's, or below it in nemochonk (`moe_latent_size`).
+    pub fn expert_embd(&self) -> usize {
+        self.nemochonk.as_ref().map_or(self.n_embd, |ck| ck.latent)
+    }
+
     /// The sizes of a recurrent block's state in f32 values, (convolution history, state matrices):
     /// qwen35's linear attention, or lfm2's short convolution (the last `l_cache - 1` rows of B * X).
     /// `None` for a model without such blocks.
@@ -1625,6 +1729,9 @@ impl ModelConfig {
         } else if let Some(nm) = &self.nemotron {
             // nemotron_h_moe: the convolution's last d_conv - 1 inputs, and per head a head size by d_state state.
             Some(((nm.d_conv - 1) * nm.conv_channels(), nm.d_inner * nm.d_state))
+        } else if let Some(ck) = &self.nemochonk {
+            // nemochonk: the convolution's last d_conv - 1 inputs, and a key by value matrix a head.
+            Some(((ck.d_conv - 1) * ck.conv_channels(), ck.delta.heads * ck.delta.d * ck.delta.v))
         } else if let Some(ssm) = self.ssm {
             Some(((ssm.d_conv - 1) * ssm.conv_width(), ssm.n_v_heads * ssm.d_state * ssm.d_state))
         } else if self.l_cache > 0 {

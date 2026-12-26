@@ -30,12 +30,12 @@ if [ ! -f "$NVRTC" ]; then
     exit 1
 fi
 
-# Every kernel file is compiled for compute_75 (RTX 20 series on), except mma.cu, flash.cu, bf16.cu and delta.cu, whose tensor-core
+# Every kernel file is compiled for compute_75 (RTX 20 series on), except mma.cu, flash.cu, bf16.cu, delta.cu and vision_fast.cu, whose tensor-core
 # instructions need compute_80, and exact.cu, whose asynchronous copies (cp.async) do; tenslib loads
 # those modules only where the driver accepts them.
 arch_of() {
     case "$(basename "$1")" in
-        flash.cu | delta.cu) echo compute_80 ;;
+        flash.cu | delta.cu | vision_fast.cu) echo compute_80 ;;
         *) echo compute_75 ;;
     esac
 }

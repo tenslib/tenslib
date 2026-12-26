@@ -301,7 +301,7 @@ impl Model {
         meanwhile: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let c = &self.config;
-        let (embd, ff, k, n_expert) = (c.n_embd, c.n_ff_exp, c.n_expert_used, c.n_expert);
+        let (embd, ff, k, n_expert) = (c.expert_embd(), c.n_ff_exp, c.n_expert_used, c.n_expert);
         // Streamed experts (`Model::stream_rest_to`), for a prompt long enough that copying them in beats the
         // CPU (`Streaming::new`): the copies queued ahead, then the GPU's path below, which gives the CPU's bits.
         #[cfg(feature = "cuda")]
@@ -363,7 +363,7 @@ impl Model {
             gpu.download_f32(h, 0, &mut h_cpu)?;
             let r_cpu = match router_input {
                 Some(r) => {
-                    let mut v = vec![0.0f32; n * embd];
+                    let mut v = vec![0.0f32; n * c.n_embd];
                     gpu.download_f32(r, 0, &mut v)?;
                     Some(v)
                 }
@@ -387,13 +387,7 @@ impl Model {
                 down,
                 fused,
                 selection_bias,
-                if c.arch == crate::model::config::Architecture::NemotronHMoe {
-                    crate::model::ffn::ExpertAct::Relu2
-                } else if gelu {
-                    crate::model::ffn::ExpertAct::Gelu
-                } else {
-                    crate::model::ffn::ExpertAct::Swiglu
-                },
+                self.expert_act(gelu),
                 routed,
             )?;
             let computed = started.elapsed();
@@ -432,7 +426,6 @@ impl Model {
         {
             return self.experts_by_token(gpu, extra, router, gate, up, down, fused, h, router_input, o, n, gelu);
         }
-        let mut by = gpu.scratch(n * [2 * ff, embd].into_iter().max().unwrap_or(0))?;
         let mut logits_gpu = self.router_logits_on_gpu(gpu, router, extra, router_input.unwrap_or(h), n)?;
         // moe_combine's table: the experts' rows' tokens (`idx`), where each token's slots land among them
         // (`rows`), the slots' weights and down scales, then the runs (expert, first row, rows; three u32 each)
@@ -490,6 +483,8 @@ impl Model {
         gpu.upload_f32(&run_bits, table_gpu.buffer_mut(), runs_at)?;
 
         let total = n * k;
+        // Experts without a gate have one product before the activation, not two.
+        let u_values = |rows: usize| if fused || gate.is_some() { rows * ff } else { 1 };
         let mut hx = gpu.scratch(total * embd)?;
         gpu.gather_rows(h, hx.buffer_mut(), table_gpu.buffer(), 0, total, embd, n)?;
         let gelu_k = gelu.then(|| (2.0 / std::f32::consts::PI).sqrt());
@@ -508,7 +503,7 @@ impl Model {
             && grouped
         {
             let (mut g_buf, mut u_buf, mut outs) =
-                (gpu.scratch(total * ff)?, gpu.scratch(total * ff)?, gpu.scratch(total * embd)?);
+                (gpu.scratch(total * ff)?, gpu.scratch(u_values(total))?, gpu.scratch(total * embd)?);
             let mut x = MoeInput::new(hx.buffer(), total, embd, fast, fp4);
             let table = table_gpu.buffer();
             let (n_e, gs, us) = (n_expert, extra.gate_scales.as_ref(), extra.up_scales.as_ref());
@@ -786,7 +781,9 @@ impl Model {
             return gpu.moe_combine(o, outs.buffer(), table, rows_at, weights_at, n, k, embd, None);
         }
         assert!(!biased, "gpt-oss's experts take the grouped products above");
-        let (mut g_buf, mut u_buf, mut outs) = (gpu.scratch(n * ff)?, gpu.scratch(n * ff)?, gpu.scratch(total * embd)?);
+        let mut by = gpu.scratch(n * [2 * ff, embd].into_iter().max().unwrap_or(0))?;
+        let (mut g_buf, mut u_buf, mut outs) =
+            (gpu.scratch(n * ff)?, gpu.scratch(u_values(n))?, gpu.scratch(total * embd)?);
         let sc = |l: &Linear, e: usize| l.scale.as_ref().map_or(1.0, |s| s[e]);
         for &(e, first, m) in &runs {
             // `kernels::linear_rows(.., Some(scale))`: always `v * s + b`, with no bias.
@@ -963,7 +960,7 @@ impl Model {
         before_sum: &mut dyn FnMut(&mut crate::kernels::gpu::GpuBuffer) -> Result<()>,
     ) -> Result<()> {
         let c = &self.config;
-        let (embd, ff, k) = (c.n_embd, c.n_ff_exp, c.n_expert_used);
+        let (embd, ff, k) = (c.expert_embd(), c.n_ff_exp, c.n_expert_used);
         let slots = n * k;
         let fast = self.precision == crate::model::Precision::Fast;
         // Each token's row packed once, in the fast mode, for the products that read it (gate and up; their weights
@@ -1066,7 +1063,8 @@ impl Model {
         };
         // Gate and up, each `v * s + 0` with the expert's scale (`kernels::linear_rows(.., Some(scale))`); a
         // fused tensor's two halves both take the up tensor's scale, as in the general path.
-        let (mut g_buf, mut u_buf) = (gpu.scratch(slots * ff)?, gpu.scratch(slots * ff)?);
+        let second = if fused || gate.is_some() { slots * ff } else { 1 };
+        let (mut g_buf, mut u_buf) = (gpu.scratch(slots * ff)?, gpu.scratch(second)?);
         let (gate_scales, up_scales) = (extra.gate_scales.as_ref(), extra.up_scales.as_ref());
         let mut outs = gpu.scratch(slots * embd)?;
         if let (Some(gb), Some(ub), Some(db)) = (&extra.gate_bias, &extra.up_bias, &extra.down_bias) {
@@ -1100,7 +1098,17 @@ impl Model {
         gpu.moe_combine(o, outs.buffer(), table, 0, slots, n, k, embd, None)
     }
 
-    /// `Model::route`'s rules for [`kernels::cuda::Gpu::moe_route`].
+    /// The experts' activation where they run on the CPU inside the GPU pass (`Model::moe`'s `act`).
+    pub(super) fn expert_act(&self, gelu: bool) -> crate::model::ffn::ExpertAct {
+        use crate::model::ffn::ExpertAct;
+        match &self.config.nemochonk {
+            Some(ck) => ExpertAct::Relu2Clamped(ck.relu_clamp),
+            None if self.config.arch == crate::model::config::Architecture::NemotronHMoe => ExpertAct::Relu2,
+            None if gelu => ExpertAct::Gelu,
+            None => ExpertAct::Swiglu,
+        }
+    }
+
     /// The experts' activation on the GPU (`Model::moe`'s): swiglu, gemma4's geglu with `gelu_k`, inkling2_loop's
     /// SITU, or nemotron_h_moe's relu(up)^2 (its experts have no gate: `g` holds up's values); `g` in place, with `u`.
     fn expert_gate(
@@ -1115,12 +1123,17 @@ impl Model {
         if self.config.arch == crate::model::config::Architecture::NemotronHMoe {
             return gpu.relu_sqr(g, count);
         }
+        // nemochonk's the same way, its activation bounded.
+        if let Some(ck) = &self.config.nemochonk {
+            return super::nemochonk::steps::relu_sqr_clamped(gpu, g, count, ck.relu_clamp);
+        }
         match &self.config.inkling {
             Some(k) => Ok(gpu.situ(g, u, count, k.situ_beta, k.situ_lb)?),
             None => Ok(gpu.gate(g, 0, u, 0, count, gelu_k)?),
         }
     }
 
+    /// `Model::route`'s rules for [`kernels::cuda::Gpu::moe_route`].
     pub(super) fn route_rule(&self) -> kernels::gpu::MoeRoute {
         let c = &self.config;
         kernels::gpu::MoeRoute {

@@ -149,6 +149,9 @@ pub struct Tower {
     /// The GPU the blocks run on for a picture of enough patches ([`Tower::set_gpu`]).
     #[cfg(gpu)]
     gpu: Option<std::sync::Arc<crate::kernels::gpu::Gpu>>,
+    /// Whether the GPU takes the fast mode ([`super::Projector::set_precision`]).
+    #[cfg(gpu)]
+    fast: bool,
     patch_size: usize,
     merge: usize,
     width: usize,
@@ -284,6 +287,8 @@ impl Tower {
         Ok(Self {
             #[cfg(gpu)]
             gpu: None,
+            #[cfg(gpu)]
+            fast: false,
             sizing: (SizeRule::LlamaCpp, llama),
             patch_size,
             merge,
@@ -440,34 +445,48 @@ impl Tower {
             }
         }
 
-        // The blocks: on the GPU for a picture of many patches, where there is one and it has the room; the same
-        // bits on either.
-        // The DeepStack features, in block order, each `merged` rows of `out_width`.
-        let mut features: Vec<Vec<f32>> = Vec::new();
+        // The blocks and the mergers: on the GPU for a picture of many patches, where there is one and it has the room; the
+        // same bits on either.
         #[cfg(gpu)]
-        let on_gpu = match &self.gpu {
-            Some(gpu) if n >= super::GPU_FROM_PATCHES => {
-                match self.blocks_on_gpu(gpu, &mut x, n, &turns, &mut |ds, state| {
-                    features.push(self.deepstack_features(ds, state, n)?);
-                    Ok(())
-                }) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        log::info!("the vision tower runs on the CPU ({e})");
-                        features.clear();
-                        false
-                    }
-                }
-            }
-            _ => false,
+        let from_gpu = match &self.gpu {
+            Some(gpu) if n >= super::GPU_FROM_PATCHES => (self.on_gpu(gpu, &x, n, &turns))
+                .inspect_err(|e| log::info!("the vision tower runs on the CPU ({e})"))
+                .ok(),
+            _ => None,
         };
         #[cfg(not(gpu))]
-        let on_gpu = false;
-        for layer in self.blocks.iter().filter(|_| !on_gpu) {
+        let from_gpu = None;
+        let (embedding, features) = match from_gpu {
+            Some(done) => done,
+            None => self.on_cpu(x, n, &turns)?,
+        };
+        // Each output row is the merger's embedding followed by the DeepStack vectors, in increasing block order.
+        let out = self.out_width;
+        let values = if features.is_empty() {
+            embedding
+        } else {
+            let mut values = Vec::with_capacity(embedding.len() * (1 + features.len()));
+            for r in 0..n / (m * m) {
+                values.extend_from_slice(&embedding[r * out..(r + 1) * out]);
+                for f in &features {
+                    values.extend_from_slice(&f[r * out..(r + 1) * out]);
+                }
+            }
+            values
+        };
+        Ok(Embeddings { rows: gh / m, cols: gw / m, width: self.out_width(), values })
+    }
+
+    /// The blocks and the mergers from the state before them, `x` ([n, width]): the merger's embeddings and the DeepStack
+    /// features in block order, each `n / merge^2` rows of `out_width`.
+    fn on_cpu(&self, mut x: Vec<f32>, n: usize, turns: &[(f32, f32)]) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        let width = self.width;
+        let mut features = Vec::new();
+        for layer in &self.blocks {
             let mut h = x.clone();
             layer_norm(&mut h, width, &layer.norm1.0, &layer.norm1.1, self.eps);
             let qkv = kernels::linear(&h, n, &layer.qkv.0, Some(&layer.qkv.1), None)?;
-            let attended = self.attention(&qkv, n, &turns);
+            let attended = self.attention(&qkv, n, turns);
             let o = kernels::linear(&attended, n, &layer.out.0, Some(&layer.out.1), None)?;
             for (value, o) in x.iter_mut().zip(&o) {
                 *value += o;
@@ -484,28 +503,12 @@ impl Tower {
                 features.push(self.deepstack_features(ds, &x, n)?);
             }
         }
-
         // The merger: a norm for each patch, the patches of a block side by side, two linears.
         layer_norm(&mut x, width, &self.post_norm.0, &self.post_norm.1, 1e-6);
-        let merged = n / (m * m);
+        let merged = n / (self.merge * self.merge);
         let mut h = kernels::linear(&x, merged, &self.merger[0].0, Some(&self.merger[0].1), None)?;
         gelu_erf(&mut h);
-        let embedding = kernels::linear(&h, merged, &self.merger[1].0, Some(&self.merger[1].1), None)?;
-        // Each output row is the merger's embedding followed by the DeepStack vectors, in increasing block order.
-        let out = self.out_width;
-        let values = if features.is_empty() {
-            embedding
-        } else {
-            let mut values = Vec::with_capacity(merged * out * (1 + features.len()));
-            for r in 0..merged {
-                values.extend_from_slice(&embedding[r * out..(r + 1) * out]);
-                for f in &features {
-                    values.extend_from_slice(&f[r * out..(r + 1) * out]);
-                }
-            }
-            values
-        };
-        Ok(Embeddings { rows: gh / m, cols: gw / m, width: self.out_width(), values })
+        Ok((kernels::linear(&h, merged, &self.merger[1].0, Some(&self.merger[1].1), None)?, features))
     }
 
     /// A DeepStack block's features from the state after the block, `x` ([n, width] in merge order).
@@ -531,33 +534,36 @@ impl Tower {
         self.gpu = gpu;
     }
 
-    /// The blocks on the GPU: `x` ([n, width], after the patch embedding and the positions) goes through every block
-    /// and comes back in place. The steps are those of the CPU's loop in embed, in the same order, each giving its
-    /// bits (`kernels/cuda/graph/vision.rs`).
+    /// Whether that GPU computes in the fast mode, where it has one for a tower.
+    #[cfg(gpu)]
+    pub(super) fn set_fast(&mut self, fast: bool) {
+        self.fast = fast;
+    }
+
+    /// [`Tower::on_cpu`] on the GPU: the same steps in the same order, each giving its bits (`kernels/cuda/graph/vision.rs`).
     ///
     /// # Errors
     ///
-    /// [`Error::Mem`] where the GPU has no room, [`Error::Unsupported`] for weights it has no kernel for; `x` is
-    /// then as it was.
+    /// [`Error::Mem`] where the GPU has no room, [`Error::Unsupported`] for weights it has no kernel for.
     #[cfg(gpu)]
-    fn blocks_on_gpu(
+    fn on_gpu(
         &self,
         gpu: &std::sync::Arc<crate::kernels::gpu::Gpu>,
-        x: &mut [f32],
+        x: &[f32],
         n: usize,
         turns: &[(f32, f32)],
-        tap: &mut dyn FnMut(&DeepStack, &[f32]) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        let mut features = Vec::new();
+        let merged = n / (self.merge * self.merge);
         let (width, heads) = (self.width, self.heads);
         let d = width / heads;
-        let mut run = super::gpu::Run::new(gpu);
+        let mut run = super::gpu::Run::new(gpu, self.fast);
         let mut state = run.buffer(n * width)?;
         gpu.upload_f32(x, state.buffer_mut(), 0)?;
         let mut h = run.buffer(n * width)?;
         let (mut qkv, mut attended, mut o) =
             (run.buffer(n * 3 * width)?, run.buffer(n * width)?, run.buffer(n * width)?);
-        let (mut q, mut k, mut v) =
-            (run.buffer(heads * n * d)?, run.buffer(heads * n * d)?, run.buffer(heads * n * d)?);
+        let mut heads_of = run.heads(n, heads, d)?;
         let turns: Vec<f32> = turns.iter().flat_map(|&(cos, sin)| [cos, sin]).collect();
         let mut turns_gpu = run.buffer(turns.len())?;
         gpu.upload_f32(&turns, turns_gpu.buffer_mut(), 0)?;
@@ -567,10 +573,11 @@ impl Tower {
             let (w1, b1) = (run.upload(&layer.norm1.0)?, run.upload(&layer.norm1.1)?);
             gpu.vision_layer_norm(state.buffer(), h.buffer_mut(), run.held(w1), run.held(b1), n, width, self.eps)?;
             run.linear(&layer.qkv.0, Some(&layer.qkv.1), h.buffer(), n, qkv.buffer_mut())?;
-            gpu.vision_by_head(qkv.buffer(), 3 * width, 0, q.buffer_mut(), Some(turns.buffer()), n, heads, d, d)?;
-            gpu.vision_by_head(qkv.buffer(), 3 * width, width, k.buffer_mut(), Some(turns.buffer()), n, heads, d, d)?;
-            gpu.vision_by_head(qkv.buffer(), 3 * width, 2 * width, v.buffer_mut(), None, n, heads, d, d)?;
-            gpu.vision_attention(q.buffer(), k.buffer(), v.buffer(), attended.buffer_mut(), n, heads, d, divisor)?;
+            let turned = Some((turns.buffer(), d));
+            run.lay_out(&mut heads_of, super::gpu::Of::Queries, (qkv.buffer(), 3 * width, 0), turned, n)?;
+            run.lay_out(&mut heads_of, super::gpu::Of::Keys, (qkv.buffer(), 3 * width, width), turned, n)?;
+            run.lay_out(&mut heads_of, super::gpu::Of::Values, (qkv.buffer(), 3 * width, 2 * width), None, n)?;
+            run.attend(&heads_of, n, divisor, attended.buffer_mut())?;
             run.linear(&layer.out.0, Some(&layer.out.1), attended.buffer(), n, o.buffer_mut())?;
             gpu.vision_add(state.buffer_mut(), o.buffer(), n * width)?;
             let (w2, b2) = (run.upload(&layer.norm2.0)?, run.upload(&layer.norm2.1)?);
@@ -584,11 +591,23 @@ impl Tower {
             run.end_block()?;
             // A DeepStack block's features, from the state after it as the CPU's loop has it.
             if let Some(ds) = &layer.deepstack {
-                tap(ds, &run.download(state.buffer(), n * width)?)?;
+                let wide = ds.norm.0.len();
+                let (w, b) = (run.upload(&ds.norm.0)?, run.upload(&ds.norm.1)?);
+                gpu.vision_layer_norm(
+                    state.buffer(),
+                    h.buffer_mut(),
+                    run.held(w),
+                    run.held(b),
+                    merged,
+                    wide,
+                    self.eps,
+                )?;
+                features.push(run.merger(&ds.fc1, &ds.fc2, h.buffer(), merged)?);
             }
         }
-        x.copy_from_slice(&run.download(state.buffer(), n * width)?);
-        Ok(())
+        let (w, b) = (run.upload(&self.post_norm.0)?, run.upload(&self.post_norm.1)?);
+        gpu.vision_layer_norm(state.buffer(), h.buffer_mut(), run.held(w), run.held(b), n, width, 1e-6)?;
+        Ok((run.merger(&self.merger[0], &self.merger[1], h.buffer(), merged)?, features))
     }
 
     /// Attention of every patch over every patch: `qkv` is `[n, 3 * width]` (Q, then K, then V); the result is

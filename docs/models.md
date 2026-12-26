@@ -24,6 +24,7 @@ instead. They're marked with a star.
 | LFM2, LFM2.5, LFM3 | yes | yes |
 | Granite 3 and 4 (dense) | yes | yes |
 | Muse Glimmer (text), Nemotron 3.5 Lightning (text) | yes | yes |
+| NemoChonk Nano, also called Mistral 5 Nano | yes | not yet |
 | Inkling-2-Mini | yes | yes |
 | SmolLM3, Spark X2.5, K2-Horizon (dense), Mellum2, Flint, Ling 3.0 | yes | yes |
 | Hunyuan dense (Hy-MT2-7B, for translating) | yes | yes |
@@ -33,7 +34,7 @@ instead. They're marked with a star.
 
 "Yes" doesn't mean every file of it works. The [details for each model](#details-for-each-model) are further down.
 
-**Pictures** work with Qwen 3.5, Qwen3-VL, Qwen2.5-VL and Gemma 4 (E2B, E4B and the larger ones), using a projector file or the Hugging Face folder.
+**Pictures** work with Qwen4-35B-A3B, NemoChonk Nano, Qwen 3.5, Qwen3-VL, Qwen2.5-VL and Gemma 4 (E2B, E4B and the larger ones), using a projector file or the Hugging Face folder.
 Audio and video don't work yet.
 
 ## Files
@@ -111,7 +112,8 @@ This is for when you want to know exactly what's covered, or you're working on t
     are done on the processor, and so is QSA's attention in exact mode.
   - The cache is always 16-bit on a graphics card.
   - The MTP block can guess ahead, from the model's file or one of its own.
-  - Pictures don't work yet.
+  - Pictures work, using the projector file published beside it. With the same picture values in a tiny model, the scores were within 3e-5
+    of a reference implementation.
   - I checked Qwen4-35B-A3B with the UD-Q3_K_XL file. Qwen3.8-Flash-Next is 360 GB at full size, so its results were checked on a tiny model.
     The real one does run, as a 1-bit file (UD-IQ1_S) on a 16 GB card.
 
@@ -139,6 +141,18 @@ This is for when you want to know exactly what's covered, or you're working on t
 - **Muse Glimmer** (`muse-glimmer`): checked on the 30B at 4 bits, and a tiny model.
 - **Nemotron 3.5 Lightning** (`nemotron_h_moe`): a mix of Mamba-2, attention and expert blocks. The cache is always 16-bit on a graphics card.
   Files whose experts take a smaller (latent) input are refused for now.
+- **NemoChonk Nano** (`nemochonk`): 95 billion weights, with 512 small experts in most blocks, of which 10 are used for each token.
+  - Most blocks keep a running state (a "delta product", three updates a token). The other eight use attention, and past 2,048 tokens a
+    small indexer picks which 2,048 to look at. The picking is done on the processor, and so is that attention in exact mode, and
+    always on a Mac.
+  - It runs on an NVIDIA card with as many experts there as fit. On a Mac it runs on the GPU if the whole model fits, so you'd need about
+    32 GB for the smallest file. My Mac has 16 GB, so I checked it there with tiny models and with the first 12 blocks of the real one.
+  - The cache is always 16-bit on a graphics card.
+  - Thinking and tool calls work. How hard it thinks is set with `reasoning_effort`: `low`, `high` (what you get if you don't say) or `max`.
+  - Pictures work, using the projector file published beside it. This picture part is a big one: on my RTX 5060 Ti a 912 x 672 picture takes
+    about 1 second. With the same picture values in a tiny model, the scores were within 3e-5 of a reference implementation.
+  - The MTP file isn't used yet.
+  - I checked the real model with the UD-IQ2_XXS file, and its scores on tiny models.
 - **Inkling-2-Mini** (`inkling2_loop`): 128 experts, and 12 layers that are run three times over. It runs on a graphics card with as many experts
   there as fit. From a Hugging Face folder the NVFP4 experts are kept as they are, and the MXFP8 ones are decoded.
 - **Hunyuan dense** (`hunyuan-dense`): Llama's blocks, with the query and key norms after the rotary positions.

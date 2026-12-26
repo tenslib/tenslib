@@ -15,6 +15,7 @@ const SOURCE: &str = concat!(
     include_str!("recurrent.metal"),
     include_str!("inkling.metal"),
     include_str!("moe.metal"),
+    include_str!("nemochonk.metal"),
     include_str!("vision.metal")
 );
 

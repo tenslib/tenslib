@@ -298,7 +298,9 @@ impl Architecture {
             // deepseek4 (and deepseek41, glm5-next): output.weight required, the token embedding never in its place;
             // their blocks are code of their own (`model::deepseek4`, `model::glm5`).
             // UPSTREAM llama.cpp f6d944f6d5d3 src/models/deepseek4.cpp llama_model_deepseek4::load_arch_tensors
-            Architecture::Deepseek4 | Architecture::Deepseek41 | Architecture::Glm5Next => {
+            // nemochonk too (`model::nemochonk`).
+            // UPSTREAM llama.cpp b3c4781 src/models/nemochonk.cpp llama_model_nemochonk::load_arch_tensors
+            Architecture::Deepseek4 | Architecture::Deepseek41 | Architecture::Glm5Next | Architecture::Nemochonk => {
                 ArchTraits { output: Output::Required, dense_ffn: None, ..BASE }
             }
             // nemotron_h_moe: output.weight optional (the token embedding in its place); its blocks are code of their

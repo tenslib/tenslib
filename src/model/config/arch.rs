@@ -107,6 +107,9 @@ pub enum Architecture {
     /// Nemotron-H with experts (Nemotron 3.5 Lightning): Mamba-2, attention and feed-forward blocks, each one
     /// sublayer; run by `model::nemotron_h`.
     NemotronHMoe,
+    /// NemoChonk (Mistral 5 Nano): several residual streams, a gated delta product with three updates a token or
+    /// attention over chosen rows, and experts in a latent width; run by `model::nemochonk`.
+    Nemochonk,
 }
 
 impl Architecture {
@@ -196,6 +199,7 @@ impl Architecture {
             "glm5-next" => Architecture::Glm5Next,
             "muse-glimmer" => Architecture::MuseGlimmer,
             "nemotron_h_moe" => Architecture::NemotronHMoe,
+            "nemochonk" => Architecture::Nemochonk,
             // A BERT encoder makes embeddings and does not chat: `encoder::Encoder` opens it.
             "bert" => {
                 return Err(Error::Unsupported {
@@ -227,7 +231,8 @@ impl Architecture {
                          qwen2 (Qwen2, Qwen2.5), qwen3 and qwen3moe (Qwen3, Qwen3-30B-A3B), qwen3vl (Qwen3-VL), qwen2vl (Qwen2.5-VL), qwen35 and qwen35moe (Qwen 3.5 and the models built \
                          on it), qwen3next (Qwen3-Next), qwen4exp (Qwen3.8-Flash-Next), \
                          gemma3 and gemma4 (text), phi3 (Phi-3, Phi-3.5, Phi-4 mini), lfm2 and lfm2moe (LFM2, LFM2.5), spark2_5 (Spark X2.5), deepseek2 (DeepSeek-V2, V2-Lite, GLM-4.7-Flash), gpt-oss, granite (Granite 3 and 4, dense), smollm3 (SmolLM3), lfm3 (LFM3), k2-horizon (K2-Horizon, dense), mellum (Mellum2), flint, bailingmoe3 (Ling 3.0), hunyuan-dense (Hy-MT2), inkling2_loop (Inkling-2-Mini), deepseek4 and deepseek41 (DeepSeek-V4, V4.1) glm5-next \
-                         (GLM-5.3-Flash), muse-glimmer (Muse Glimmer) and nemotron_h_moe (Nemotron 3.5 Lightning). \
+                         (GLM-5.3-Flash), muse-glimmer (Muse Glimmer), nemotron_h_moe (Nemotron 3.5 Lightning) and nemochonk \
+                         (NemoChonk, Mistral 5 Nano). \
                          Other architectures are not supported"
                     ),
                 });
@@ -270,6 +275,7 @@ impl Architecture {
             Architecture::Glm5Next => "glm5-next",
             Architecture::MuseGlimmer => "muse-glimmer",
             Architecture::NemotronHMoe => "nemotron_h_moe",
+            Architecture::Nemochonk => "nemochonk",
         }
     }
 
@@ -316,7 +322,8 @@ impl Architecture {
             // pairing named here is never used.
             | Architecture::Inkling2Loop
             | Architecture::Glm5Next
-            | Architecture::NemotronHMoe => RopeType::Neox,
+            | Architecture::NemotronHMoe
+            | Architecture::Nemochonk => RopeType::Neox,
 
         }
     }

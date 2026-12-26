@@ -37,6 +37,7 @@
 
 use super::*;
 use crate::model::kv_cache::{HyperState, KvCache};
+use half::slice::HalfFloatSliceExt;
 
 /// The most GPU memory QSA's attention gathers chosen keys and values into at a time (`Model::qsa_attention_gpu`): a
 /// call's tokens are taken in parts that fit.
@@ -222,7 +223,7 @@ impl Model {
     ///
     /// A token's context is itself and its `ple.ngram_size - 1` predecessors, nearest first. A missing predecessor
     /// (before the start of the sequence) or one that is `ple.eos_token_id` cuts the context there: it and everything
-    /// further back read as the end token. The token's own being the end token cuts nothing. For each n-gram length n
+    /// further back read as the end token. A picture's places are its image token (`ple.image_token_id`). The token's own being the end token cuts nothing. For each n-gram length n
     /// from 2 up, the first n tokens of the context, each multiplied by its multiplier, are joined by xor in wrapping
     /// unsigned 64-bit arithmetic; each of that length's `heads_per_ngram` hash heads (length 2 first) reads row `mixed
     /// mod vocab[h] + offset[h]`.
@@ -331,7 +332,7 @@ impl Model {
     ///
     /// The tokens of a sequence form blocks of `k` consecutive
     /// tokens (only complete blocks count); a block's pooled key is the mean of its `k` raw keys (the indexer cache
-    /// holds them rounded to F16), RMS-normalised with `indexer.k_norm`, then rotated at its first token's position;
+    /// holds them rounded to F16), RMS-normalised with `indexer.k_norm`, then rotated at its first token's place;
     /// the query heads are RMS-normalised with `indexer.q_norm` and rotated at the token's position; the token at rank
     /// `r` sees the `(r + 1) / k` blocks that end at or before it, each scoring the sum over the query heads of
     /// `max(q . pooled, 0)` divided by `sqrt(key_length)`, keeps the `top_k / k` best (all while there are no more) and
@@ -349,7 +350,6 @@ impl Model {
         n: usize,
         rope4: &[[usize; 4]],
         state: &mut HyperState,
-        positions: &[usize],
     ) -> Result<Vec<Vec<usize>>> {
         let c = &self.config;
         let hyper = c.hyper.as_ref().expect("a qwen4exp model");
@@ -376,9 +376,11 @@ impl Model {
             }
             m.iter_mut().for_each(|v| *v *= inv);
             kernels::rms_norm(&mut m, idx_d, c.eps, &indexer.k_norm);
-            let p0 = positions[b * kp];
-            let table =
-                kernels::rope_table_multi(&[[p0; 4]], c.n_rot, c.rope_sections, &self.rope, c.rope_interleaved());
+            // Its first token's place, row and column included where that is a picture's.
+            // UPSTREAM llama.cpp b3c4781 src/llama-memory-hybrid-idx.cpp llama_memory_hybrid_idx_context::set_input_kpool
+            let [t, row, col, _] = state.places[b * kp];
+            let place = [[t, row, col, t]];
+            let table = kernels::rope_table_multi(&place, c.n_rot, c.rope_sections, &self.rope, c.rope_interleaved());
             kernels::rope_apply(&mut m, &table, 1, idx_d, c.n_rot, true);
             m.iter_mut().for_each(|v| *v = f32::from(half::f16::from_f32(*v)));
             pooled.extend_from_slice(&m);
@@ -434,6 +436,19 @@ impl Model {
         let kvw = n_head_kv * d;
         let dot = kernels::dot::implementation();
         let mut out = vec![0.0f32; keep.len() * n_head * d];
+        // The keys in F32, unpacked once for every token and head that reads them: a row of the table for each row a lone
+        // token keeps, or for each row of the cache. DECISION: unpacked for each head by itself, one value after another,
+        // they were most of a token's time past 2,048 tokens (NemoChonk Nano: 16 heads read the same keys). None where the
+        // table would be large: the keys are then unpacked as they are read.
+        const TABLE_VALUES: usize = 16 << 20;
+        let alone = keep.len() == 1;
+        let rows = if alone { keep[0].len() } else { keep.iter().flatten().max().map_or(0, |&j| j + 1) };
+        let mut table = vec![0.0f32; if rows * kvw <= TABLE_VALUES { rows * kvw } else { 0 }];
+        kernels::pool::global().for_each_chunk_mut(&mut table, kvw, |i, row| {
+            let j = if alone { keep[0][i] } else { i };
+            keys[j * kvw..(j + 1) * kvw].convert_to_f32_slice(row);
+        });
+        let table = &table;
         // Each (token, head) on its own, spread over the threads.
         kernels::pool::global().for_each_chunk_mut(&mut out, d, |i, o| {
             let (t, h) = (i / n_head, i % n_head);
@@ -443,12 +458,15 @@ impl Model {
                 let kv_head = h / group;
                 let mut scores: Vec<f32> = rows
                     .iter()
-                    .map(|&j| {
-                        let k: Vec<f32> = keys[j * kvw + kv_head * d..j * kvw + (kv_head + 1) * d]
-                            .iter()
-                            .map(|&x| f32::from(x))
-                            .collect();
-                        scale * dot(qh, &k)
+                    .enumerate()
+                    .map(|(at, &j)| {
+                        if table.is_empty() {
+                            let mut k = vec![0.0f32; d];
+                            keys[j * kvw + kv_head * d..j * kvw + (kv_head + 1) * d].convert_to_f32_slice(&mut k);
+                            return scale * dot(qh, &k);
+                        }
+                        let row = if alone { at } else { j };
+                        scale * dot(qh, &table[row * kvw + kv_head * d..row * kvw + (kv_head + 1) * d])
                     })
                     .collect();
                 kernels::softmax(&mut scores);
@@ -487,10 +505,7 @@ impl Model {
         let shape = c.layers[il];
         let (qw, kvw, d) = (shape.q_width(), shape.kv_width(), shape.d);
         let keep = match indexer {
-            Some(indexer) => {
-                let positions = cache.positions().to_vec();
-                Some(self.qsa_keep(indexer, h, il, n, rope4, cache.hyper_mut(), &positions)?)
-            }
+            Some(indexer) => Some(self.qsa_keep(indexer, h, il, n, rope4, cache.hyper_mut())?),
             None => None,
         };
         let (mut q, mut k, v) = match qkv {

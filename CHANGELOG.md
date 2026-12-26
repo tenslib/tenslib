@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.6.0
+
+- **NemoChonk Nano** (`nemochonk`, also called Mistral 5 Nano), from GGUF files. It runs on the processor, on
+  NVIDIA GPUs, with as many of its experts on the GPU as fit and long prompts read block by block, and on a Mac's GPU where
+  the whole model fits. In the exact mode the results are the same on all of them. RTX 5060 Ti 16 GB, fast mode, the
+  UD-IQ2_XXS file (25 GB): a prompt of 3,963 tokens read at about 805 tokens a second, and replies written at 45 to 60.
+  Pictures work with the projector file published beside the model (`mmproj-F16.gguf`), on all three: with it on that card a
+  picture of 320 x 224 pixels takes 0.6 seconds, one of 912 x 672 about 1. The MTP file is not used yet.
+- **Pictures for Qwen4** (`qwen4exp`), with the projector file published beside the model (`mmproj-F16.gguf`), on the processor, on
+  NVIDIA GPUs and on a Mac.
+- **Pictures are read faster on an NVIDIA GPU**, in both modes. The picture part's attention reads its keys and values once for
+  many patches, and Qwen's mergers run on the GPU too: the exact mode's results are the same bits. The fast mode now has a way of
+  its own for them on an RTX 30 series card or later, on the tensor cores: close to the exact values, and as good at 2,745
+  questions about pictures (18 answers turned from right to wrong, and 18 from wrong to right). RTX 5060 Ti, a picture of 1344 x 960
+  pixels, seconds before, exact and fast: Qwen3.5-0.8B 1.9, 0.6 and 0.3; Qwen3-VL-8B 7.3, 2.8 and 0.9.
+- **Small pictures run on the GPU too**, from 64 patches where it was 512, on NVIDIA GPUs and on a Mac: one of 320 x 224 pixels
+  takes Qwen3-VL-8B 0.2 seconds where it took 1.1.
+- **A chat with a picture in it is no longer read again from the start at every turn** by models that keep a running state
+  (Qwen3.5, Qwen4, NemoChonk): only what is new is read, as without pictures.
+- **Replies of mixture-of-experts models too large for an NVIDIA GPU are written faster**, most of all with little GPU memory. An
+  expert that the GPU did not hold was copied there each time one was wanted, and the copies kept the link busy. Now it is copied
+  only where it was used more of late than one the GPU holds: a third to an eighth of the copies. RTX 5060 Ti, fast mode, tokens a
+  second before and after: LFM2.5-8B-A1B Q4_K_M with 2.5 GB for it 41 to 105, with 4 GB 161 to 208; Qwen3-30B-A3B Q4_K_M with 6 GB
+  33 to 68; GLM-4.7-Flash with 7 GB 21 to 40; gemma-4-26B Q4_0 with 6 GB 50 to 62, and unchanged with 10 GB. In the fast mode a
+  reply can differ from before, as it depends on what the GPU holds; the exact mode's are the same.
+- **Models that pick which tokens to look at (Qwen4, NemoChonk) are faster in long chats** wherever that attention runs on the
+  processor: in the exact mode, and always on a Mac. NemoChonk in the exact mode on an RTX 5060 Ti, a prompt of 3,963 tokens: 115
+  to 291 tokens a second. The results are the same bits.
+- **Long prompts are read faster at more sizes of GPU memory** by mixtures too large for the GPU: up to a quarter of the
+  experts' room is set aside for them, where it was a tenth, and nothing where a tenth was not enough. RTX 5060 Ti, fast
+  mode, prompts of 3,900 tokens: gemma-4-26B-A4B IQ4_XS with 6 GB free 520 to 1,543, Q4_K_M with 7 GB 415 to 1,282. Replies
+  there are written up to 8% more slowly than without it.
+- **Fixed: on Windows a downloaded model was stored twice**, unless Developer Mode was on, and copying it took minutes after the
+  download. It is stored once now. (What an earlier release left twice stays: the file in the cache's `blobs` folder is the spare.)
+- **Downloads say when they are checking the file** they have received (`Progress::Checking`), which looked like a hang at 99%.
+- **Fixed: a download of an open model failed ("access refused") where the computer held an expired Hugging Face token.** It is
+  tried again without the token, and the user is told.
+- **Fixed: Inkling-2-Mini could leave the GPU for the CPU in a long prompt** when the GPU was full: the memory its pass takes
+  was counted at less than half.
+- **Fixed: Nemotron 3.5 Lightning and Inkling-2-Mini were slow where they don't fit on an NVIDIA GPU** (0.4.0 and 0.5.0).
+  Room was set aside for stores of their experts, but the stores were never made, and most of the GPU stood empty. Nemotron
+  has its stores now, and its long prompts copy the experts in ahead of their use; Inkling-2, whose experts can't be kept
+  that way, uses the room for whole blocks again. RTX 5060 Ti 16 GB, fast mode, tokens a second before and after: Nemotron
+  UD-Q4_K_M (25 GB) written 21 to 50, a prompt of 3,580 tokens 187 to 540; Inkling-2 UD-Q4_K_M with 10 GB for it, written
+  12.7 to 21.3. The exact mode's replies are unchanged. In the affected versions, `ExpertStore::Off` avoids it.
+
 ## 0.5.0
 
 - **Long prompts to Qwen4 (qwen4exp) are read block by block**, as other models' have been since 0.4.1, where the model

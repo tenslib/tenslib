@@ -83,6 +83,18 @@ For a prompt of 16 tokens or more, on an RTX 30 series card or later, with heads
 With fewer tokens (heads of 32, 64 or 128 values) it's all f32. On the processor, and for other head sizes, it's the exact
 attention.
 
+### Pictures on the card
+
+The part of a model that looks at pictures magnifies rounding more than the rest, so it's rounded less. On an RTX 30 series card or
+later:
+
+- products with F16 weights (what most picture files hold) split each activation into two f16 parts, which together keep nearly all
+  of it. On a NemoChonk picture, that alone moves the result by about 4 parts in 100,000. Other weights are done exactly
+- attention rounds the query, the keys, the values and the softmax weights to f16, and adds everything up in f32
+
+The result is typically within 1 part in 1,000 of exact. Over 2,745 questions about pictures, 18 answers went from right to wrong, and
+18 from wrong to right. Older cards, the processor and Macs do pictures exactly in both modes.
+
 ### Qwen 3.5's linear attention
 
 This is normally worked out one token at a time, and still is on the processor, while writing, and on older cards. For prompts of 64

@@ -53,8 +53,14 @@ pub(super) struct GpuInkling {
 const NO_BIAS: GpuLinear = GpuLinear { bias: None };
 
 impl GpuInkling {
-    /// Copies the small tensors of `w` to `gpu`; None where they do not fit, or a linear has a bias.
-    pub(super) fn new(model: &Model, w: &InklingWeights, gpu: &Gpu) -> Result<Option<Self>> {
+    /// Copies the small tensors of `w` to `gpu`, with a store of experts for each layer `store` gives one; None where they
+    /// do not fit, or a linear has a bias.
+    pub(super) fn new(
+        model: &Model,
+        w: &InklingWeights,
+        gpu: &Gpu,
+        #[cfg(feature = "cuda")] store: &MakeStore<'_>,
+    ) -> Result<Option<Self>> {
         macro_rules! fit {
             ($values:expr) => {
                 match vector(gpu, $values)? {
@@ -116,7 +122,7 @@ impl GpuInkling {
                     up_bias: None,
                     down_bias: None,
                     #[cfg(feature = "cuda")]
-                    cache: None,
+                    cache: store(None, &l.gate_up, &l.down, true)?,
                 },
             });
         }
@@ -136,6 +142,12 @@ impl GpuInkling {
             ones,
             zeros: fit!(&vec![0.0; heads.max(1)]),
         }))
+    }
+
+    /// The experts' small tensors of every layer.
+    #[cfg(feature = "cuda")]
+    pub(super) fn experts(&self) -> impl Iterator<Item = &GpuExperts> {
+        self.layers.iter().map(|l| &l.experts)
     }
 
     fn ones(&self, width: usize) -> &GpuVec {

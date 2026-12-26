@@ -66,8 +66,13 @@ pub(super) struct GpuNemotron {
 }
 
 impl GpuNemotron {
-    /// Copies the small tensors of `w` to `gpu`; None where they do not fit.
-    pub(super) fn new(w: &NemotronWeights, gpu: &Gpu) -> Result<Option<Self>> {
+    /// Copies the small tensors of `w` to `gpu`, with a store of experts for each block `store` gives one; None where they
+    /// do not fit.
+    pub(super) fn new(
+        w: &NemotronWeights,
+        gpu: &Gpu,
+        #[cfg(feature = "cuda")] store: &MakeStore<'_>,
+    ) -> Result<Option<Self>> {
         macro_rules! fit {
             ($values:expr) => {
                 match vector(gpu, $values)? {
@@ -126,7 +131,7 @@ impl GpuNemotron {
                         up_bias: None,
                         down_bias: None,
                         #[cfg(feature = "cuda")]
-                        cache: None,
+                        cache: store(None, &e.up_exps, &e.down_exps, false)?,
                     },
                     up_shexp: linear!(e.up_shexp),
                     down_shexp: linear!(e.down_shexp),
@@ -136,6 +141,15 @@ impl GpuNemotron {
             blocks.push(GpuBlock { norm: fit!(&b.norm), layer });
         }
         Ok(Some(GpuNemotron { blocks }))
+    }
+
+    /// The experts' small tensors of every block that has them.
+    #[cfg(feature = "cuda")]
+    pub(super) fn experts(&self) -> impl Iterator<Item = &GpuExperts> {
+        self.blocks.iter().filter_map(|b| match &b.layer {
+            GpuLayer::Experts(e) => Some(&e.experts),
+            _ => None,
+        })
     }
 }
 

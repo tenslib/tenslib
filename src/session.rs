@@ -1653,7 +1653,11 @@ fn place(
         // second for a prompt of 3,490 tokens and a reply (fast mode, RTX 5060 Ti), the stores whole and with this left:
         // gemma-4-26B Q4_K_M on 8 GiB 453 / 56 and 1,366 / 52, on 11 GiB 648 / 87 and 1,721 / 85; Qwen4-35B-A3B on 7 GiB
         // 302 / 41 and 605 / 45. Not in the exact mode, whose prompts its arithmetic holds back, nor for more than a
-        // tenth of the stores, nor where the caller says how large they are.
+        // quarter of the stores, nor where the caller says how large they are. A quarter and not a tenth, the limit before, since
+        // a store takes in only what it will use again (`gpu::expert_cache`): where between the two was wanted, by the GiB really
+        // free, a prompt of 3,900 tokens and the replies after it, tokens a second with a tenth and with a quarter:
+        // gemma-4-26B IQ4_XS on 6 520 / 55 and 1,543 / 53, Q4_K_M on 7 415 / 49 and 1,282 / 45; NemoChonk Nano UD-IQ2_XXS on 7
+        // 363 / 32 and 633 / 29, on 9 224 / 38 and 667 / 35, on 11 250 / 41 and 705 / 41.
         let store = match (store, model.expert_store_shape()) {
             (1.., Some((_, block_bytes, _)))
                 if expert_store == ExpertStore::Auto && model.precision() == crate::model::Precision::Fast =>
@@ -1682,7 +1686,7 @@ fn place(
                     (store - left) >> 20,
                     store >> 20
                 );
-                if store - left <= store / 10 { left } else { store }
+                if store - left <= store / 4 { left } else { store }
             }
             _ => store,
         };
@@ -2006,6 +2010,7 @@ impl Session {
             }
             Projector::Qwen25Vl(_) => arch == crate::model::config::Architecture::Qwen2Vl,
             Projector::Gemma4(_) => arch == crate::model::config::Architecture::Gemma4,
+            Projector::Pixtral(_) => arch == crate::model::config::Architecture::Nemochonk,
         };
         if !fits {
             return Err(bad(format!("this projector is not one for a {} model", arch.name())));
@@ -2366,7 +2371,7 @@ impl Session {
                 Some("this model's latent attention keeps its own cache")
             } else if c.layers.iter().any(|l| !l.d.is_multiple_of(32)) {
                 Some("its heads are not a multiple of 32 values, the quantised types' block")
-            } else if c.hyper.is_some() || c.inkling.is_some() {
+            } else if c.hyper.is_some() || c.inkling.is_some() || c.nemochonk.is_some() {
                 // Their GPU passes (Model::forward_gpu's hyper-connection path, inkling.rs) read F16 alone, and
                 // refused every call when the default (q8_0) was taken: qwen4exp failed to reply at all in 0.4.0.
                 Some("this model's GPU pass keeps its keys and values in F16")
@@ -3695,20 +3700,23 @@ impl Session {
     /// picture's slot ([`pictures`]), its embeddings computed if the session does not hold it yet. `None` for a
     /// request without pictures.
     #[allow(clippy::type_complexity)]
-    fn picture_slots(&mut self, images: &[Arc<Image>]) -> Result<Option<(u32, Option<(u32, u32)>, Vec<usize>)>> {
+    fn picture_slots(&mut self, images: &[Arc<Image>]) -> Result<Option<(u32, pictures::Around, Vec<usize>)>> {
         if images.is_empty() {
             return Ok(None);
         }
         let unsupported = |detail: &str| Error::Unsupported { path: Default::default(), detail: detail.into() };
         // The tower's blocks run where the session does: on its GPU while it is on one (it may have left it), the
-        // same bits as on the CPU.
+        // same bits as on the CPU but for the fast mode's on an NVIDIA GPU.
         #[cfg(feature = "cuda")]
         if let Some(projector) = self.projector.as_mut() {
             // `cuda:0 (NVIDIA ...)`: the ordinal is the digits after the colon.
             let ordinal = (self.device.strip_prefix("cuda:"))
                 .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>())
                 .and_then(|digits| digits.parse::<u32>().ok());
-            projector.set_gpu(ordinal.and_then(|ordinal| crate::kernels::cuda::Gpu::open(ordinal).ok()));
+            // The model's own GPU where its pass runs there, so that the tower can use the memory it holds.
+            let own = self.model.pass_gpu().filter(|gpu| Some(gpu.ordinal()) == ordinal);
+            projector.set_gpu(own.or_else(|| ordinal.and_then(|n| crate::kernels::cuda::Gpu::open(n).ok())));
+            projector.set_precision(self.model.precision());
         }
         // On a Mac's GPU: the pass's own GPU (its kernels compiled once), or the GPU opened for the tower alone.
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
@@ -3726,10 +3734,8 @@ impl Session {
                 .ok_or_else(|| unsupported("the model's vocabulary has no token for a picture's place"))
         };
         let placeholder = token(projector.placeholder())?;
-        let around = match projector.around() {
-            Some((begin, end)) => Some((token(begin)?, token(end)?)),
-            None => None,
-        };
+        let (begin, end) = projector.around();
+        let around = (begin.map(token).transpose()?, end.map(token).transpose()?);
         // Before any tower runs: a picture too large for the context is refused with its size, not after minutes
         // of work with "the context is full".
         let room = self.cache.capacity();
@@ -4711,7 +4717,8 @@ impl Session {
                     }
                 }
             }
-            for chunk in pictures::chunks(&prompt[run.clone()], size, whole) {
+            // A checkpoint is asked of one call of the model: a pass with a picture is several, each taken on its own here.
+            for chunk in pictures::chunks(&prompt[run.clone()], size, whole).into_iter().flat_map(pictures::pieces) {
                 let (from, to) = (self.cache.len(), self.cache.len() + chunk.len());
                 let inside = within && from < stable && stable < to && self.cache.checkpoint_within(stable);
                 logits = self.forward_recovering(chunk)?;

@@ -94,6 +94,7 @@ mod hyper;
 mod inkling;
 mod inputs;
 mod latent;
+mod nemochonk;
 mod nemotron;
 // May hold `unsafe` code (see the crate docs, "Unsafe code"). Streamed weights cross NVIDIA's PCIe link; an Apple
 // GPU shares the Mac's memory and streams nothing.
@@ -105,6 +106,12 @@ use inputs::*;
 use streaming::*;
 #[cfg(feature = "cuda")]
 pub(super) use streaming::{expert_slices, streaming_ahead};
+
+/// Makes the store of a block's experts, from their gate (where they have one), up and down, and whether gate and up are one
+/// tensor; `None` for experts on the GPU, or that no store can serve.
+#[cfg(feature = "cuda")]
+type MakeStore<'a> =
+    dyn Fn(Option<&Linear>, &Linear, &Linear, bool) -> Result<Option<std::sync::Mutex<expert_cache::ExpertCache>>> + 'a;
 
 /// How a prompt is read block by block ([`Model::forward_by_block`]): its parts, `(first token, tokens)`, each through
 /// block 0, then each through block 1 and so on, so that a block's copied weights serve all of them. Every part's
@@ -270,6 +277,8 @@ pub(super) struct GpuForward {
     inkling: Option<inkling::GpuInkling>,
     /// nemotron_h_moe's own blocks' small tensors (`nemotron.rs`).
     nemotron: Option<nemotron::GpuNemotron>,
+    /// nemochonk's own blocks' small tensors (`nemochonk.rs`).
+    nemochonk: Option<nemochonk::GpuChonk>,
     /// qwen4exp's mixers' norm weights (`hyper.rs`).
     hyper: Option<hyper::GpuHyper>,
 }
@@ -354,13 +363,34 @@ impl Model {
     /// The stores of experts the GPU pass made (`expert_cache`): how many blocks have one, and the GPU memory they
     /// take in all.
     pub(crate) fn expert_stores(&self) -> (usize, u64) {
-        let stores = self.gpu_forward.iter().flat_map(|g| &g.blocks).filter_map(|b| b.experts.as_ref()?.cache.as_ref());
-        stores
+        let blocks = self.gpu_forward.iter().flat_map(|g| &g.blocks);
+        let own = self.gpu_forward.iter().flat_map(|g| g.own_extras());
+        blocks
+            .filter_map(|b| b.experts.as_ref())
+            .chain(own)
+            .filter_map(|x| x.cache.as_ref())
             .fold((0, 0), |(count, bytes), s| (count + 1, bytes + s.lock().unwrap_or_else(|e| e.into_inner()).bytes()))
     }
 }
 
+/// The small tensors of the experts of the families whose blocks are their own, in the order of `Model::own_experts`.
+#[cfg(feature = "cuda")]
+fn own_extras<'a>(
+    inkling: Option<&'a inkling::GpuInkling>,
+    nemotron: Option<&'a nemotron::GpuNemotron>,
+    nemochonk: Option<&'a nemochonk::GpuChonk>,
+) -> Vec<&'a GpuExperts> {
+    let (i, n) = (inkling.into_iter().flat_map(|g| g.experts()), nemotron.into_iter().flat_map(|g| g.experts()));
+    i.chain(n).chain(nemochonk.into_iter().flat_map(|g| g.experts())).collect()
+}
+
 impl GpuForward {
+    /// [`own_extras`] of this model.
+    #[cfg(feature = "cuda")]
+    fn own_extras(&self) -> Vec<&GpuExperts> {
+        own_extras(self.inkling.as_ref(), self.nemotron.as_ref(), self.nemochonk.as_ref())
+    }
+
     /// Copies the norm weights and biases of `model` to `gpu`. `None` when they do not fit.
     fn new(model: &Model, gpu: &Arc<Gpu>) -> Result<Option<Self>> {
         // Returns None from `new` at the first vector that does not fit.
@@ -404,7 +434,7 @@ impl GpuForward {
         #[cfg(feature = "cuda")]
         let store = {
             let c = &model.config;
-            let (embd, ff, k, n_expert) = (c.n_embd, c.n_ff_exp, c.n_expert_used, c.n_expert);
+            let (embd, ff, k, n_expert) = (c.expert_embd(), c.n_ff_exp, c.n_expert_used, c.n_expert);
             let in_cpu_memory = |up: &Linear| up.w.gpu_weights().is_none();
             let count = model
                 .blocks
@@ -414,7 +444,8 @@ impl GpuForward {
                     (_, Some(ex)) => in_cpu_memory(&ex.up),
                     _ => false,
                 })
-                .count();
+                .count()
+                + model.own_experts().iter().filter(|(up, _)| in_cpu_memory(up)).count();
             let room = if count > 0 { model.expert_cache_bytes / count as u64 } else { 0 };
             let copies = if room > 0 { Some(Arc::new(gpu.device().new_stream()?)) } else { None };
             move |gate: Option<&Linear>, up: &Linear, down: &Linear, fused: bool| -> Result<Option<_>> {
@@ -625,6 +656,43 @@ impl GpuForward {
             Some(pli) => Some((fit_linear!(&pli.model_proj), fit!(&pli.proj_norm))),
             None => None,
         };
+        let inkling = match &model.inkling {
+            Some(w) => match inkling::GpuInkling::new(
+                model,
+                w,
+                gpu,
+                #[cfg(feature = "cuda")]
+                &store,
+            )? {
+                Some(i) => Some(i),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let nemotron = match &model.nemotron {
+            Some(w) => match nemotron::GpuNemotron::new(
+                w,
+                gpu,
+                #[cfg(feature = "cuda")]
+                &store,
+            )? {
+                Some(gn) => Some(gn),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let nemochonk = match &model.nemochonk {
+            Some(w) => match nemochonk::GpuChonk::new(
+                w,
+                gpu,
+                #[cfg(feature = "cuda")]
+                &store,
+            )? {
+                Some(gk) => Some(gk),
+                None => return Ok(None),
+            },
+            None => None,
+        };
         #[cfg(feature = "cuda")]
         let streaming = {
             let streamed = model.streamed_in_order();
@@ -636,7 +704,9 @@ impl GpuForward {
             // What a call copies of them: all, less what the blocks' stores hold (at least a twentieth).
             let stores: u64 = blocks
                 .iter()
-                .filter_map(|b: &GpuBlock| b.experts.as_ref()?.cache.as_ref())
+                .filter_map(|b: &GpuBlock| b.experts.as_ref())
+                .chain(own_extras(inkling.as_ref(), nemotron.as_ref(), nemochonk.as_ref()))
+                .filter_map(|x| x.cache.as_ref())
                 .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).bytes())
                 .sum();
             let all: u64 = streamed.iter().map(|m| m.byte_len() as u64).sum();
@@ -648,23 +718,9 @@ impl GpuForward {
             Some(_) => Some(fit!(&(0..c.n_head as u32).map(f32::from_bits).collect::<Vec<_>>())),
             None => None,
         };
-        let inkling = match &model.inkling {
-            Some(w) => match inkling::GpuInkling::new(model, w, gpu)? {
-                Some(i) => Some(i),
-                None => return Ok(None),
-            },
-            None => None,
-        };
         let hyper = match &model.hyper {
             Some(w) => match hyper::GpuHyper::new(w, gpu)? {
                 Some(gh) => Some(gh),
-                None => return Ok(None),
-            },
-            None => None,
-        };
-        let nemotron = match &model.nemotron {
-            Some(w) => match nemotron::GpuNemotron::new(w, gpu)? {
-                Some(gn) => Some(gn),
                 None => return Ok(None),
             },
             None => None,
@@ -673,6 +729,7 @@ impl GpuForward {
             gpu: Arc::clone(gpu),
             blocks,
             nemotron,
+            nemochonk,
             hyper,
             inkling,
             output_norm: fit!(or_unused(&model.output_norm)),
@@ -888,6 +945,8 @@ impl Model {
                     detail: "an inkling2_loop model gives no drafter its hidden states".into(),
                 });
             }
+            #[cfg(feature = "cuda")]
+            let _call = self.begin_streaming(g, tokens.len(), None)?;
             return Ok((self.forward_inkling_gpu(g, gi, w, tokens, start, cache, keep, hidden)?, Vec::new()));
         }
         // nemotron_h_moe: its own pass (`nemotron.rs`), on text tokens.
@@ -904,7 +963,23 @@ impl Model {
                     detail: "a nemotron_h_moe model gives no drafter its hidden states".into(),
                 });
             }
+            #[cfg(feature = "cuda")]
+            let _call = self.begin_streaming(g, tokens.len(), None)?;
             return Ok((self.forward_nemotron_gpu(g, gn, w, tokens, start, cache, keep, hidden)?, Vec::new()));
+        }
+        // nemochonk: its own pass (`nemochonk.rs`), on text tokens.
+        if let (Some(w), Some(gk)) = (&self.nemochonk, &g.nemochonk) {
+            let state = hyper_state.expect("the indexers' keys are lent to the GPU pass");
+            if extra_hidden > 0 {
+                return Err(Error::Unsupported {
+                    path: Default::default(),
+                    detail: "a nemochonk model gives no drafter its hidden states".into(),
+                });
+            }
+            #[cfg(feature = "cuda")]
+            let _call = self.begin_streaming(g, n, by_block)?;
+            let rows = self.forward_nemochonk_gpu(g, gk, w, rows, n, start, cache, keep, hidden, state, by_block)?;
+            return Ok((rows, Vec::new()));
         }
         // The rows the pass must finish: those whose logits are asked for, and those whose hidden states are.
         let rows_out = keep.max(extra_hidden);
@@ -914,7 +989,7 @@ impl Model {
         let (tokens, placed) = match rows {
             super::Rows::Tokens(tokens) => (tokens, false),
             super::Rows::Placed { .. } => {
-                padding = vec![0u32; n];
+                padding = vec![self.picture_token(); n];
                 (&padding[..], true)
             }
         };
@@ -922,21 +997,7 @@ impl Model {
         // A prompt's streamed matrices are copied in ahead of their use ([`Streaming`]); `_call` ends the
         // copies however this call ends.
         #[cfg(feature = "cuda")]
-        if let Some(s) = &g.streaming
-            && n >= REFINE_FROM_TOKENS
-            && by_block.is_none()
-        {
-            s.refine(self.precision)?;
-        }
-        #[cfg(feature = "cuda")]
-        let _call = match &g.streaming {
-            Some(s) if n >= s.copy_from(self.precision) => {
-                let order = self.streamed_sources()?;
-                s.start(gpu, order)?;
-                Some(StreamingCall(s))
-            }
-            _ => None,
-        };
+        let _call = self.begin_streaming(g, n, by_block)?;
         // The widest of each size over the blocks, for the working memory; gemma4's blocks differ.
         let widest = |f: fn(&super::config::LayerShape) -> usize| c.layers.iter().map(f).max().unwrap_or(0);
         let (qw, kvw, ff) = (widest(|s| s.q_width()), widest(|s| s.kv_width()), widest(|s| s.n_ff));
@@ -951,18 +1012,10 @@ impl Model {
         // qwen3vl: a picture row's DeepStack features, block j's n rows from j * n * n_embd (`forward`).
         let mut deepstack = None;
         match rows {
-            // qwen4exp: placed rows are an MTP head's input, every stream of each token (`forward`).
-            super::Rows::Placed { values, .. } if self.hyper.is_some() => {
-                if values.len() != n * streams * embd {
-                    return Err(Error::Unsupported {
-                        path: Default::default(),
-                        detail: format!(
-                            "a qwen4exp model takes rows of its {} stream values, not {}",
-                            streams * embd,
-                            values.len() / n
-                        ),
-                    });
-                }
+            // qwen4exp: every stream of each token (an MTP head's input), or a picture's rows, which every stream begins as
+            // (`forward`).
+            super::Rows::Placed { values, .. } if self.hyper.is_some() && values.len() != n * embd => {
+                self.check_stream_rows(values.len(), n)?;
                 x_gpu = gpu.scratch(n * streams * embd)?;
                 gpu.upload_f32(values, x_gpu.buffer_mut(), 0)?;
             }
@@ -1002,9 +1055,10 @@ impl Model {
             scale_embedded(x_gpu.buffer_mut(), n)?;
         }
         // qwen4exp: the residual is `streams` copies of each token's embedding (`hyper.rs`), which `x_gpu` holds from
-        // here on (placed rows are the streams already).
+        // here on (an MTP head's rows are the streams already).
+        let streams_given = matches!(rows, super::Rows::Placed { values, .. } if values.len() != n * embd);
         let in_streams = |x: crate::kernels::gpu::pool::PooledBuffer, n: usize| -> Result<_> {
-            if self.hyper.is_none() || placed {
+            if self.hyper.is_none() || streams_given {
                 return Ok(x);
             }
             let mut r = gpu.scratch(n * streams * embd)?;
@@ -2090,9 +2144,7 @@ impl Model {
                             let caches = (&kv.k[source], &kv.v[source]);
                             let (hb, qb, sizes) = (h.buffer(), q.buffer(), (il, n, cached));
                             let (a, rope4) = (a.buffer_mut(), &rope4[skip..skip + n]);
-                            self.qsa_attention_gpu(
-                                gpu, indexer, hb, qb, caches, a, sizes, rope4, &cpos, state, kq_scale,
-                            )?
+                            self.qsa_attention_gpu(gpu, indexer, hb, qb, caches, a, sizes, rope4, state, kq_scale)?
                         }
                         None => false,
                     };

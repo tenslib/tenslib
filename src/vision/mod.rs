@@ -15,12 +15,12 @@
 //!
 //! [`Projector`] is the whole of it for a caller: open the projector file, give it a picture, get embeddings.
 //!
-//! Towers so far: Qwen3-VL's and Qwen3.5's ([`qwen3vl`]) and Gemma 4's ([`gemma4v`]). They compute in the exact mode's arithmetic, whatever the
-//! session's mode: the patch embedding and the merger or pooler on the CPU, and the blocks (nearly all the time, and
+//! Towers so far: Qwen3-VL's and Qwen3.5's ([`qwen3vl`]) and Gemma 4's ([`gemma4v`]). They compute in the exact mode's arithmetic,
+//! but for an NVIDIA GPU in a session of the fast mode ([`Projector::set_precision`]): the patch embedding and the merger or pooler on the CPU, and the blocks (nearly all the time, and
 //! quadratic in the patches) on the GPU when the session is on one and the picture has [`GPU_FROM_PATCHES`] patches
 //! or more, giving the CPU's bits (`kernels/cuda/graph/vision.rs`; [`Projector::set_gpu`]). Giving the embeddings to a
 //! language model is the session's work (`session::Request::images`, `Model::forward_embeddings`). Not written
-//! yet: audio, and a fast mode with preprocessing and arithmetic of its own.
+//! yet: audio.
 
 use std::path::Path;
 
@@ -35,6 +35,8 @@ pub mod gemma4v;
 #[cfg(gpu)]
 mod gpu;
 pub mod image;
+#[doc(hidden)]
+pub mod pixtral;
 #[doc(hidden)]
 pub mod qwen25vl;
 #[doc(hidden)]
@@ -66,10 +68,12 @@ pub struct Embeddings {
     pub values: Vec<f32>,
 }
 
-/// A picture of at least this many patches has its tower's blocks run on the GPU, where there is one: below it the
-/// CPU is as quick (its time grows with the square of the patches, the GPU's copying of the weights does not).
+/// A picture of at least this many patches has its tower's blocks run on the GPU, where there is one: below it the CPU is as quick,
+/// as the GPU's copying of the weights takes the same time however small the picture. Measured 2026-12-26, milliseconds on the
+/// CPU and the GPU: an RTX 5060 Ti with Qwen3-VL-8B's tower 185 and 200 at 48 patches, 380 and 214 at 100, 1,131 and 228 at
+/// 280; an M6 with Qwen3.5-0.8B's 35 and 37 at 64, 191 and 68 at 280.
 #[cfg(gpu)]
-pub const GPU_FROM_PATCHES: usize = 512;
+pub const GPU_FROM_PATCHES: usize = 64;
 
 /// Whose rule decides the size a picture is resized to. The two references size pictures differently, and a
 /// projector file does not carry its publisher's settings.
@@ -142,6 +146,8 @@ pub enum Projector {
     Qwen25Vl(Box<qwen25vl::Tower>),
     /// Gemma 4's (`clip.vision.projector_type` `gemma4v`).
     Gemma4(Box<gemma4v::Tower>),
+    /// Mistral's newer models', NemoChonk Nano's among them (`clip.projector_type` `pixtral`).
+    Pixtral(Box<pixtral::Tower>),
 }
 
 impl Projector {
@@ -179,6 +185,7 @@ impl Projector {
             Some("qwen3vl_merger") => Ok(Self::Qwen3Vl(Box::new(qwen3vl::Tower::read(file)?))),
             Some("qwen2.5vl_merger") => Ok(Self::Qwen25Vl(Box::new(qwen25vl::Tower::read(file)?))),
             Some("gemma4v") => Ok(Self::Gemma4(Box::new(gemma4v::Tower::read(file)?))),
+            Some("pixtral") => Ok(Self::Pixtral(Box::new(pixtral::Tower::read(file)?))),
             Some(other) => Err(bad(format!("vision towers of the kind '{other}' are not supported yet"))),
             None => Err(bad("the projector file does not say what kind it is (clip.projector_type)".into())),
         }
@@ -191,6 +198,7 @@ impl Projector {
             Self::Qwen3Vl(tower) => tower.out_width(),
             Self::Qwen25Vl(tower) => tower.out_width(),
             Self::Gemma4(tower) => tower.out_width(),
+            Self::Pixtral(tower) => tower.out_width(),
         }
     }
 
@@ -207,6 +215,7 @@ impl Projector {
         match self {
             Self::Qwen3Vl(_) | Self::Qwen25Vl(_) => "<|image_pad|>",
             Self::Gemma4(_) => "<|image|>",
+            Self::Pixtral(_) => "[IMG]",
         }
     }
 
@@ -218,16 +227,18 @@ impl Projector {
             // UPSTREAM llama.cpp f6d944f6d5d3 tools/mtmd/mtmd.cpp mtmd_image_tokens_get_decoder_pos,
             // mtmd_image_tokens_get_n_pos
             Self::Qwen3Vl(_) | Self::Qwen25Vl(_) => Placing::Grid,
-            Self::Gemma4(_) => Placing::Line,
+            Self::Gemma4(_) | Self::Pixtral(_) => Placing::Line,
         }
     }
 
     /// The texts of the tokens that go before and after a picture's embeddings where the chat template does
-    /// not write them itself: Gemma 4's begin and end of image. Qwen's template writes its own.
-    pub fn around(&self) -> Option<(&'static str, &'static str)> {
+    /// not write them itself: Gemma 4's begin and end of image, Mistral's end alone. Qwen's template writes its own.
+    // UPSTREAM llama.cpp b3c4781 tools/mtmd/mtmd.cpp mtmd_context::init_vision (PIXTRAL)
+    pub fn around(&self) -> (Option<&'static str>, Option<&'static str>) {
         match self {
-            Self::Qwen3Vl(_) | Self::Qwen25Vl(_) => None,
-            Self::Gemma4(_) => Some(("<|image>", "<image|>")),
+            Self::Qwen3Vl(_) | Self::Qwen25Vl(_) => (None, None),
+            Self::Gemma4(_) => (Some("<|image>"), Some("<image|>")),
+            Self::Pixtral(_) => (None, Some("[IMG_END]")),
         }
     }
 
@@ -240,6 +251,21 @@ impl Projector {
             Self::Qwen3Vl(tower) => tower.set_gpu(gpu),
             Self::Qwen25Vl(tower) => tower.set_gpu(gpu),
             Self::Gemma4(tower) => tower.set_gpu(gpu),
+            Self::Pixtral(tower) => tower.set_gpu(gpu),
+        }
+    }
+
+    /// How the GPU of [`Projector::set_gpu`] computes: exactly (the default, the CPU's bits) or, on an NVIDIA GPU with the tensor
+    /// cores for it (RTX 30 series on), in the fast mode, which computes the attention and the products with F16 weights on them,
+    /// near the exact values. The CPU and Apple GPUs compute exactly in both.
+    #[cfg(gpu)]
+    pub fn set_precision(&mut self, precision: crate::model::Precision) {
+        let fast = precision == crate::model::Precision::Fast;
+        match self {
+            Self::Qwen3Vl(tower) => tower.set_fast(fast),
+            Self::Qwen25Vl(tower) => tower.set_fast(fast),
+            Self::Gemma4(tower) => tower.set_fast(fast),
+            Self::Pixtral(tower) => tower.set_fast(fast),
         }
     }
 
@@ -250,6 +276,8 @@ impl Projector {
             Self::Qwen3Vl(tower) => tower.set_size_rule(rule, None),
             Self::Qwen25Vl(tower) => tower.set_size_rule(rule, None),
             Self::Gemma4(tower) => tower.set_size_rule(rule, None),
+            // Its one rule is both.
+            Self::Pixtral(_) => {}
         }
     }
 
@@ -288,6 +316,7 @@ impl Projector {
                     .and_then(|config| number(&config["image_processor"]["max_soft_tokens"]));
                 tower.set_size_rule(SizeRule::Publisher, tokens);
             }
+            Self::Pixtral(_) => {}
         }
     }
 
@@ -297,6 +326,7 @@ impl Projector {
             Self::Qwen3Vl(tower) => tower.size_rule(),
             Self::Qwen25Vl(tower) => tower.size_rule(),
             Self::Gemma4(tower) => tower.size_rule(),
+            Self::Pixtral(_) => SizeRule::LlamaCpp,
         }
     }
 
@@ -310,6 +340,7 @@ impl Projector {
             Self::Qwen3Vl(tower) => Ok(tower.grid(image.height, image.width)),
             Self::Qwen25Vl(tower) => Ok(tower.grid(image.height, image.width)),
             Self::Gemma4(tower) => tower.grid(image.height, image.width),
+            Self::Pixtral(tower) => Ok(tower.grid(image.height, image.width)),
         }
     }
 
@@ -324,6 +355,7 @@ impl Projector {
             Self::Qwen3Vl(tower) => tower.embed(&tower.preprocess(image)),
             Self::Qwen25Vl(tower) => tower.embed(&tower.preprocess(image)),
             Self::Gemma4(tower) => tower.embed(&tower.preprocess(image)?),
+            Self::Pixtral(tower) => tower.embed(&tower.preprocess(image)),
         })
     }
 }

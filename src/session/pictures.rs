@@ -51,6 +51,9 @@ pub(super) struct Pictures {
     slots: Vec<Option<Picture>>,
 }
 
+/// The tokens before and after a picture's places, where the chat template writes none itself (`Projector::around`).
+pub(super) type Around = (Option<u32>, Option<u32>);
+
 fn unsupported(detail: String) -> Error {
     Error::Unsupported { path: Default::default(), detail }
 }
@@ -117,14 +120,14 @@ impl Pictures {
     }
 
     /// `tokens` with each `placeholder` token replaced by the places of the next picture of `slots`, between
-    /// the tokens of `around` where the template does not write a picture's begin and end itself. With `whole`,
+    /// the tokens `begin` and `end` where the template does not write a picture's begin and end itself. With `whole`,
     /// every picture must have its placeholder; without, the tokens may be the start of a prompt and stop before
     /// some.
     pub(super) fn placed(
         &self,
         tokens: &[u32],
         placeholder: u32,
-        around: Option<(u32, u32)>,
+        (begin, end): Around,
         slots: &[usize],
         whole: bool,
     ) -> Result<Vec<u32>> {
@@ -142,9 +145,9 @@ impl Pictures {
                 Some(&slot) => {
                     let embeddings = &self.slots[slot].as_ref().expect("a slot just filled").embeddings;
                     let places = embeddings.rows * embeddings.cols;
-                    out.extend(around.map(|(begin, _)| begin));
+                    out.extend(begin);
                     out.extend((0..places).map(|index| FIRST | (slot as u32) << 16 | index as u32));
-                    out.extend(around.map(|(_, end)| end));
+                    out.extend(end);
                 }
                 None => out.push(token),
             }
@@ -175,6 +178,17 @@ pub(super) fn chunks(tokens: &[u32], size: usize, whole: bool) -> Vec<&[u32]> {
         rest = &rest[end..];
     }
     out
+}
+
+/// `tokens` cut into what [`forward`] runs in a call each: a run of text, or of one picture's places that follow one another.
+pub(super) fn pieces(tokens: &[u32]) -> Vec<&[u32]> {
+    tokens
+        .chunk_by(|&a, &b| match (place(a), place(b)) {
+            (None, None) => true,
+            (Some((slot, index)), Some(next)) => next == (slot, index + 1),
+            _ => false,
+        })
+        .collect()
 }
 
 /// The model's forward pass over `tokens`, which follow what `cache` holds and may hold pictures' places:
@@ -231,6 +245,17 @@ mod tests {
         ids
     }
 
+    /// A pass's pieces are its texts and its pictures, in order: each is one call of the model.
+    #[test]
+    fn a_pass_is_cut_between_text_and_pictures() {
+        let of = |slot: u32, index: u32| FIRST | slot << 16 | index;
+        let tokens = [1, 2, of(0, 0), of(0, 1), of(1, 0), 3, of(2, 5), of(2, 6), 4, 5];
+        let found: Vec<usize> = pieces(&tokens).iter().map(|piece| piece.len()).collect();
+        assert_eq!(found, [2, 2, 1, 1, 2, 2]);
+        assert_eq!(pieces(&[7, 8, 9]), [&[7, 8, 9]]);
+        assert!(pieces(&[]).is_empty());
+    }
+
     #[test]
     fn passes_keep_a_picture_whole_when_asked() {
         let ids = prompt();
@@ -257,15 +282,17 @@ mod tests {
     #[test]
     fn pictures_take_their_places() {
         let pictures = Pictures { slots: vec![held(1, 2), None, held(2, 2)] };
-        let placed = pictures.placed(&[5, 9, 6, 9, 7], 9, None, &[2, 0], true).unwrap();
+        let placed = pictures.placed(&[5, 9, 6, 9, 7], 9, (None, None), &[2, 0], true).unwrap();
         let of = |slot: u32, index: u32| FIRST | slot << 16 | index;
         assert_eq!(placed, [5, of(2, 0), of(2, 1), of(2, 2), of(2, 3), 6, of(0, 0), of(0, 1), 7]);
         assert_eq!(place(placed[4]), Some((2, 3)));
         assert_eq!(place(7), None);
-        assert!(pictures.placed(&[5, 9], 9, None, &[2, 0], true).is_err());
-        assert_eq!(pictures.placed(&[5, 9], 9, None, &[2, 0], false).unwrap().len(), 5);
-        assert!(pictures.placed(&[9, 9, 9], 9, None, &[2, 0], false).is_err());
+        assert!(pictures.placed(&[5, 9], 9, (None, None), &[2, 0], true).is_err());
+        assert_eq!(pictures.placed(&[5, 9], 9, (None, None), &[2, 0], false).unwrap().len(), 5);
+        assert!(pictures.placed(&[9, 9, 9], 9, (None, None), &[2, 0], false).is_err());
         // Where the template writes only the picture's place, its begin and end tokens go around it.
-        assert_eq!(pictures.placed(&[5, 9], 9, Some((1, 2)), &[0], true).unwrap(), [5, 1, of(0, 0), of(0, 1), 2]);
+        assert_eq!(pictures.placed(&[5, 9], 9, (Some(1), Some(2)), &[0], true).unwrap(), [5, 1, of(0, 0), of(0, 1), 2]);
+        // Or its end token alone (Mistral's).
+        assert_eq!(pictures.placed(&[5, 9], 9, (None, Some(2)), &[0], true).unwrap(), [5, of(0, 0), of(0, 1), 2]);
     }
 }

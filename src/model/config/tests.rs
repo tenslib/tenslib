@@ -849,7 +849,7 @@ fn hostile_keys() -> Vec<&'static str> {
      feed_forward_length final_logit_softcapping full_attention_interval hash_layer_count hyper_connection.count \
      hyper_connection.epsilon hyper_connection.low_rank hyper_connection.sinkhorn_iterations kda.gate_lower_bound \
      kda.head_dim kda.safe_gate leading_dense_block_count logit_scale loop.count loop.end loop.gate_rank loop.start \
-     loop.varying n_deepstack_layers nextn_predict_layers ple.conv_kernel ple.eos_token_id ple.head_offsets \
+     loop.varying n_deepstack_layers nextn_predict_layers ple.conv_kernel ple.eos_token_id ple.image_token_id ple.head_offsets \
      ple.head_vocab_sizes ple.heads_per_ngram ple.layer_multipliers ple.layers ple.ngram_size pooling_type \
      residual_scale rope.dimension_count rope.dimension_count_swa rope.freq_base rope.freq_base_swa rope.scale_linear \
      rope.scaling.alpha rope.scaling.attn_factor rope.scaling.factor rope.scaling.original_context_length \
@@ -996,6 +996,82 @@ fn nemotron_blocks_sizes_and_refusals() {
     let mut m = nemotron();
     m.remove("nemotron_h_moe.attention.layer_norm_epsilon");
     assert!(matches!(read(&m), Err(Error::Malformed { .. })));
+}
+
+/// The keys of a small nemochonk model as the converter writes them, with NemoChonk Nano's kinds of blocks: recurrent and
+/// dense, recurrent alone, attention and experts, recurrent and experts, and the MTP block.
+fn nemochonk() -> Metadata {
+    let mut m = Metadata::new();
+    m.insert("general.architecture".into(), TypedValue::String("nemochonk".into()));
+    for (key, value) in [
+        ("embedding_length", 256),
+        ("block_count", 5),
+        ("nextn_predict_layers", 1),
+        ("context_length", 1_048_576),
+        ("attention.head_count", 4),
+        ("attention.key_length", 64),
+        ("attention.value_length", 64),
+        ("attention.indexer.head_count", 4),
+        ("attention.indexer.key_length", 32),
+        ("attention.indexer.top_k", 2048),
+        ("ssm.conv_kernel", 4),
+        ("ssm.state_size", 128),
+        ("ssm.group_count", 2),
+        ("ssm.time_step_rank", 2),
+        ("ssm.inner_size", 128),
+        ("expert_count", 8),
+        ("expert_used_count", 3),
+        ("expert_shared_count", 1),
+        ("expert_gating_func", 2),
+        ("moe_latent_size", 64),
+        ("hyper_connection.count", 3),
+    ] {
+        m.insert(format!("nemochonk.{key}"), TypedValue::U32(value));
+    }
+    for (key, values) in [
+        ("attention.head_count_kv", vec![0, 0, 1, 0, 1]),
+        ("feed_forward_length", vec![512, 0, 0, 0, 0]),
+        ("expert_feed_forward_length", vec![0, 0, 128, 128, 128]),
+    ] {
+        m.insert(format!("nemochonk.{key}"), TypedValue::Array(ArrayValue::U32(values)));
+    }
+    m.insert("nemochonk.attention.layer_norm_rms_epsilon".into(), TypedValue::F32(1e-5));
+    m.insert("nemochonk.attention.layer_norm_epsilon".into(), TypedValue::F32(1e-6));
+    m.insert("nemochonk.expert_weights_norm".into(), TypedValue::Bool(true));
+    m.insert("nemochonk.expert_weights_scale".into(), TypedValue::F32(3.16));
+    m.insert("nemochonk.router_bias_space".into(), TypedValue::String("score".into()));
+    m
+}
+
+#[test]
+fn nemochonk_blocks_sizes_and_refusals() {
+    let c = read(&nemochonk()).unwrap();
+    // The trailing MTP block is not a language block.
+    assert_eq!((c.arch, c.n_layer), (Architecture::Nemochonk, 4));
+    let ck = c.nemochonk.as_ref().unwrap();
+    assert_eq!(ck.ffn, [ChonkFfn::Dense, ChonkFfn::None, ChonkFfn::Experts, ChonkFfn::Experts]);
+    assert_eq!((0..4).filter(|&il| c.is_recurrent(il)).collect::<Vec<_>>(), [0, 1, 3]);
+    assert_eq!(c.kv_widths(), [0, 0, 64, 0]);
+    // The convolution's last 3 inputs of Q (2 heads of 128), three K and three V (of 64), and a 128 by 64 state a head.
+    assert_eq!(ck.conv_channels(), 2 * (128 + 3 * (128 + 64)));
+    assert_eq!(c.recurrent_sizes(), Some((3 * 1408, 2 * 128 * 64)));
+    // The experts work in the latent width, the shared expert is as wide as one of them.
+    assert_eq!((c.expert_embd(), c.n_embd, c.n_ff_exp, c.n_ff_shexp), (64, 256, 128, 128));
+    assert_eq!((c.gating, c.moe_renormalise, c.moe_weights_scale), (MoeGating::Sigmoid, true, 3.16));
+    assert_eq!((ck.bias_on_logits, ck.decay_min, ck.idx_top_k), (false, 0.0, 2048));
+    // Refused: a missing size, another number of streams, an unknown space of the router's bias, two key heads.
+    let mut m = nemochonk();
+    m.remove("nemochonk.moe_latent_size");
+    assert!(matches!(read(&m), Err(Error::Malformed { .. })));
+    let mut m = nemochonk();
+    m.insert("nemochonk.hyper_connection.count".into(), TypedValue::U32(4));
+    assert!(matches!(read(&m), Err(Error::Unsupported { .. })));
+    let mut m = nemochonk();
+    m.insert("nemochonk.router_bias_space".into(), TypedValue::String("other".into()));
+    assert!(matches!(read(&m), Err(Error::Unsupported { .. })));
+    let mut m = nemochonk();
+    m.insert("nemochonk.attention.head_count_kv".into(), TypedValue::Array(ArrayValue::U32(vec![0, 0, 2, 0, 1])));
+    assert!(matches!(read(&m), Err(Error::RuleViolation { .. })));
 }
 
 /// The keys of a small muse-glimmer model: 8 blocks, a window of 64 without a pattern key (every fourth block attends

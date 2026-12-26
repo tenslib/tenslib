@@ -8,8 +8,9 @@
 //! them.
 //!
 //! The attention is every patch with every patch, so its scores are made a tile of queries at a time (the whole
-//! row of a query is softmaxed at once, with the pass's own `attention_softmax`).
+//! row of a query is softmaxed at once).
 
+use tensmath_cuda::Function;
 use tensmath_cuda::GpuBuffer;
 use tensmath_cuda::KernelArg;
 
@@ -22,11 +23,9 @@ use tensmath_cuda::GpuWeights;
 /// Threads in a block of the elementwise kernels (ops.rs's `BLOCK`).
 const BLOCK: u32 = 256;
 
-/// Threads of `vision_scores`' blocks (`SCORE_TOKENS` in forward.cu).
-const SCORE_TOKENS: u32 = 128;
-
-/// The most floats a tile's scores may take, 128 MiB: the tile is as many queries as fit.
-const SCORE_FLOATS: usize = 32 << 20;
+/// The most floats a tile's scores may take, 64 MiB: the tile is as many queries as fit. (More are no faster, and fewer are not
+/// either from 32 MiB on for a picture of 6,528 patches; the memory is wanted beside a model that fills the GPU.)
+const SCORE_FLOATS: usize = 16 << 20;
 
 /// Checks that `buffer` holds `floats` values from its start.
 fn need(buffer: &GpuBuffer, floats: usize) -> Result<()> {
@@ -234,7 +233,6 @@ impl VisionGpu for Gpu {
         self.vision_attention_in_tiles(q, k, v, out, n, heads, d, divisor, SCORE_FLOATS)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn vision_attention_in_tiles(
         &self,
         q: &GpuBuffer,
@@ -247,22 +245,130 @@ impl VisionGpu for Gpu {
         divisor: f32,
         score_floats: usize,
     ) -> Result<()> {
-        need(q, heads * n * d)?;
-        need(k, heads * n * d)?;
-        need(v, heads * n * d)?;
-        need(out, n * heads * d)?;
-        let tile = (score_floats / (heads * n).max(1)).clamp(1, n);
-        let stride = n;
-        let mut scores = self.scratch(tile * heads * stride)?;
-        // Every query sees all of the keys: the run [0, n).
+        attention_in_tiles(self, q, k, v, out, n, heads, d, divisor, score_floats, true)
+    }
+}
+
+fn too_large() -> crate::error::Error {
+    crate::error::Error::Unsupported { path: Default::default(), detail: "a GPU step over too many values".into() }
+}
+
+/// [`VisionGpu::vision_attention`] with tiles of at most `score_floats` scores, and with the streamed scores where
+/// `stream` allows them and the head has a size they take (a test compares the two).
+#[allow(clippy::too_many_arguments)]
+fn attention_in_tiles(
+    gpu: &Gpu,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    out: &mut GpuBuffer,
+    n: usize,
+    heads: usize,
+    d: usize,
+    divisor: f32,
+    score_floats: usize,
+    stream: bool,
+) -> Result<()> {
+    need(q, heads * n * d)?;
+    need(k, heads * n * d)?;
+    need(v, heads * n * d)?;
+    need(out, n * heads * d)?;
+    if !d.is_multiple_of(8) || d > 128 {
+        return Err(crate::error::Error::Unsupported {
+            path: Default::default(),
+            detail: format!("a vision tower's heads of {d} values on the GPU, not a multiple of 8 up to 128"),
+        });
+    }
+    let graph = super::kernels_of(gpu)?;
+    let tile = (score_floats / (heads * n).max(1)).clamp(1, n);
+    // Whole tiles of the streamed scores' 32 queries, where there are as many.
+    let tile = if tile >= 32 { tile - tile % 32 } else { tile };
+    let stride = n.next_multiple_of(4);
+    let mut scores = gpu.scratch(tile * heads * stride)?;
+    let mut totals = gpu.scratch(tile * heads)?;
+    let stream = gpu.exact().filter(|_| stream && d >= 32).map(|e| &e.attention_stream);
+    // What the streamed scores take of a head; the values left over are added after them.
+    let whole = d - d % 32;
+    // `count` rows of every head from row `first` on, in the streamed scores' lane order.
+    let lanes = |src: &GpuBuffer, dst: &mut GpuBuffer, first: usize, count: usize| -> Result<()> {
+        let mut arguments = [
+            KernelArg::In(src),
+            KernelArg::Out(dst),
+            KernelArg::U32(u32_of(n)?),
+            KernelArg::U32(u32_of(first)?),
+            KernelArg::U32(u32_of(count)?),
+            KernelArg::U32(u32_of(heads)?),
+            KernelArg::U32(u32_of(d)?),
+            KernelArg::U32(u32_of(whole)?),
+        ];
+        let blocks = u32_of((heads * count * whole).div_ceil(BLOCK as usize))?;
+        // SAFETY: vision_lanes(src, dst, n, first, count, heads, d, whole), a thread a value: reads rows first .. first + count
+        // <= n of each head of src ([heads, n, d], checked above) and writes heads * count * whole floats of dst (its
+        // callers below make it so large).
+        Ok(unsafe { graph.vision_lanes.launch([blocks, 1, 1], [BLOCK, 1, 1], &mut arguments) }?)
+    };
+    // Every query sees all of the keys, the run [0, n): what the streamed scores read of each query of a tile.
+    let mut ranges = gpu.scratch(2 * tile)?;
+    let (mut ql, mut kl) = (None, None);
+    if stream.is_some() {
         let n32 = u32_of(n)?;
-        let range: Vec<u32> = (0..tile).flat_map(|_| [0u32, n32]).collect();
-        let mut ranges = self.scratch(range.len())?;
-        let bytes: Vec<u8> = range.iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.device().upload(&bytes, ranges.buffer_mut(), 0)?;
-        let mut first = 0;
-        while first < n {
-            let t = tile.min(n - first);
+        let bytes: Vec<u8> = (0..tile).flat_map(|_| [0u32, n32]).flat_map(u32::to_le_bytes).collect();
+        gpu.device().upload(&bytes, ranges.buffer_mut(), 0)?;
+        ql = Some(gpu.scratch(heads * tile * whole)?);
+        lanes(k, kl.insert(gpu.scratch(heads * n * whole)?).buffer_mut(), 0, n)?;
+    }
+    let mut first = 0;
+    while first < n {
+        let t = tile.min(n - first);
+        // The scores, not yet divided.
+        if let (Some(kernel), Some(ql), Some(kl)) = (stream, &mut ql, &kl) {
+            lanes(q, ql.buffer_mut(), first, t)?;
+            let mut arguments = [
+                KernelArg::In(kl.buffer()),
+                KernelArg::In(ql.buffer()),
+                KernelArg::In(ranges.buffer()),
+                KernelArg::Out(scores.buffer_mut()),
+                KernelArg::U32(u32_of(whole)?),
+                KernelArg::U32(u32_of(n)?),
+                KernelArg::U32(u32_of(t)?),
+                KernelArg::U32(1),
+                KernelArg::U32(u32_of(heads)?),
+                KernelArg::F32(1.0),
+                KernelArg::U64(stride as u64),
+            ];
+            let grid = [u32_of(t.div_ceil(32))?, u32_of(n.div_ceil(tensmath_cuda::STREAM_KEY_SPAN))?, u32_of(heads)?];
+            // SAFETY: attention_scores_stream(kl, ql, range, scores, d, keys, n, g, n_head, kq_scale, stride), launched as
+            // `attention` in graph.rs does, for `heads` key heads of one query head each: whole a multiple of 32, at most
+            // 128; it reads n rows of `whole` floats a head of kl and t of ql (written above), 2 * t u32 of range, and
+            // writes the n <= stride scores of each of the t * heads rows of `scores` (sized for a full tile).
+            unsafe {
+                kernel.launch_with_shared(grid, [256, 1, 1], tensmath_cuda::STREAM_SHARED_BYTES, &mut arguments)
+            }?;
+            if whole < d {
+                let mut arguments = [
+                    KernelArg::In(q),
+                    KernelArg::In(k),
+                    KernelArg::Out(scores.buffer_mut()),
+                    KernelArg::U32(u32_of(n)?),
+                    KernelArg::U32(u32_of(heads)?),
+                    KernelArg::U32(u32_of(d)?),
+                    KernelArg::U32(u32_of(whole)?),
+                    KernelArg::U32(u32_of(first)?),
+                    KernelArg::U32(u32_of(t)?),
+                    KernelArg::U64(stride as u64),
+                ];
+                // SAFETY: vision_scores_tail(q, k, scores, n, heads, d, whole, q_first, count, stride), blocks of 256 threads
+                // for 16 queries of a head by 64 keys: reads q and k ([heads, n, d], checked above), fewer than 32 values of
+                // a row, and rewrites the n scores of the t * heads rows written above.
+                unsafe {
+                    graph.vision_scores_tail.launch(
+                        [u32_of(t.div_ceil(16))?, u32_of(heads)?, u32_of(n.div_ceil(64))?],
+                        [256, 1, 1],
+                        &mut arguments,
+                    )
+                }?;
+            }
+        } else {
             let mut arguments = [
                 KernelArg::In(q),
                 KernelArg::In(k),
@@ -271,58 +377,341 @@ impl VisionGpu for Gpu {
                 KernelArg::U32(u32_of(heads)?),
                 KernelArg::U32(u32_of(d)?),
                 KernelArg::U32(u32_of(first)?),
+                KernelArg::U32(u32_of(t)?),
                 KernelArg::U64(stride as u64),
-                KernelArg::F32(divisor),
             ];
-            // SAFETY: vision_scores(q, k, scores, n, heads, d, q_first, stride, divisor): reads q and k ([heads, n, d],
-            // checked above) and writes t * heads rows of `stride` >= n floats of scores (sized for a full tile).
+            // SAFETY: vision_scores(q, k, scores, n, heads, d, q_first, count, stride), blocks of 128 threads for 16 queries of a
+            // head by 32 keys: reads q and k ([heads, n, d], checked above; 16 bytes at a time from a multiple of 4 floats, d
+            // being a multiple of 8) and writes n <= stride scores of t * heads rows of `scores` (sized for a full tile).
             unsafe {
-                super::kernels_of(self)?.vision_scores.launch(
-                    [u32_of(n.div_ceil(SCORE_TOKENS as usize))?, u32_of(t * heads)?, 1],
-                    [SCORE_TOKENS, 1, 1],
+                graph.vision_scores.launch(
+                    [u32_of(t.div_ceil(16))?, u32_of(heads)?, u32_of(n.div_ceil(32))?],
+                    [128, 1, 1],
                     &mut arguments,
                 )
             }?;
-            let mut softmax = [
-                KernelArg::In(ranges.buffer()),
-                KernelArg::Out(scores.buffer_mut()),
-                KernelArg::U32(u32_of(heads)?),
-                KernelArg::U64(stride as u64),
-                KernelArg::U64(0),
-                KernelArg::U32(0),
-            ];
-            // SAFETY: attention_softmax(range, scores, n_head, stride, sinks, has_sinks): the rows (t, h) of the tile,
-            // each of the run [0, n) the `ranges` buffer gives every query; no sinks (a null pointer, not read).
-            unsafe {
-                super::kernels_of(self)?.attention_softmax.launch([u32_of(t * heads)?, 1, 1], [128, 1, 1], &mut softmax)
-            }?;
-            let mut weighted = [
-                KernelArg::In(scores.buffer()),
-                KernelArg::In(v),
-                KernelArg::Out(out),
-                KernelArg::U32(u32_of(n)?),
-                KernelArg::U32(u32_of(heads)?),
-                KernelArg::U32(u32_of(d)?),
-                KernelArg::U32(u32_of(first)?),
-                KernelArg::U64(stride as u64),
-            ];
-            // SAFETY: vision_weighted(scores, v, out, n, heads, d, q_first, stride): reads t * heads softmaxed rows and v,
-            // writes the t queries' rows of `out` ([n, heads * d]), all inside (checked above).
-            unsafe {
-                super::kernels_of(self)?.vision_weighted.launch(
-                    [u32_of(t * heads)?, 1, 1],
-                    [u32_of(d)?, 1, 1],
-                    &mut weighted,
-                )
-            }?;
-            first += t;
         }
-        Ok(())
+        let mut softmax = [
+            KernelArg::Out(scores.buffer_mut()),
+            KernelArg::Out(totals.buffer_mut()),
+            KernelArg::U32(u32_of(t * heads)?),
+            KernelArg::U32(u32_of(n)?),
+            KernelArg::U64(stride as u64),
+            KernelArg::F32(divisor),
+        ];
+        // SAFETY: vision_softmax(scores, totals, rows, n, stride, divisor), four rows to a block of 128 threads: rewrites
+        // the n <= stride scores of t * heads rows in place and writes a total for each (both sized for a full tile).
+        unsafe { graph.vision_softmax.launch([u32_of((t * heads).div_ceil(4))?, 1, 1], [128, 1, 1], &mut softmax) }?;
+        let mut values = [
+            KernelArg::In(scores.buffer()),
+            KernelArg::In(totals.buffer()),
+            KernelArg::In(v),
+            KernelArg::Out(out),
+            KernelArg::U32(u32_of(n)?),
+            KernelArg::U32(u32_of(heads)?),
+            KernelArg::U32(u32_of(d)?),
+            KernelArg::U32(u32_of(first)?),
+            KernelArg::U32(u32_of(t)?),
+            KernelArg::U64(stride as u64),
+        ];
+        // SAFETY: vision_values(scores, totals, v, out, n, heads, d, q_first, count, stride), blocks of 512 threads for
+        // 16 queries of a head by 64 values: reads t * heads rows and totals, written above, and v ([heads, n, d], 16
+        // bytes at a time from a multiple of 4 floats: d is a multiple of 8), and writes the t queries' rows of `out`
+        // ([n, heads * d]), two floats at a time from an even one, all inside (checked above).
+        unsafe {
+            graph.vision_values.launch(
+                [u32_of(t.div_ceil(16))?, u32_of(heads)?, u32_of(d.div_ceil(64))?],
+                [512, 1, 1],
+                &mut values,
+            )
+        }?;
+        first += t;
+    }
+    Ok(())
+}
+
+/// The dynamic shared memory of `vision_product_f16`: two stages of 128 rows of weights and twice 64 of activations, 64 halves a row
+/// and 8 of padding.
+const PRODUCT_SHARED: u32 = 2 * 2 * (128 + 2 * 64) * 72;
+
+/// `vision_fast.cu`'s kernels: the fast mode's products with F16 weights, and the layout its attention (flash.cu) reads.
+#[derive(Debug)]
+pub(crate) struct FastKernels {
+    pack: Function,
+    product: Function,
+    heads: Function,
+    narrow: Function,
+}
+
+impl FastKernels {
+    pub(super) fn load(module: &tensmath_cuda::Module) -> tensmath_cuda::Result<Self> {
+        let product = module.function("vision_product_f16")?;
+        product.allow_shared(PRODUCT_SHARED)?;
+        Ok(FastKernels {
+            pack: module.function("vision_pack_f16")?,
+            product,
+            heads: module.function("vision_heads")?,
+            narrow: module.function("vision_narrow")?,
+        })
     }
 }
 
-fn too_large() -> crate::error::Error {
-    crate::error::Error::Unsupported { path: Default::default(), detail: "a GPU step over too many values".into() }
+fn fast_kernels(graph: &super::GraphKernels) -> Result<&FastKernels> {
+    graph.vision_fast.as_ref().ok_or_else(|| crate::error::Error::Unsupported {
+        path: Default::default(),
+        detail: "this GPU has no fast kernels for vision towers".into(),
+    })
+}
+
+/// Whether [`product_f16`] takes `n` rows through `w`: F16 weights whose rows are whole 16-byte pieces, on a GPU with the tensor
+/// cores for them.
+pub(crate) fn product_f16_covers(gpu: &Gpu, w: &GpuWeights, n: usize) -> bool {
+    n >= 16
+        && w.dtype() == crate::dtype::DTypeId::Float16
+        && w.cols().is_multiple_of(8)
+        && super::kernels_of(gpu).is_ok_and(|k| k.vision_fast.is_some())
+}
+
+/// FAST MODE ONLY: `n` rows of `x` from value `x_at` on through the F16 weights `w`, on the tensor cores, a row of outputs after the
+/// other into `dst` from value `dst_at` on. Near the exact products (vision_fast.cu).
+///
+/// # Errors
+///
+/// [`crate::error::Error::Unsupported`] where [`product_f16_covers`] does not hold, [`crate::error::Error::Mem`] for a buffer too
+/// small or no room.
+pub(crate) fn product_f16(
+    gpu: &Gpu,
+    w: &GpuWeights,
+    (x, x_at): (&GpuBuffer, usize),
+    n: usize,
+    (dst, dst_at): (&mut GpuBuffer, usize),
+) -> Result<()> {
+    let (cols, rows) = (w.cols(), w.total_rows());
+    if !product_f16_covers(gpu, w, n) {
+        return Err(crate::error::Error::Unsupported {
+            path: Default::default(),
+            detail: format!("no fast product of {n} rows with weights of {cols} columns here"),
+        });
+    }
+    need(x, x_at + n * cols)?;
+    need(dst, dst_at + n * rows)?;
+    let graph = super::kernels_of(gpu)?;
+    let fast = fast_kernels(&graph)?;
+    // Two halves a value.
+    let (mut halves, mut scales) = (gpu.scratch(n * cols)?, gpu.scratch(n)?);
+    let mut arguments = [
+        KernelArg::InAt(x, 4 * x_at),
+        KernelArg::Out(halves.buffer_mut()),
+        KernelArg::Out(scales.buffer_mut()),
+        KernelArg::U32(u32_of(n)?),
+        KernelArg::U32(u32_of(cols)?),
+    ];
+    // SAFETY: vision_pack_f16(x, y, scales, n, cols), four rows to a block of 128 threads: reads n rows of cols floats of x
+    // (checked above) and writes twice as many halves and n floats, which the two buffers hold.
+    unsafe { fast.pack.launch([u32_of(n.div_ceil(4))?, 1, 1], [128, 1, 1], &mut arguments) }?;
+    let mut arguments = [
+        KernelArg::In(w.memory()),
+        KernelArg::In(halves.buffer()),
+        KernelArg::In(scales.buffer()),
+        KernelArg::OutAt(dst, 4 * dst_at),
+        KernelArg::U32(u32_of(cols)?),
+        KernelArg::U32(u32_of(n)?),
+        KernelArg::U32(u32_of(rows)?),
+    ];
+    // SAFETY: vision_product_f16(w, x, scales, y, cols, n, rows), blocks of 256 threads for 128 rows of weights by 64 of x: reads
+    // the weights' rows of cols halves and what was packed above, 16 bytes at a time from multiples of 8 halves (cols is one)
+    // of buffers the driver aligned, and writes n * rows floats of dst (checked above).
+    unsafe {
+        fast.product.launch_with_shared(
+            [u32_of(n.div_ceil(64))?, u32_of(rows.div_ceil(128))?, 1],
+            [256, 1, 1],
+            PRODUCT_SHARED,
+            &mut arguments,
+        )
+    }?;
+    Ok(())
+}
+
+/// The values a head of `d` takes in the fast mode's attention: `d` where flash.cu has kernels for it, the next size with zeros
+/// after the head's own for Qwen's 72, and none where the tower's attention goes the exact way.
+pub(crate) fn fast_head(gpu: &Gpu, d: usize) -> Option<usize> {
+    use crate::kernels::steps::GraphGpu;
+    let wide = if d == 72 { 80 } else { d };
+    let there = super::kernels_of(gpu).is_ok_and(|k| k.vision_fast.is_some());
+    (there && gpu.flash_takes(wide)).then_some(wide)
+}
+
+/// FAST MODE ONLY: [`VisionGpu::vision_by_head`] into the layout flash.cu reads: each patch's heads side by side, `wide` values each
+/// ([`fast_head`]), as F16 with `half` (keys and values) and as floats without (queries).
+///
+/// # Errors
+///
+/// [`crate::error::Error::Mem`] for a buffer too small.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fast_heads(
+    gpu: &Gpu,
+    (src, stride, off): (&GpuBuffer, usize, usize),
+    dst: &mut GpuBuffer,
+    turns: Option<&GpuBuffer>,
+    (n, heads, d, wide): (usize, usize, usize, usize),
+    part: usize,
+    half: bool,
+) -> Result<()> {
+    if n * heads * d == 0 {
+        return Ok(());
+    }
+    need(src, (n - 1) * stride + off + heads * d)?;
+    need(dst, if half { (n * heads * wide).div_ceil(2) } else { n * heads * wide })?;
+    if let Some(turns) = turns {
+        need(turns, n * d)?;
+    }
+    assert!(d.is_multiple_of(2) && part >= 2 && part.is_multiple_of(2) && d.is_multiple_of(part) && wide >= d);
+    let graph = super::kernels_of(gpu)?;
+    let mut arguments = [
+        KernelArg::In(src),
+        KernelArg::U64(stride as u64),
+        KernelArg::U32(u32_of(off)?),
+        KernelArg::Out(dst),
+        turns.map_or(KernelArg::U64(0), KernelArg::In),
+        KernelArg::U32(u32_of(n)?),
+        KernelArg::U32(u32_of(heads)?),
+        KernelArg::U32(u32_of(d)?),
+        KernelArg::U32(u32_of(wide)?),
+        KernelArg::U32(u32_of(part)?),
+        KernelArg::U32(u32::from(half)),
+    ];
+    let blocks = u32_of((n * heads * wide / 2).div_ceil(BLOCK as usize))?;
+    // SAFETY: vision_heads(src, stride, off, dst, turns, n, heads, d, dp, part, half), a thread for two values of dst: reads the n rows
+    // of src and, unless it is null, n * d floats of turns, and writes n * heads * wide values of dst (all checked above).
+    unsafe { fast_kernels(&graph)?.heads.launch([blocks, 1, 1], [BLOCK, 1, 1], &mut arguments) }?;
+    Ok(())
+}
+
+/// FAST MODE ONLY: [`VisionGpu::vision_attention`] on the tensor cores (flash.cu), from what [`fast_heads`] laid out: `q` as floats,
+/// `k` and `v` as F16.
+///
+/// # Errors
+///
+/// [`crate::error::Error::Mem`] for a buffer too small or no room.
+pub(crate) fn fast_attention(
+    gpu: &Gpu,
+    [q, k, v]: [&GpuBuffer; 3],
+    out: &mut GpuBuffer,
+    (n, heads, d, wide): (usize, usize, usize, usize),
+    divisor: f32,
+) -> Result<()> {
+    need(out, n * heads * d)?;
+    need(q, n * heads * wide)?;
+    need(k, (n * heads * wide).div_ceil(2))?;
+    need(v, (n * heads * wide).div_ceil(2))?;
+    let graph = super::kernels_of(gpu)?;
+    let of_size = || graph.flash.iter().find(|f| f.d == wide);
+    let kernel = graph.flash_f32.as_ref().filter(|f| f.d == wide).or_else(of_size).ok_or_else(|| {
+        crate::error::Error::Unsupported {
+            path: Default::default(),
+            detail: format!("no fast attention for heads of {wide} values"),
+        }
+    })?;
+    let n32 = u32_of(n)?;
+    let bytes: Vec<u8> = (0..n).flat_map(|_| [0u32, n32]).flat_map(u32::to_le_bytes).collect();
+    let mut bounds = gpu.scratch(2 * n)?;
+    gpu.device().upload(&bytes, bounds.buffer_mut(), 0)?;
+    let no_sinks = gpu.scratch(1)?;
+    let attend = |out: &mut GpuBuffer| {
+        let (bounds, sinks) = (bounds.buffer(), no_sinks.buffer());
+        // SAFETY: q and `out` hold n * heads * wide floats (checked above, or made so below), k and v as many halves, which every
+        // query's run [0, n) stays inside; no sinks.
+        unsafe {
+            super::launch_flash(kernel, q, k, v, bounds, out, (0, 0, 0), n, heads, heads, 1.0 / divisor, sinks, 0)
+        }
+    };
+    if wide == d {
+        return attend(out);
+    }
+    let mut padded = gpu.scratch(n * heads * wide)?;
+    attend(padded.buffer_mut())?;
+    let mut arguments = [
+        KernelArg::In(padded.buffer()),
+        KernelArg::Out(out),
+        KernelArg::U64((n * heads) as u64),
+        KernelArg::U32(u32_of(d)?),
+        KernelArg::U32(u32_of(wide)?),
+    ];
+    let blocks = u32_of((n * heads * d).div_ceil(BLOCK as usize))?;
+    // SAFETY: vision_narrow(src, dst, count, d, dp), a thread a value: reads count heads of dp floats, written above, and writes as
+    // many of d floats of out (checked above).
+    unsafe { fast_kernels(&graph)?.narrow.launch([blocks, 1, 1], [BLOCK, 1, 1], &mut arguments) }?;
+    Ok(())
+}
+
+/// Weights copied to the GPU on a queue of their own, while kernels run on the pass's: a tower's next block during one block.
+pub(crate) struct CopyAhead {
+    gpu: std::sync::Arc<Gpu>,
+    copies: tensmath_cuda::Stream,
+    /// Completes when the last block queued has been copied.
+    copied: tensmath_cuda::Event,
+    weights: Vec<GpuWeights>,
+    /// What is being copied, held until it has been.
+    from: Vec<crate::canonical::TensorData>,
+}
+
+impl CopyAhead {
+    /// # Errors
+    ///
+    /// [`crate::error::Error::Mem`] if the driver refuses a queue.
+    pub(crate) fn new(gpu: &std::sync::Arc<Gpu>) -> Result<Self> {
+        let (copies, copied) = (gpu.device().new_stream()?, gpu.device().new_event()?);
+        Ok(CopyAhead { gpu: std::sync::Arc::clone(gpu), copies, copied, weights: Vec::new(), from: Vec::new() })
+    }
+
+    /// Queues the copies of a block's weights, in place of any queued before and not taken. Where one cannot be (no room, or no
+    /// kernel for its format), none is.
+    pub(crate) fn queue(&mut self, block: &[&Matrix]) {
+        self.stop();
+        if !matches!(self.queue_all(block), Ok(true)) {
+            self.stop();
+        }
+    }
+
+    fn queue_all(&mut self, block: &[&Matrix]) -> Result<bool> {
+        for matrix in block {
+            let (dtype, data, row_bytes, cols) = matrix.staging_source();
+            self.from.push(data.clone());
+            // SAFETY: `from` keeps the bytes, which nothing changes, until the copies have been waited for: `stop`, before it
+            // lets them go, and so `drop`.
+            let staged =
+                unsafe { GpuWeights::stage_async(&self.gpu, dtype, data.bytes()?, row_bytes, cols, &self.copies) }?;
+            let Some(staged) = staged else { return Ok(false) };
+            self.weights.push(staged);
+        }
+        self.copies.record(&self.copied)?;
+        Ok(true)
+    }
+
+    /// The weights queued last, none if they could not be: the kernels queued from now on wait for the copies.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::Error::Mem`] if the driver refuses.
+    pub(crate) fn take(&mut self) -> Result<Vec<GpuWeights>> {
+        if !self.weights.is_empty() {
+            self.gpu.device().default_stream().wait(&self.copied)?;
+        }
+        Ok(std::mem::take(&mut self.weights))
+    }
+
+    /// Waits for the copies queued, and lets go of what was not taken.
+    fn stop(&mut self) {
+        let _ = self.copies.synchronize();
+        self.weights.clear();
+        self.from.clear();
+    }
+}
+
+impl Drop for CopyAhead {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 #[cfg(test)]
@@ -390,13 +779,88 @@ mod tests {
         assert_same_bits("clamp in place", &back(&gpu, xg.buffer(), x.len()), &want);
     }
 
+    /// The fast mode's products with F16 weights and its attention are near the exact ones: rows and columns that are not whole
+    /// tiles, rows far too large and far too small for F16 as they are, and heads that need padding.
+    #[test]
+    fn the_fast_mode_is_near_the_exact() {
+        let Some((gpu, _guard)) = gpu() else { return };
+        if super::super::kernels_of(&gpu).unwrap().vision_fast.is_none() {
+            return;
+        }
+        for (rows, cols, n) in [(64usize, 64usize, 64usize), (100, 72, 77), (17, 1160, 130), (200, 8, 16)] {
+            let weights = floats(cols as u64, rows * cols, 1.0);
+            let halves: Vec<half::f16> = weights.iter().map(|&v| half::f16::from_f32(v)).collect();
+            let bytes: Vec<u8> = halves.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let dtype = crate::dtype::DTypeId::Float16;
+            let w = GpuWeights::stage(&gpu, dtype, &bytes, 2 * cols, cols).unwrap().unwrap();
+            let mut x = floats(7, n * cols, 1.0);
+            // Row 1 past F16's largest value, row 2 below its smallest, row 3 zeros.
+            x[cols..2 * cols].iter_mut().for_each(|v| *v *= 1e9);
+            x[2 * cols..3 * cols].iter_mut().for_each(|v| *v *= 1e-12);
+            x[3 * cols..4 * cols].fill(0.0);
+            let (xg, mut out) = (put(&gpu, &x), gpu.scratch(n * rows).unwrap());
+            assert!(super::product_f16_covers(&gpu, &w, n));
+            super::product_f16(&gpu, &w, (xg.buffer(), 0), n, (out.buffer_mut(), 0)).unwrap();
+            for (t, (got, x)) in back(&gpu, out.buffer(), n * rows).chunks(rows).zip(x.chunks(cols)).enumerate() {
+                for (r, &got) in got.iter().enumerate() {
+                    let terms =
+                        halves[r * cols..][..cols].iter().zip(x).map(|(w, &x)| f64::from(w.to_f32()) * f64::from(x));
+                    let (sum, size) = terms.fold((0.0, 0.0), |(sum, size), v| (sum + v, size + v.abs()));
+                    let off = (f64::from(got) - sum).abs();
+                    assert!(off <= 2e-6 * size, "{rows} x {cols}, row {t}, output {r}: {got} for {sum}");
+                }
+            }
+        }
+        for (n, heads, d, part) in [(77, 3, 64, 64), (300, 2, 128, 2), (161, 3, 72, 72), (90, 2, 80, 40)] {
+            let wide = super::fast_head(&gpu, d).unwrap();
+            let width = heads * d;
+            let rows = floats(n as u64, n * 3 * width, 2.0);
+            let turns: Vec<f32> = floats(9, n * d / 2, 3.0).iter().flat_map(|a| [a.cos(), a.sin()]).collect();
+            let (src, turned) = (put(&gpu, &rows), put(&gpu, &turns));
+            let mut exact = [0; 3].map(|_| gpu.scratch(n * width).unwrap());
+            let mut fast = [0; 3].map(|_| gpu.scratch(n * heads * wide).unwrap());
+            for i in 0..3 {
+                let (turns, part) = if i < 2 { (Some(turned.buffer()), part) } else { (None, d) };
+                let from = (src.buffer(), 3 * width, i * width);
+                gpu.vision_by_head(from.0, from.1, from.2, exact[i].buffer_mut(), turns, n, heads, d, part).unwrap();
+                super::fast_heads(&gpu, from, fast[i].buffer_mut(), turns, (n, heads, d, wide), part, i > 0).unwrap();
+            }
+            let divisor = (d as f32).sqrt();
+            let (mut want, mut got) = (gpu.scratch(n * width).unwrap(), gpu.scratch(n * width).unwrap());
+            let [q, k, v] = &exact;
+            gpu.vision_attention(q.buffer(), k.buffer(), v.buffer(), want.buffer_mut(), n, heads, d, divisor).unwrap();
+            let [q, k, v] = &fast;
+            super::fast_attention(
+                &gpu,
+                [q.buffer(), k.buffer(), v.buffer()],
+                got.buffer_mut(),
+                (n, heads, d, wide),
+                divisor,
+            )
+            .unwrap();
+            let (want, got) = (back(&gpu, want.buffer(), n * width), back(&gpu, got.buffer(), n * width));
+            let off = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(off < 1e-2, "{n} patches, {heads} heads of {d}: {off}");
+        }
+    }
+
     /// Laying a product out by head, with and without the rotary turns, and the attention over every patch (scores,
     /// softmax, weighted sum) give the bits of the CPU's (`vision::by_head`, `vision::attend`): patch counts that
     /// are not whole warps or key tiles, head sizes with a tail past 32 values, and tiles of few queries.
     #[test]
     fn attention_over_every_patch_gives_the_bits_of_the_cpu() {
         let Some((gpu, _guard)) = gpu() else { return };
-        for (n, heads, d) in [(77, 3, 64), (130, 2, 40), (5, 4, 32), (257, 2, 64)] {
+        for (n, heads, d) in [
+            (77, 3, 64),
+            (130, 2, 40),
+            (5, 4, 32),
+            (257, 2, 64),
+            (300, 2, 128),
+            (161, 3, 72),
+            (90, 2, 80),
+            (70, 2, 8),
+            (64, 2, 96),
+        ] {
             let width = heads * d;
             let stride = 3 * width;
             let qkv = floats(n as u64 + d as u64, n * stride, 2.0);
@@ -452,9 +916,10 @@ mod tests {
             let divisor = (d as f32).sqrt();
             let want = crate::vision::attend(&q, &k, &want_v, n, heads, d, divisor);
             let (qg, kg, vg) = (put(&gpu, &q), put(&gpu, &k), put(&gpu, &want_v));
-            for score_floats in [1 << 20, 3 * heads * n] {
+            for (score_floats, stream) in [(1 << 20, true), (3 * heads * n, true), (37 * heads * n, false)] {
                 let mut out = gpu.scratch(n * width).unwrap();
-                gpu.vision_attention_in_tiles(
+                super::attention_in_tiles(
+                    &gpu,
                     qg.buffer(),
                     kg.buffer(),
                     vg.buffer(),
@@ -464,6 +929,7 @@ mod tests {
                     d,
                     divisor,
                     score_floats,
+                    stream,
                 )
                 .unwrap();
                 assert_same_bits(

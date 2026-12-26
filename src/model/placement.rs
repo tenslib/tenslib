@@ -115,6 +115,11 @@ impl Model {
             all.extend(a);
             experts.extend(e);
         }
+        if let Some(w) = &mut self.nemochonk {
+            let (a, e) = w.matrices_split_mut();
+            all.extend(a);
+            experts.extend(e);
+        }
         if let Some(pli) = &mut self.per_layer_input {
             // Used before the first block. The table itself is read a row at a time, not multiplied.
             all.insert(0, &mut pli.model_proj.w);
@@ -127,7 +132,14 @@ impl Model {
     /// and glm5-next, whose blocks are their own): only its matrix products can go to a GPU.
     #[cfg(gpu)]
     pub(crate) fn pass_on_cpu_only(&self) -> bool {
-        self.config.deepseek4.is_some() || self.config.glm5.is_some() || self.hadamard_folded()
+        self.config.deepseek4.is_some()
+            || self.config.glm5.is_some()
+            || self.config.nemochonk.as_ref().is_some_and(|ck| {
+                // The GPU pass has neither the bound on the decay nor the router's bias on the logits (`gpu::nemochonk`),
+                // which the published model does not use.
+                ck.decay_min < 0.0 || ck.bias_on_logits
+            })
+            || self.hadamard_folded()
     }
 
     /// Whether some of a mixture's experts are in CPU memory (those that did not fit on the GPU beside the rest: the
@@ -157,6 +169,11 @@ impl Model {
             (_, Some(ex)) => plain(&ex.up) && ex.gate.as_ref().is_none_or(plain) && ex.down.bias.is_none(),
             _ => true,
         });
+        // The families whose blocks are their own. DECISION: every block or none. Four of Inkling-2-Mini's 24 layers have
+        // experts without scales; with room left for a store of each, those four had one and the rest of the GPU stood
+        // empty (10 GiB for it, UD-Q4_K_M: 12.7 tokens/s, 21.3 with whole blocks). Not looked at here at all, as it was
+        // from 0.4.0 to 0.5.0, Nemotron 3.5 Lightning had 12.8 GiB set aside for stores that were never made.
+        let served = served && self.own_experts().iter().all(|(up, down)| plain(up) && down.bias.is_none());
         let blocks: Vec<u64> =
             self.matrices_split_mut().1.iter().map(|b| b.iter().map(|m| m.byte_len() as u64).sum()).collect();
         let largest = blocks.iter().copied().max().filter(|&b| b > 0 && n_expert > 0 && served)?;
@@ -249,6 +266,26 @@ impl Model {
             Some(h) => (3 * h.streams * c.n_embd + 2 * (h.low_rank + h.streams), super::hyper::QSA_GATHER_BYTES),
             None => (0, 0),
         };
+        if let Some(k) = &c.inkling {
+            // inkling2_loop (`gpu::inkling`): the stream, each block's pushed state twice where the layers loop (the bank of the
+            // pass before), the prelude and four messages throughout; in a layer the mixed and controlled inputs and what
+            // follows them; Q, K, V and their gates; the scores of every head, which this pass always writes out; and the
+            // experts. Counted as an ordinary model's, without the states and in the fast mode without the scores, a prompt went
+            // in calls of 1,024 tokens that took 840 MB: with the GPU full (Inkling-2-Mini, 10 GiB) the session left it.
+            let states = (k.n_layer.div_ceil(k.block.max(1)) + 1) * if k.loop_count > 1 { 2 } else { 1 };
+            let all_heads = c.layers.iter().map(|s| s.n_head).max().unwrap_or(0);
+            let rows = states + 6 + 16;
+            return 4 * n * (rows * c.n_embd + 4 * qw + 4 * kvw + all_heads * context + experts);
+        }
+        if let Some(ck) = &c.nemochonk {
+            // nemochonk: its streams and three rows of the model's width throughout, and the largest of what its sublayers
+            // hold in turn (`gpu::nemochonk`): a recurrent block's projections, convolution and output, an attention block's,
+            // the dense feed-forward's (each product's input packed besides), or the experts'.
+            let own = c.n_expert_used * (c.n_ff_exp + 3 * ck.latent) + c.n_expert + 4 * c.n_embd;
+            let delta = 3 * ck.conv_channels() + 4 * ck.delta.heads * ck.delta.v;
+            let most = delta.max(3 * qw + 2 * kvw + heads * context).max(4 * ff).max(own);
+            return super::hyper::QSA_GATHER_BYTES + 4 * n * ((ck.streams + 3) * c.n_embd + most);
+        }
         let rest =
             4 * c.n_embd + 3 * qw + 2 * kvw + ssm + conv + experts + c.n_embd_per_layer + hyper + heads * context;
         // The feed-forward's two halves, its products by rows and the forms of an input the product kernels read.
@@ -649,8 +686,31 @@ impl Model {
         for block in &self.blocks {
             all.extend(Self::block_matrices(block));
         }
+        // Of a mixture only the experts are streamed.
+        all.extend(self.own_experts().into_iter().flat_map(|(up, down)| [&up.w, &down.w]));
         all.push(&self.output.w);
         all.retain(|m| m.streamed_to().is_some());
+        all
+    }
+
+    /// The experts (up and down) of a family whose blocks are its own, a block's after another: inkling2_loop's, whose up
+    /// holds their gate too, nemotron_h_moe's and nemochonk's, which have none.
+    #[cfg(feature = "cuda")]
+    pub(super) fn own_experts(&self) -> Vec<(&super::Linear, &super::Linear)> {
+        use super::nemotron_h::NemotronLayer;
+        let mut all = Vec::new();
+        if let Some(w) = &self.inkling {
+            all.extend(w.layers.iter().map(|l| (&l.gate_up, &l.down)));
+        }
+        if let Some(w) = &self.nemotron {
+            all.extend(w.blocks.iter().filter_map(|b| match &b.layer {
+                NemotronLayer::Experts(e) => Some((&e.up_exps, &e.down_exps)),
+                _ => None,
+            }));
+        }
+        if let Some(w) = &self.nemochonk {
+            all.extend(w.experts().map(|e| (&e.up_exps, &e.down_exps)));
+        }
         all
     }
 

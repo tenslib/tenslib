@@ -19,13 +19,17 @@ use tensmath_cuda::{BLOCK, Gpu, GpuVec, grid, need, u32_of};
 use tensmath_cuda::{Device, Function, KernelArg};
 
 mod inkling;
-mod vision;
+pub(crate) mod nemochonk;
+pub(crate) mod vision;
 
 use crate::kernels::steps::{GraphGpu, KvRope, MoeRoute, TopChoice};
 
 /// The fast mode's prompt attention on the tensor cores (`graph/flash.cu`), compiled for compute_80: loaded
 /// where the driver accepts it (RTX 30 series and later).
 const FLASH_PTX: &str = include_str!("graph/flash.ptx");
+
+/// The fast mode's steps of a vision tower (`graph/vision_fast.cu`), compiled for compute_80 and loaded as flash.ptx is.
+const VISION_FAST_PTX: &str = include_str!("graph/vision_fast.ptx");
 /// The fast mode's gated delta rule of a prompt in chunks (`graph/delta.cu`), compiled for compute_80.
 const DELTA_PTX: &str = include_str!("graph/delta.ptx");
 
@@ -454,6 +458,10 @@ pub(crate) struct GraphKernels {
     /// The fast mode's prompt attention (`flash.cu`), one kernel per head size, where the GPU takes them
     /// (RTX 30 series and later; none otherwise).
     flash: Vec<FlashKernel>,
+    /// The kernel for heads of 128 with every sum in 32 bits, for a vision tower.
+    flash_f32: Option<FlashKernel>,
+    /// The fast mode's steps of a vision tower (`vision_fast.cu`), where the GPU takes them.
+    pub(crate) vision_fast: Option<vision::FastKernels>,
     /// The fast mode's gated delta rule of a prompt in chunks (`delta.cu`), where the GPU takes it.
     pub(crate) delta_chunked: Option<Function>,
     /// inkling2_loop's steps (`graph/inkling.rs`).
@@ -505,6 +513,12 @@ pub(crate) struct GraphKernels {
     pub(crate) hc_combine: Function,
     pub(crate) silu_inplace: Function,
     pub(crate) relu_sqr: Function,
+    /// nemochonk's steps (`graph/nemochonk.rs`).
+    pub(crate) relu_sqr_clamped: Function,
+    pub(crate) streams_read: Function,
+    pub(crate) streams_write: Function,
+    pub(crate) delta_product_gates: Function,
+    pub(crate) delta_product: Function,
     pub(crate) mamba2_scan: Function,
     pub(crate) gather_rows: Function,
     pub(crate) moe_combine: Function,
@@ -528,7 +542,10 @@ pub(crate) struct GraphKernels {
     pub(crate) vision_gelu_tanh: Function,
     pub(crate) vision_by_head: Function,
     pub(crate) vision_scores: Function,
-    pub(crate) vision_weighted: Function,
+    pub(crate) vision_lanes: Function,
+    pub(crate) vision_scores_tail: Function,
+    pub(crate) vision_softmax: Function,
+    pub(crate) vision_values: Function,
 }
 
 impl GraphKernels {
@@ -537,7 +554,8 @@ impl GraphKernels {
         let module = backend.load_module(FORWARD_PTX)?;
         let f = |name: &str| module.function(name);
         // And this one: an older GPU's fast mode computes prompt attention as the exact mode does.
-        let flash = match backend.load_module(FLASH_PTX).ok() {
+        let flash_module = backend.load_module(FLASH_PTX).ok();
+        let flash = match &flash_module {
             Some(m) => FLASH_SHAPES
                 .iter()
                 .map(|&(d, dv, kt, st)| {
@@ -564,6 +582,16 @@ impl GraphKernels {
                 .collect::<tensmath_cuda::Result<Vec<_>>>()?,
             None => Vec::new(),
         };
+        let flash_f32 = (flash_module.as_ref())
+            .map(|m| {
+                // flash<128, 128, 32, 2>: 64 rows of Q and two stages of 32 keys and values.
+                let (d, dv, kt, st) = (128, 128, 32, 2);
+                let function = m.function("attention_flash_f32_d128")?;
+                let shared = u32_of(2 * ((64 + st * kt) * (d + 8) + st * kt * (dv + 8)))?;
+                function.allow_shared(shared)?;
+                Ok::<_, tensmath_cuda::Error>(FlashKernel { d, dv, warps: 4, rows: 64, function, shared })
+            })
+            .transpose()?;
         // And this one: an older GPU's fast mode computes the gated delta rule as the exact mode does.
         let delta_chunked = match backend.load_module(DELTA_PTX).ok() {
             Some(m) => {
@@ -573,8 +601,15 @@ impl GraphKernels {
             }
             None => None,
         };
+        // And this one: an older GPU's fast mode runs a vision tower as the exact mode does.
+        let vision_fast = (backend.load_module(VISION_FAST_PTX))
+            .and_then(|m| vision::FastKernels::load(&m))
+            .inspect_err(|e| log::info!("this GPU does not take the fast kernels for pictures, computed exactly ({e})"))
+            .ok();
         Ok(GraphKernels {
             flash,
+            flash_f32,
+            vision_fast,
             delta_chunked,
             vision_layer_norm: f("vision_layer_norm")?,
             vision_add_bias: f("vision_add_bias")?,
@@ -583,7 +618,10 @@ impl GraphKernels {
             vision_gelu_tanh: f("vision_gelu_tanh")?,
             vision_by_head: f("vision_by_head")?,
             vision_scores: f("vision_scores")?,
-            vision_weighted: f("vision_weighted")?,
+            vision_lanes: f("vision_lanes")?,
+            vision_scores_tail: f("vision_scores_tail")?,
+            vision_softmax: f("vision_softmax")?,
+            vision_values: f("vision_values")?,
             ink_mix: f("ink_mix")?,
             ink_clip: f("ink_clip")?,
             ink_conv: f("ink_conv")?,
@@ -654,6 +692,11 @@ impl GraphKernels {
             hc_combine: f("hc_combine")?,
             silu_inplace: f("silu_inplace")?,
             relu_sqr: f("relu_sqr")?,
+            relu_sqr_clamped: f("relu_sqr_clamped")?,
+            streams_read: f("streams_read")?,
+            streams_write: f("streams_write")?,
+            delta_product_gates: f("delta_product_gates")?,
+            delta_product: f("delta_product")?,
             mamba2_scan: f("mamba2_scan")?,
             gather_rows: f("gather_rows")?,
             moe_combine: f("moe_combine")?,
@@ -1779,33 +1822,23 @@ impl GraphGpu for Gpu {
             && let Some(kernel) = graph.flash.iter().find(|f| f.d == d)
         {
             need(bounds, bounds_at, 2 * n, 4)?;
-            let group = n_head / n_head_kv;
-            let mut arguments = [
-                KernelArg::InAt(q, 4 * q_at),
-                KernelArg::In(kc),
-                KernelArg::In(vc),
-                KernelArg::InAt(bounds, 4 * bounds_at),
-                KernelArg::OutAt(out, 4 * out_at),
-                KernelArg::U32(u32_of(n)?),
-                KernelArg::U32(u32_of(n_head)?),
-                KernelArg::U32(u32_of(n_head_kv)?),
-                KernelArg::F32(kq_scale * std::f32::consts::LOG2_E),
-                KernelArg::In(sinks_buffer),
-                KernelArg::U32(has_sinks),
-            ];
-            // SAFETY: attention_flash_d<d>(const float* q, const u16* kc, const u16* vc, const u32* range, float*
-            // out, u32 n, u32 n_head, u32 n_head_kv, float scale2, const float* sinks, u32 has_sinks), 128 threads, `kernel.shared` bytes of dynamic
-            // shared memory (allowed when the module was loaded), grid (ceil(n * group / 64), n_head_kv, d / DV): it reads
-            // n tokens of n_head heads of d floats of q and writes as many of out (inside, checked above), 2 * n
-            // u32 of range (the caller promises that `bounds` holds `ranges`), and cached tokens below the
-            // largest hi, kvw halves each, of kc and vc (inside, checked above), 16 bytes at a time from offsets
-            // that are multiples of 8 halves (d is a multiple of 16) of buffers the driver aligned.
+            let places = (q_at, bounds_at, out_at);
+            // SAFETY: q, out, kc and vc are long enough (checked above), and the caller promises that `bounds` holds `ranges`.
             unsafe {
-                kernel.function.launch_with_shared(
-                    [u32_of((n * group).div_ceil(kernel.rows))?, u32_of(n_head_kv)?, u32_of(d / kernel.dv)?],
-                    [u32_of(32 * kernel.warps)?, 1, 1],
-                    kernel.shared,
-                    &mut arguments,
+                launch_flash(
+                    kernel,
+                    q,
+                    kc,
+                    vc,
+                    bounds,
+                    out,
+                    places,
+                    n,
+                    n_head,
+                    n_head_kv,
+                    kq_scale,
+                    sinks_buffer,
+                    has_sinks,
                 )
             }?;
             return Ok(());
@@ -2315,6 +2348,65 @@ impl GraphGpu for Gpu {
     }
 }
 
+/// Launches one of flash.cu's kernels: the attention of `n` tokens, all of their heads of `kernel.d` values in one pass.
+///
+/// # Errors
+///
+/// [`crate::error::Error::Mem`] if the driver refuses.
+///
+/// # Safety
+///
+/// From the values `places` on, `q` and `out` hold n * n_head * d floats and `bounds` 2 * n u32, each token's run of cached
+/// tokens, which `kc` and `vc` hold as F16 rows; and with `has_sinks`, `sinks` n_head floats.
+#[allow(clippy::too_many_arguments)]
+unsafe fn launch_flash(
+    kernel: &FlashKernel,
+    q: &GpuBuffer,
+    kc: &GpuBuffer,
+    vc: &GpuBuffer,
+    bounds: &GpuBuffer,
+    out: &mut GpuBuffer,
+    (q_at, bounds_at, out_at): (usize, usize, usize),
+    n: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    kq_scale: f32,
+    sinks_buffer: &GpuBuffer,
+    has_sinks: u32,
+) -> Result<()> {
+    let d = kernel.d;
+    let group = n_head / n_head_kv;
+    let mut arguments = [
+        KernelArg::InAt(q, 4 * q_at),
+        KernelArg::In(kc),
+        KernelArg::In(vc),
+        KernelArg::InAt(bounds, 4 * bounds_at),
+        KernelArg::OutAt(out, 4 * out_at),
+        KernelArg::U32(u32_of(n)?),
+        KernelArg::U32(u32_of(n_head)?),
+        KernelArg::U32(u32_of(n_head_kv)?),
+        KernelArg::F32(kq_scale * std::f32::consts::LOG2_E),
+        KernelArg::In(sinks_buffer),
+        KernelArg::U32(has_sinks),
+    ];
+    // SAFETY: attention_flash_d<d>(const float* q, const u16* kc, const u16* vc, const u32* range, float*
+    // out, u32 n, u32 n_head, u32 n_head_kv, float scale2, const float* sinks, u32 has_sinks), 128 threads, `kernel.shared` bytes of dynamic
+    // shared memory (allowed when the module was loaded), grid (ceil(n * group / 64), n_head_kv, d / DV): it reads
+    // n tokens of n_head heads of d floats of q and writes as many of out (inside, checked above), 2 * n
+    // u32 of range (the caller promises that `bounds` holds `ranges`), and cached tokens below the
+    // largest hi, kvw halves each, of kc and vc (inside, checked above), 16 bytes at a time from offsets
+    // that are multiples of 8 halves (d is a multiple of 16) of buffers the driver aligned.
+    unsafe {
+        kernel.function.launch_with_shared(
+            [u32_of((n * group).div_ceil(kernel.rows))?, u32_of(n_head_kv)?, u32_of(d / kernel.dv)?],
+            [u32_of(32 * kernel.warps)?, 1, 1],
+            kernel.shared,
+            &mut arguments,
+        )
+    }?;
+    Ok(())
+}
+
 /// Whether groups of 4 query heads take `attention_decode_group4_d<d>`: yes unless the environment sets
 /// TENSLIB_DECODE_GROUP4 to 0 (to compare with the generic kernel; the same arithmetic, so the same bits).
 fn decode_group_four() -> bool {
@@ -2333,9 +2425,10 @@ pub(crate) mod tests {
     #[test]
     fn the_compiled_kernels_are_those_of_the_source() {
         use sha2::{Digest, Sha256};
-        let pairs: [(&[u8], &str, &str); 3] = [
+        let pairs: [(&[u8], &str, &str); 4] = [
             (include_bytes!("graph/forward.cu"), FORWARD_PTX, "forward"),
             (include_bytes!("graph/flash.cu"), FLASH_PTX, "flash"),
+            (include_bytes!("graph/vision_fast.cu"), VISION_FAST_PTX, "vision_fast"),
             (include_bytes!("graph/delta.cu"), DELTA_PTX, "delta"),
         ];
         // The hash covers the source and then the headers in name order (tools/build_cuda_kernels.sh).
@@ -2912,6 +3005,99 @@ pub(crate) mod tests {
         let mut x_gpu = on_gpu(&gpu, &x);
         gpu.silu_inplace(&mut x_gpu, x.len()).unwrap();
         assert_same_bits("silu", &back(&gpu, &x_gpu, x.len()), &want);
+    }
+
+    /// nemochonk's kernels against the CPU functions: the bounded activation, the streams' read and write, the gates, and
+    /// the delta product over two calls (the state carried between them), with the state after each token kept too.
+    #[test]
+    fn nemochonk_kernels_give_the_bits_of_the_cpu() {
+        use crate::model::nemochonk::{DeltaSizes, delta_product, relu2_clamped};
+        let Some((gpu, _guard)) = gpu() else { return };
+        let vector = |v: &[f32]| gpu.upload_vector(v).unwrap().unwrap();
+        let x = floats(210, 1000, 40.0);
+        let mut want = x.clone();
+        relu2_clamped(&mut want, 16.0);
+        let mut x_gpu = on_gpu(&gpu, &x);
+        nemochonk::relu_sqr_clamped(&gpu, &mut x_gpu, x.len(), 16.0).unwrap();
+        assert_same_bits("bounded relu2", &back(&gpu, &x_gpu, x.len()), &want);
+        // Three streams of 300 values: read from value 40 on; written with a mix that is diagonal but for one weight.
+        let (hc, len, from) = (3usize, 300usize, 40usize);
+        let (streams, y, w) = (floats(211, hc * len, 3.0), floats(212, len, 3.0), floats(213, hc, 1.0));
+        let want: Vec<f32> =
+            (from..len).map(|i| (0..hc).fold(0.0f32, |acc, s| acc + streams[s * len + i] * w[s])).collect();
+        let (mut s_gpu, mut out) = (on_gpu(&gpu, &streams), on_gpu(&gpu, &vec![0.0f32; len - from]));
+        nemochonk::streams_read(&gpu, &s_gpu, &vector(&w), &mut out, len, from, len - from).unwrap();
+        assert_same_bits("streams read", &back(&gpu, &out, len - from), &want);
+        let m = [0.98f32, 0.0, 0.0, 0.0, 0.97, 0.1, 0.0, 0.0, 0.99, 0.3, 0.2, 0.7];
+        let want: Vec<f32> = (0..hc * len)
+            .map(|at| {
+                let (s, i) = (at / len, at % len);
+                let mixed = (0..hc)
+                    .filter(|r| m[s * hc + r] != 0.0)
+                    .fold(0.0f32, |acc, r| acc + streams[r * len + i] * m[s * hc + r]);
+                mixed + y[i] * m[hc * hc + s]
+            })
+            .collect();
+        nemochonk::streams_write(&gpu, &mut s_gpu, &on_gpu(&gpu, &y), &vector(&m), hc, len).unwrap();
+        assert_same_bits("streams write", &back(&gpu, &s_gpu, hc * len), &want);
+        // The gates and the delta product: calls of 1, 5 and 2 tokens.
+        let sizes = DeltaSizes { heads: 3, d: 128, v: 64, updates: 3 };
+        let (heads, width, size) = (3usize, 3 * (128 + 3 * (128 + 64)), 3 * 128 * 64);
+        let (dt, a) = (floats(214, heads, 1.0), floats(215, heads, 1.0).iter().map(|v| -v.abs()).collect::<Vec<_>>());
+        let mut state = floats(216, size, 0.1);
+        let mut state_gpu = on_gpu(&gpu, &state);
+        for (call, n) in [1usize, 5, 2].into_iter().enumerate() {
+            let seed = 220 + 10 * call as u64;
+            let (conv, alpha, beta) =
+                (floats(seed, n * width, 0.2), floats(seed + 1, n * heads, 2.0), floats(seed + 2, n * heads * 3, 2.0));
+            let (mut a_gpu, mut b_gpu) = (on_gpu(&gpu, &alpha), on_gpu(&gpu, &beta));
+            nemochonk::delta_product_gates(&gpu, &mut a_gpu, &mut b_gpu, &vector(&dt), &vector(&a), n, sizes).unwrap();
+            let g: Vec<f32> =
+                alpha.iter().enumerate().map(|(i, v)| math::softplus(v + dt[i % heads]) * a[i % heads]).collect();
+            let beta: Vec<f32> = beta.iter().map(|&v| math::sigmoid(v)).collect();
+            assert_same_bits("decays", &back(&gpu, &a_gpu, n * heads), &g);
+            assert_same_bits("betas", &back(&gpu, &b_gpu, n * heads * 3), &beta);
+            let part = |from: usize, to: usize| -> Vec<f32> {
+                conv.chunks_exact(width).flat_map(|r| r[from..to].iter().copied()).collect()
+            };
+            let (q, k, v) = (part(0, 384), part(384, 1536), part(1536, width));
+            let decay: Vec<f32> = g.iter().map(|&g| math::exp(g)).collect();
+            // A token at a time, for the state after each; the kernel takes them in one call.
+            let (mut want, mut states) = (Vec::new(), Vec::new());
+            for t in 0..n {
+                let row = |x: &[f32]| x[t * x.len() / n..(t + 1) * x.len() / n].to_vec();
+                let (q, k, v, decay, beta) = (row(&q), row(&k), row(&v), row(&decay), row(&beta));
+                want.extend(delta_product(&q, &k, &v, &decay, &beta, &mut state, 1, sizes));
+                states.extend_from_slice(&state);
+            }
+            let mut out = on_gpu(&gpu, &vec![0.0f32; n * heads * 64]);
+            let mut snaps = on_gpu(&gpu, &vec![0.0f32; (n + 1) * size]);
+            let conv_gpu = on_gpu(&gpu, &conv);
+            // Without the states kept too, on a copy of the state: the same output.
+            let (mut copy, mut plain) = (on_gpu(&gpu, &back(&gpu, &state_gpu, size)), on_gpu(&gpu, &want));
+            nemochonk::delta_product(&gpu, &conv_gpu, &a_gpu, &b_gpu, &mut copy, &mut plain, n, width, sizes, None, 0)
+                .unwrap();
+            let snap = Some((&mut snaps, 1));
+            nemochonk::delta_product(
+                &gpu,
+                &conv_gpu,
+                &a_gpu,
+                &b_gpu,
+                &mut state_gpu,
+                &mut out,
+                n,
+                width,
+                sizes,
+                snap,
+                0,
+            )
+            .unwrap();
+            assert_same_bits("delta product", &back(&gpu, &out, want.len()), &want);
+            assert_same_bits("delta product, no states kept", &back(&gpu, &plain, want.len()), &want);
+            assert_same_bits("its state", &back(&gpu, &state_gpu, size), &state);
+            assert_same_bits("its state, none kept", &back(&gpu, &copy, size), &state);
+            assert_same_bits("states after each token", &back(&gpu, &snaps, (n + 1) * size)[size..], &states);
+        }
     }
 
     /// nemotron_h_moe's kernels against the CPU functions: the convolution's bias and silu, relu2, and the Mamba-2

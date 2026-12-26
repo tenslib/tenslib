@@ -17,7 +17,7 @@ conversation.
 If you didn't choose a context length, and a shorter one would let the whole model fit, `Session::open` makes it shorter (never
 below 2048 tokens) and tells you in `Session::warnings`. If you did choose one, it keeps yours and tells you what would have fitted.
 
-With Qwen4 (qwen4exp), a couple of small steps still run on the processor. [models.md](models.md) says which.
+With Qwen4 (qwen4exp) and NemoChonk (nemochonk), a couple of small steps still run on the processor. [models.md](models.md) says which.
 
 ## When it doesn't fit
 
@@ -45,7 +45,7 @@ So tenslib does it the other way round. Every part goes through the first block,
 on, and each block's weights are only copied once. The results are the same as sending the same parts through in turn.
 
 It needs some free memory on the card for the copies. With an MoE model in fast mode, tenslib sets some aside when it loads, if that
-takes no more than a tenth of the room it would have used for experts. If there isn't enough, the parts get smaller, or it goes back
+takes no more than a quarter of the room it would have used for experts. If there isn't enough, the parts get smaller, or it goes back
 to the obvious way. Inkling-2 (inkling2_loop) and Nemotron (nemotron_h_moe) always use the obvious way for now. To compare the two,
 `TENSLIB_BY_BLOCK=0` in the environment turns this off.
 

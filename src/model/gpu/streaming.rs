@@ -3,48 +3,64 @@
 
 use super::*;
 
+/// The experts of one block: gate (where they have one), up and down, and their small tensors on the GPU.
+pub(super) type ExpertSet<'a> = (Option<&'a Linear>, &'a Linear, &'a Linear, Option<&'a GpuExperts>);
+
 impl Model {
+    /// The experts of every block that has them, in the order the pass uses them: a block's feed-forward's, or gemma4's
+    /// beside its dense branch; or those of a family whose blocks are its own (`Model::own_experts`).
+    pub(super) fn expert_sets<'a>(&'a self, g: Option<&'a GpuForward>) -> Vec<ExpertSet<'a>> {
+        let mut sets: Vec<ExpertSet<'a>> = Vec::new();
+        for (i, block) in self.blocks.iter().enumerate() {
+            let extra = g.and_then(|g| g.blocks[i].experts.as_ref());
+            if let Ffn::Experts { gate, up, down, .. } = &block.ffn {
+                sets.push((gate.as_ref(), up, down, extra));
+            }
+            if let Some(ex) = &block.experts {
+                sets.push((ex.gate.as_ref(), &ex.up, &ex.down, extra));
+            }
+        }
+        let extras = g.map(GpuForward::own_extras).unwrap_or_default();
+        let own = self.own_experts().into_iter().enumerate();
+        sets.extend(own.map(|(i, (up, down))| (None, up, down, extras.get(i).copied())));
+        sets
+    }
+
     /// The copies a prompt's forward call queues, in the order it uses them: a dense model's streamed matrices
     /// whole; a mixture's streamed experts in slices (`expert_slices`), a block's gate and up slices in turn,
     /// then its down slices (`Model::experts_on_gpu`).
     pub(super) fn streamed_sources(&self) -> Result<Vec<Source>> {
         let n_expert = self.config.n_expert;
         let mut sources = Vec::new();
-        let mut experts = std::collections::HashSet::new();
-        for (i, block) in self.blocks.iter().enumerate() {
-            // A block's experts: its feed-forward's, or gemma4's beside its dense branch.
-            let mut sets: Vec<(Option<&Linear>, &Linear, &Linear)> = Vec::new();
-            if let Ffn::Experts { gate, up, down, .. } = &block.ffn {
-                sets.push((gate.as_ref(), up, down));
+        let mut experts = false;
+        let sets = self.expert_sets(self.gpu_forward.as_deref());
+        for (gate, up, down, extra) in sets.into_iter().filter(|(_, up, ..)| up.w.streamed_to().is_some()) {
+            let tensors: Vec<&kernels::Matrix> = gate.into_iter().chain([up, down]).map(|l| &l.w).collect();
+            experts = true;
+            // Experts with a gate or up scale or a gate bias are computed where they are (`Model::experts_on_gpu`).
+            if up.scale.is_some() || gate.is_some_and(|g| g.scale.is_some() || g.bias.is_some()) {
+                continue;
             }
-            if let Some(ex) = &block.experts {
-                sets.push((ex.gate.as_ref(), &ex.up, &ex.down));
+            // The parts copied for the call: the tensors' slices, or with a store of the block's experts on
+            // the GPU the experts it does not hold now (planned here, read by the block's products).
+            let parts = match extra.and_then(|x| x.cache.as_ref()) {
+                Some(store) => {
+                    let per = block_slices(&tensors, n_expert).1;
+                    store.lock().unwrap_or_else(|e| e.into_inner()).plan_prompt(per)
+                }
+                None => slice_parts(&tensors, n_expert),
+            };
+            for (j, part) in parts.iter().enumerate() {
+                if let Some(g) = gate {
+                    sources.push(expert_part_source(&g.w, n_expert, j, part)?);
+                }
+                sources.push(expert_part_source(&up.w, n_expert, j, part)?);
             }
-            for (gate, up, down) in sets.into_iter().filter(|(_, up, _)| up.w.streamed_to().is_some()) {
-                let tensors: Vec<&kernels::Matrix> = gate.into_iter().chain([up, down]).map(|l| &l.w).collect();
-                // The parts copied for the call: the tensors' slices, or with a store of the block's experts on
-                // the GPU the experts it does not hold now (planned here, read by the block's products).
-                let store = self.gpu_forward.as_deref().and_then(|g| g.blocks[i].experts.as_ref()?.cache.as_ref());
-                let parts = match store {
-                    Some(store) => {
-                        let per = block_slices(&tensors, n_expert).1;
-                        store.lock().unwrap_or_else(|e| e.into_inner()).plan_prompt(per)
-                    }
-                    None => slice_parts(&tensors, n_expert),
-                };
-                for (j, part) in parts.iter().enumerate() {
-                    if let Some(g) = gate {
-                        sources.push(expert_part_source(&g.w, n_expert, j, part)?);
-                    }
-                    sources.push(expert_part_source(&up.w, n_expert, j, part)?);
-                }
-                for (j, part) in parts.iter().enumerate() {
-                    sources.push(expert_part_source(&down.w, n_expert, j, part)?);
-                }
-                experts.extend(gate.into_iter().chain([up, down]).map(|l| std::ptr::from_ref(&l.w) as usize));
+            for (j, part) in parts.iter().enumerate() {
+                sources.push(expert_part_source(&down.w, n_expert, j, part)?);
             }
         }
-        if !experts.is_empty() {
+        if experts {
             return Ok(sources);
         }
         Ok(self
@@ -56,6 +72,25 @@ impl Model {
                 Source { key, dtype, data: vec![data.clone()], row_bytes, cols }
             })
             .collect())
+    }
+
+    /// Starts the copies of a call of `n` tokens, where that many are worth copying for: what is returned ends them
+    /// however the call ends.
+    pub(super) fn begin_streaming<'a>(
+        &self,
+        g: &'a GpuForward,
+        n: usize,
+        by_block: Option<&ByBlock<'_>>,
+    ) -> Result<Option<StreamingCall<'a>>> {
+        let Some(s) = &g.streaming else { return Ok(None) };
+        if n >= REFINE_FROM_TOKENS && by_block.is_none() {
+            s.refine(self.precision)?;
+        }
+        if n < s.copy_from(self.precision) {
+            return Ok(None);
+        }
+        s.start(&g.gpu, self.streamed_sources()?)?;
+        Ok(Some(StreamingCall(s)))
     }
 
     /// The parts of a block's streamed experts that the call in progress copies in ([`Part`]): those planned when

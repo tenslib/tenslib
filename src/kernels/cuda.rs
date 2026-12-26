@@ -11,7 +11,7 @@
 //!
 //! Everything is used through this module's names.
 
-mod graph;
+pub(crate) mod graph;
 
 pub use tensmath_cuda::*;
 

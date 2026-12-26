@@ -198,6 +198,7 @@ mod gpu;
 #[cfg(feature = "cuda")]
 pub(crate) use gpu::by_block::ReadByBlock;
 mod hadamard;
+pub(crate) mod nemochonk;
 pub(crate) mod nemotron_h;
 // Reading a Hugging Face directory as llama.cpp's converter would describe it: used when a model is opened.
 #[doc(hidden)]
@@ -554,6 +555,8 @@ pub struct Model {
     glm5: Option<Box<glm5::Glm5Weights>>,
     /// nemotron_h_moe's blocks (`nemotron_h.rs`).
     nemotron: Option<Box<nemotron_h::NemotronWeights>>,
+    /// nemochonk's blocks (`nemochonk.rs`).
+    nemochonk: Option<Box<nemochonk::ChonkWeights>>,
     /// The norm weights and biases on the GPU, when the whole forward pass runs there
     /// ([`Model::enable_gpu_forward`]).
     #[cfg(gpu)]
@@ -863,8 +866,12 @@ impl Model {
         if let Some(k) = &self.config.inkling {
             return Some(k.slots());
         }
-        // The passes of their own (qwen4exp's streams, deepseek4, glm5-next, nemotron_h) keep none.
-        let own = self.hyper.is_some() || self.deepseek4.is_some() || self.glm5.is_some() || self.nemotron.is_some();
+        // The passes of their own (qwen4exp's streams, deepseek4, glm5-next, nemotron_h, nemochonk) keep none.
+        let own = self.hyper.is_some()
+            || self.deepseek4.is_some()
+            || self.glm5.is_some()
+            || self.nemotron.is_some()
+            || self.nemochonk.is_some();
         (!own).then_some(self.config.n_layer)
     }
 
@@ -874,8 +881,8 @@ impl Model {
         self.config.inkling.is_some()
     }
 
-    /// The GPU the whole forward pass runs on, if it does: a session on a Mac's GPU gives it to its picture tower too.
-    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    /// The GPU the whole forward pass runs on, if it does: a session gives it to its picture tower too.
+    #[cfg(gpu)]
     pub(crate) fn pass_gpu(&self) -> Option<std::sync::Arc<crate::kernels::gpu::Gpu>> {
         self.gpu_forward.as_ref().map(|g| g.gpu().clone())
     }
@@ -967,7 +974,9 @@ impl Model {
                 None => cache,
             };
             // qwen4exp: the indexers' keys and PLE's histories.
-            let cache = if self.config.hyper.is_some() { cache.with_hyper(self.config.n_layer) } else { cache };
+            // nemochonk: its indexers' keys.
+            let hyper = self.config.hyper.is_some() || self.config.nemochonk.is_some();
+            let cache = if hyper { cache.with_hyper(self.config.n_layer) } else { cache };
             // deepseek4: the compressor and compressed rows of each block.
             if self.config.deepseek4.is_some() {
                 cache.with_ds4(self.ds4_cache_layers())
@@ -1154,7 +1163,7 @@ impl Model {
     pub fn forward_embeddings(&self, values: &[f32], rope: &[[usize; 4]], cache: &mut KvCache) -> Result<Logits> {
         let unsupported = |detail: &str| Error::Unsupported { path: Default::default(), detail: detail.into() };
         let arch = self.config.arch;
-        if !self.config.multi_section_rope() && arch != Architecture::Gemma4 {
+        if !self.config.multi_section_rope() && !matches!(arch, Architecture::Gemma4 | Architecture::Nemochonk) {
             return Err(unsupported("this model's architecture cannot be given a picture's embeddings yet"));
         }
         if rope.is_empty() || values.len() != rope.len() * self.config.input_width() {
@@ -1205,6 +1214,28 @@ impl Model {
             0 | 1 => self.forward_rows(rows, cache, keep, hidden, extra_hidden),
             _ => kernels::pool::wide(|| self.forward_rows(rows, cache, keep, hidden, extra_hidden)),
         }
+    }
+
+    /// The token a picture's rows stand as where something is looked up by token: the padding token, id 0 (gemma4's
+    /// per-layer vectors), or for qwen4exp's n-grams its image token.
+    fn picture_token(&self) -> u32 {
+        self.config.hyper.as_ref().and_then(|h| h.ple.as_ref()).map_or(0, |ple| ple.image)
+    }
+
+    /// That `values` values are `n` rows of every stream of a qwen4exp model.
+    fn check_stream_rows(&self, values: usize, n: usize) -> Result<()> {
+        let width = self.hyper_streams() * self.config.n_embd;
+        if values == n * width {
+            return Ok(());
+        }
+        Err(Error::Unsupported {
+            path: Default::default(),
+            detail: format!(
+                "a qwen4exp model takes a picture's rows of {} values or rows of its {width} stream values, not {}",
+                self.config.n_embd,
+                values / n.max(1)
+            ),
+        })
     }
 
     /// [`Model::forward_inner`], on the threads its caller chose.
@@ -1268,6 +1299,9 @@ impl Model {
             Rows::Tokens(_) => cache.push_positions(&pos),
             Rows::Placed { rope, .. } => cache.push_placed(&pos, rope),
         }
+        if !reads_only && self.hyper.is_some() {
+            cache.push_places(&rope4);
+        }
         // The whole pass on the GPU, when the model and this cache are there.
         #[cfg(gpu)]
         if let Some(g) = &self.gpu_forward
@@ -1298,7 +1332,7 @@ impl Model {
         let (tokens, mut x, placed) = match rows {
             Rows::Tokens(tokens) => (tokens, kernels::rows(&self.token_embd, tokens)?, false),
             Rows::Placed { values, .. } => {
-                padding = vec![0u32; n];
+                padding = vec![self.picture_token(); n];
                 (&padding[..], values.to_vec(), true)
             }
         };
@@ -1336,16 +1370,13 @@ impl Model {
             kernels::rms_norm(&mut x, embd, c.eps, &vec![1.0; embd]);
         }
         // qwen4exp: the residual is several streams, with a mixer in place of every norm (`hyper.rs`).
-        // Placed rows are an MTP head's input, every stream of each token (no pictures yet).
+        // Placed rows are every stream of each token (an MTP head's input), or a picture's, which every stream begins as.
         if let Some(hw) = &self.hyper {
-            let width = self.hyper_streams() * embd;
-            if placed && x.len() != n * width {
-                return Err(Error::Unsupported {
-                    path: Default::default(),
-                    detail: format!("a qwen4exp model takes rows of its {width} stream values, not {}", x.len() / n),
-                });
+            let given = x.len() != n * embd;
+            if given {
+                self.check_stream_rows(x.len(), n)?;
             }
-            return self.forward_hyper(hw, &x, (tokens, placed), &pos, &rope4, cache, (keep, hidden, extra_hidden));
+            return self.forward_hyper(hw, &x, (tokens, given), &pos, &rope4, cache, (keep, hidden, extra_hidden));
         }
         // deepseek4: its own blocks and hyper-connections (`deepseek4.rs`).
         if let Some(w) = &self.deepseek4 {
@@ -1382,6 +1413,16 @@ impl Model {
                 });
             }
             return Ok((self.forward_nemotron(w, &x, n, start, cache, keep, hidden)?, Vec::new()));
+        }
+        // nemochonk: its own blocks and residual streams (`nemochonk.rs`).
+        if let Some(w) = &self.nemochonk {
+            if extra_hidden > 0 {
+                return Err(Error::Unsupported {
+                    path: Default::default(),
+                    detail: "a nemochonk model gives no drafter its hidden states".into(),
+                });
+            }
+            return Ok((self.forward_nemochonk(w, &x, n, start, cache, keep, hidden)?, Vec::new()));
         }
         // inkling2_loop: its own layers and loop (`inkling.rs`).
         if let Some(w) = &self.inkling {

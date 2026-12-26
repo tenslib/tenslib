@@ -27,7 +27,7 @@ is still the point.
 
 ```toml
 [dependencies]
-tenslib = { version = "0.5", features = ["cuda"] }   # or "metal" on a Mac with Apple silicon
+tenslib = { version = "0.6", features = ["cuda"] }   # or "metal" on a Mac with Apple silicon
 ```
 
 ```rust no_run
@@ -129,7 +129,7 @@ A few more things you might need:
 
 ## Pictures
 
-Some models can look at pictures: Qwen3.5, Qwen3-VL, Qwen2.5-VL and Gemma 4 so far. With a GGUF model that takes a second file,
+Some models can look at pictures: Qwen4-35B-A3B, NemoChonk Nano, Qwen3.5, Qwen3-VL, Qwen2.5-VL and Gemma 4 so far. With a GGUF model that takes a second file,
 the projector (often called `mmproj-*.gguf`). A Hugging Face folder already has that part in it.
 
 ```rust,no_run
@@ -170,8 +170,8 @@ let reply = session.generate(&request, &AtomicBool::new(false), |text| print!("{
 # }
 ```
 
-It reads PNG and JPEG. On the test pictures it gives the same answers as Hugging Face's transformers, token for token. The
-graphics card helps a lot here: a 1344 x 960 picture takes 1.9 seconds, against 25 on the processor.
+It reads PNG and JPEG. On the test pictures the exact mode gives the same answers as Hugging Face's transformers, token for token. The
+graphics card helps a lot here: a 1344 x 960 picture takes Qwen3.5-0.8B 0.3 seconds on my RTX 5060 Ti, against 25 on the processor.
 
 Pictures are resized the way the model's files say. A GGUF file and the original folder can disagree about that, and
 `SessionOptions::picture_sizes` lets you choose which to follow.

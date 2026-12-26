@@ -2642,81 +2642,267 @@ extern "C" __global__ void vision_by_head(const float* src, u64 stride, u32 off,
     }
 }
 
-// The scores of a tile of queries against all n keys: scores[(t * heads + h) * stride + key] =
-// dot(q_h[q_first + t], k_h[key]) / divisor, with q and k laid out by head ([heads, n, d]). Each dot is dot.rs's,
-// carried out by one thread as `attention_scores` does: 32 running sums with a fused multiply-add each, steps 2 to
-// 5, then the tail. The keys' rows are read 32 columns at a time through shared memory, a row of 32 floats by a
-// warp (a thread reading its own row straight from memory read 32 rows apart, and took 8 times as long as the
-// weighted sum below, which does as many multiply-adds). Launch with SCORE_TOKENS threads, grid
-// (ceil(n / SCORE_TOKENS), tile * heads); d at most MAX_HEAD.
-extern "C" __global__ void __launch_bounds__(SCORE_TOKENS)
-vision_scores(const float* q, const float* k, float* scores, u32 n, u32 heads, u32 d, u32 q_first, u64 stride,
-              float divisor) {
-    __shared__ float qs[MAX_HEAD];
-    __shared__ float ks[SCORE_TOKENS][33];
-    u32 y = blockIdx.y, t = y / heads, h = y % heads;
-    const float* qrow = q + ((u64)h * n + q_first + t) * d;
-    for (u32 i = threadIdx.x; i < d; i += SCORE_TOKENS) qs[i] = qrow[i];
-    u32 key = blockIdx.x * SCORE_TOKENS + threadIdx.x;
-    const float* kbase = k + (u64)h * n * d;
-    float acc[32];
-#pragma unroll
-    for (int l = 0; l < 32; l++) acc[l] = 0.0f;
-    u32 whole = d - d % 32;
-    for (u32 c = 0; c < whole; c += 32) {
-        __syncthreads();
-        for (u32 e = threadIdx.x; e < SCORE_TOKENS * 32; e += SCORE_TOKENS) {
-            u32 r = e / 32, col = e % 32, kk = blockIdx.x * SCORE_TOKENS + r;
-            ks[r][col] = kk < n ? kbase[(u64)kk * d + c + col] : 0.0f;
-        }
-        __syncthreads();
-#pragma unroll
-        for (int l = 0; l < 32; l++) acc[l] = fmaf(qs[c + l], ks[threadIdx.x][l], acc[l]);
+// The scores of a tile of queries against all n keys: scores[(t * heads + h) * stride + key] = dot(q_h[q_first + t], k_h[key]),
+// for GPUs without attention_scores_stream (before RTX 30). q and k are laid out by head ([heads, n, d]).
+// As `attention_scores_tiled` above: block (x, h, z) takes queries 16 x .. + 16 of the tile's `count` and keys 32 z .. + 32,
+// staged in shared memory, and thread i computes four dot products, queries i / 16 and i / 16 + 8 by keys i % 16 and
+// i % 16 + 16. Each is dot.rs's: 32 running sums with a fused multiply-add each, formed four lanes at a time over the whole head
+// twice, each four that step 2 adds together added as soon as they are complete; then steps 3 to 5, then the tail. Launch
+// with SCORE_TILE_THREADS threads, grid (ceil(count / 16), heads, ceil(n / 32)); d a multiple of 4, at most SCORE_TILE_D.
+extern "C" __global__ void __launch_bounds__(SCORE_TILE_THREADS)
+vision_scores(const float* q, const float* k, float* scores, u32 n, u32 heads, u32 d, u32 q_first, u32 count, u64 stride) {
+    __shared__ __align__(16) float qt[SCORE_TILE_Q][SCORE_TILE_ROW];
+    __shared__ __align__(16) float kt[SCORE_TILE_K][SCORE_TILE_ROW];
+    u32 t0 = blockIdx.x * SCORE_TILE_Q, h = blockIdx.y, k0 = blockIdx.z * SCORE_TILE_K, tid = threadIdx.x, pieces = d / 4;
+    const float *qbase = q + ((u64)h * n + q_first + t0) * d, *kbase = k + ((u64)h * n + k0) * d;
+    const float4 none = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (u32 i = tid; i < SCORE_TILE_Q * pieces; i += SCORE_TILE_THREADS) {
+        u32 row = i / pieces, at = 4 * (i % pieces);
+        *(float4*)&qt[row][at] = t0 + row < count ? *(const float4*)(qbase + (u64)row * d + at) : none;
+    }
+    for (u32 i = tid; i < SCORE_TILE_K * pieces; i += SCORE_TILE_THREADS) {
+        u32 row = i / pieces, at = 4 * (i % pieces);
+        *(float4*)&kt[row][at] = k0 + row < n ? *(const float4*)(kbase + (u64)row * d + at) : none;
     }
     __syncthreads();
-    if (key >= n) return;
-    float s8[8];
+    u32 qa = tid / 16, ka = tid % 16, whole = d - d % 32;
+    const float* qr[2] = {qt[qa], qt[qa + 8]};
+    const float* kr[2] = {kt[ka], kt[ka + 16]};
+    // s8[x][y][i]: step 2's sum i of the dot product of query x and key y.
+    float s8[2][2][8];
 #pragma unroll
-    for (int j = 0; j < 8; j++) s8[j] = (acc[j] + acc[8 + j]) + (acc[16 + j] + acc[24 + j]);
-    float s4[4];
+    for (u32 half = 0; half < 2; half++) {
+        // Running sums 4 half + 8 j + i, for j < 4 and i < 4.
+        float acc[2][2][4][4];
 #pragma unroll
-    for (int j = 0; j < 4; j++) s4[j] = s8[j] + s8[j + 4];
-    float s2a = s4[0] + s4[2], s2b = s4[1] + s4[3];
-    float s = s2a + s2b;
-    const float* krow = kbase + (u64)key * d;
-    for (u32 i = whole; i < d; i++) s = fmaf(qs[i], krow[i], s);
-    scores[(u64)y * stride + key] = s / divisor;
+        for (u32 x = 0; x < 2; x++)
+#pragma unroll
+            for (u32 y = 0; y < 2; y++)
+#pragma unroll
+                for (u32 j = 0; j < 4; j++)
+#pragma unroll
+                    for (u32 i = 0; i < 4; i++) acc[x][y][j][i] = 0.0f;
+        for (u32 c = 0; c < whole; c += 32) {
+#pragma unroll
+            for (u32 j = 0; j < 4; j++) {
+                u32 at = c + 8 * j + 4 * half;
+                float4 a0 = *(const float4*)&qr[0][at], a1 = *(const float4*)&qr[1][at];
+                float4 b0 = *(const float4*)&kr[0][at], b1 = *(const float4*)&kr[1][at];
+                float a[2][4] = {{a0.x, a0.y, a0.z, a0.w}, {a1.x, a1.y, a1.z, a1.w}};
+                float b[2][4] = {{b0.x, b0.y, b0.z, b0.w}, {b1.x, b1.y, b1.z, b1.w}};
+#pragma unroll
+                for (u32 x = 0; x < 2; x++)
+#pragma unroll
+                    for (u32 y = 0; y < 2; y++)
+#pragma unroll
+                        for (u32 i = 0; i < 4; i++) acc[x][y][j][i] = fmaf(a[x][i], b[y][i], acc[x][y][j][i]);
+            }
+        }
+#pragma unroll
+        for (u32 x = 0; x < 2; x++)
+#pragma unroll
+            for (u32 y = 0; y < 2; y++)
+#pragma unroll
+                for (u32 i = 0; i < 4; i++)
+                    s8[x][y][4 * half + i] = (acc[x][y][0][i] + acc[x][y][1][i]) + (acc[x][y][2][i] + acc[x][y][3][i]);
+    }
+#pragma unroll
+    for (u32 x = 0; x < 2; x++) {
+        u32 t = t0 + qa + 8 * x;
+        if (t >= count) continue;
+#pragma unroll
+        for (u32 y = 0; y < 2; y++) {
+            u32 key = k0 + ka + 16 * y;
+            if (key >= n) continue;
+            float s4[4];
+#pragma unroll
+            for (u32 i = 0; i < 4; i++) s4[i] = s8[x][y][i] + s8[x][y][i + 4];
+            float sum = (s4[0] + s4[2]) + (s4[1] + s4[3]);
+            for (u32 i = whole; i < d; i++) sum = fmaf(qr[x][i], kr[y][i], sum);
+            scores[((u64)t * heads + h) * stride + key] = sum;
+        }
+    }
 }
 
-// The weighted sum of the values of a tile of queries: out[(q * heads + h) * d + i] (q = q_first + t) is
-// weighted_sum of the (softmaxed) scores row (t, h) with the rows of v_h ([heads, n, d]), as dot.rs's
-// `weighted_sum`: 32 running sums from 0, sum k taking the keys k, k + 32, ... in order with a fused
-// multiply-add each, then steps 2 to 5 (no tail). A block is a (query, head), a thread a column.
-extern "C" __global__ void vision_weighted(const float* scores, const float* v, float* out, u32 n, u32 heads, u32 d,
-                                           u32 q_first, u64 stride) {
-    u32 y = blockIdx.x, t = y / heads, h = y % heads, i = threadIdx.x;
-    if (i >= d) return;
-    const float* s = scores + (u64)y * stride;
-    const float* vb = v + (u64)h * n * d + i;
-    float acc[32];
-#pragma unroll
-    for (int l = 0; l < 32; l++) acc[l] = 0.0f;
-    u32 whole = n - n % 32, key = 0;
-    for (; key < whole; key += 32) {
-#pragma unroll
-        for (int l = 0; l < 32; l++) acc[l] = fmaf(s[key + l], vb[(u64)(key + l) * d], acc[l]);
+// The attention's kernels share what they read between queries. (Until 2026-12-26 each query's scores and weighted sums read
+// every key and every value again: 3.3 of the 5.4 seconds of NemoChonk's tower on a picture of 3,120 patches.) The scores are
+// attention_scores_stream's (exact.cu) where the GPU has it, and those of `vision_scores` above where it has not.
+//
+// `vision_lanes` puts the stream's inputs in its lane order: the first `whole` values (a multiple of 32) of rows first .. first +
+// count of each head of src ([heads, n, d]) into dst ([heads, count, whole]). A thread a value.
+extern "C" __global__ void vision_lanes(const float* src, float* dst, u32 n, u32 first, u32 count, u32 heads, u32 d,
+                                        u32 whole) {
+    u64 e = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (u64)heads * count * whole) return;
+    u32 p = (u32)(e % whole);
+    u64 row = e / whole;
+    u32 h = (u32)(row / count), t = (u32)(row % count);
+    dst[e] = src[((u64)h * n + first + t) * d + lane_column(p, 8)];
+}
+
+// The last step of dot.rs's dot, for heads the stream took only the first `whole` values of: the values whole .. d of query and
+// key added to each of its scores in order, with a fused multiply-add each. Block (x, h, z) takes queries 16 x .. + 16 of the
+// tile's `count` and keys 64 z .. + 64, a thread four pairs. Launch with 256 threads, grid (ceil(count / 16), heads, ceil(n /
+// 64)); fewer than 32 values left.
+extern "C" __global__ void __launch_bounds__(256)
+vision_scores_tail(const float* q, const float* k, float* scores, u32 n, u32 heads, u32 d, u32 whole, u32 q_first, u32 count,
+                   u64 stride) {
+    __shared__ float qt[16][32], kt[64][32];
+    u32 t0 = blockIdx.x * 16, h = blockIdx.y, k0 = blockIdx.z * 64, tid = threadIdx.x, left = d - whole;
+    for (u32 i = tid; i < 16 * left; i += 256) {
+        u32 row = t0 + i / left;
+        qt[i / left][i % left] = row < count ? q[((u64)h * n + q_first + row) * d + whole + i % left] : 0.0f;
     }
-#pragma unroll
-    for (int l = 0; l < 32; l++) {
-        if (key + l < n) acc[l] = fmaf(s[key + l], vb[(u64)(key + l) * d], acc[l]);
+    for (u32 i = tid; i < 64 * left; i += 256) {
+        u32 row = k0 + i / left;
+        kt[i / left][i % left] = row < n ? k[((u64)h * n + row) * d + whole + i % left] : 0.0f;
     }
-    float s8[8];
+    __syncthreads();
+    u32 t = t0 + tid / 16;
+    if (t >= count) return;
+    float* row = scores + ((u64)t * heads + h) * stride + k0;
 #pragma unroll
-    for (int j = 0; j < 8; j++) s8[j] = (acc[j] + acc[8 + j]) + (acc[16 + j] + acc[24 + j]);
-    float s4[4];
+    for (u32 i = 0; i < 4; i++) {
+        u32 key = tid % 16 + 16 * i;
+        if (k0 + key >= n) break;
+        float sum = row[key];
+        for (u32 c = 0; c < left; c++) sum = fmaf(qt[tid / 16][c], kt[key][c], sum);
+        row[key] = sum;
+    }
+}
+
+// The softmax of `rows` rows of n scores, `stride` apart, each score first divided by `divisor`: kernels::softmax up to
+// its division. In place, exp(s / divisor - max) of each, and the row's sum into totals: `vision_values` divides by it as it
+// reads. The largest of the quotients is the quotient of the largest, as division by a positive number keeps the order.
+// A warp a row, lane k taking the scores k, k + 32, ... in order, as the sum's definition has them; VISION_AHEAD of them read
+// before the first is used. Grid ceil(rows / 4), 128 threads.
+#define VISION_AHEAD 8
+extern "C" __global__ void __launch_bounds__(128)
+vision_softmax(float* scores, float* totals, u32 rows, u32 n, u64 stride, float divisor) {
+    u32 lane = threadIdx.x % 32, x = blockIdx.x * 4 + threadIdx.x / 32;
+    if (x >= rows) return;
+    float* s = scores + (u64)x * stride;
+    float mx = __int_as_float(0xFF800000);  // the fold's start
+#pragma unroll 8
+    for (u32 m = lane; m < n; m += 32) mx = fmaxf(mx, s[m]);
+    for (u32 o = 16; o > 0; o /= 2) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    mx = mx / divisor;
+    u32 whole = n - n % 32;
+    float acc = 0.0f, last = 0.0f;
+    for (u32 m0 = lane; m0 < n; m0 += 32 * VISION_AHEAD) {
+        float v[VISION_AHEAD];
 #pragma unroll
-    for (int j = 0; j < 4; j++) s4[j] = s8[j] + s8[j + 4];
-    out[((u64)(q_first + t) * heads + h) * d + i] = (s4[0] + s4[2]) + (s4[1] + s4[3]);
+        for (u32 i = 0; i < VISION_AHEAD; i++) v[i] = m0 + 32 * i < n ? s[m0 + 32 * i] : 0.0f;
+#pragma unroll
+        for (u32 i = 0; i < VISION_AHEAD; i++) {
+            u32 m = m0 + 32 * i;
+            if (m >= n) break;
+            float e = def_exp(v[i] / divisor - mx);
+            s[m] = e;
+            if (m < whole) {
+                acc = acc + e;
+            } else {
+                last = e;
+            }
+        }
+    }
+    acc = reduce_lanes(acc);
+    // The tail in order: lane 0 takes each of the others' last value in turn.
+    float sum = acc;
+    for (u32 k = 0; k < n - whole; k++) sum = sum + __shfl_sync(0xffffffffu, last, k);
+    if (lane == 0) totals[x] = sum;
+}
+
+// The weighted sum of the values, dot.rs's `weighted_sum` (32 running sums from 0, sum k taking the keys k, k + 32, ... in order
+// with a fused multiply-add each, then steps 2 to 5; no tail). A block takes 16 queries of head blockIdx.y by 64 values (blockIdx.z), and stages 64 keys at
+// a time for all of them in shared memory, two stages deep, the next read into registers while one is summed (as
+// attention_values_block_* above, for a run that every query sees and values in 32 bits). Warp w sums queries 8 (w / 8)
+// .. + 8 by values 8 (w % 8) .. + 8; lane k takes the keys k, k + 32, ..., the definition's sum k. The scores are
+// vision_softmax's, divided by their row's total as they are read. Launch with 512 threads, grid (ceil(count / 16), heads,
+// ceil(d / 64)) for the queries q_first .. + count; d a multiple of 8. (Heads of 72 and 80 whole to a block gained under 2%.)
+extern "C" __global__ void __launch_bounds__(512)
+vision_values(const float* scores, const float* totals, const float* v, float* out, u32 n, u32 heads, u32 d, u32 q_first,
+              u32 count, u64 stride) {
+    constexpr u32 T = 512, UNITS = 16, VALUES = 64, KEYS = 64, PROW = UNITS + 4, VROW = VALUES + 4;
+    constexpr u32 PP = UNITS * KEYS / T, PV = KEYS * (VALUES / 4) / T;
+    __shared__ __align__(16) float ps[2][KEYS][PROW];
+    __shared__ __align__(16) float vs[2][KEYS][VROW];
+    __shared__ float whole_of[UNITS];
+    u32 tid = threadIdx.x, lane = tid % 32, warp = tid / 32, h = blockIdx.y, ub = blockIdx.x * UNITS, cb = blockIdx.z * VALUES;
+    if (tid < UNITS) whole_of[tid] = ub + tid < count ? totals[(ub + tid) * heads + h] : 1.0f;
+    __syncthreads();
+    u32 us = 8 * (warp / 8), vsub = 8 * (warp % 8);
+    const float* vbase = v + (u64)h * n * d + cb;
+    float pr[PP];
+    float4 vr[PV];
+    auto fetch = [&](u32 first) {
+#pragma unroll
+        for (u32 i = 0; i < PP; i++) {
+            u32 f = tid + T * i, u = f / KEYS, key = first + f % KEYS;
+            pr[i] = ub + u < count && key < n ? scores[((u64)(ub + u) * heads + h) * stride + key] : 0.0f;
+        }
+#pragma unroll
+        for (u32 i = 0; i < PV; i++) {
+            u32 q = tid + T * i, key = first + q / (VALUES / 4), at = 4 * (q % (VALUES / 4));
+            vr[i] = key < n && cb + at < d ? *(const float4*)(vbase + (u64)key * d + at) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    };
+    auto store = [&](u32 b) {
+#pragma unroll
+        for (u32 i = 0; i < PP; i++) {
+            u32 f = tid + T * i;
+            ps[b][f % KEYS][f / KEYS] = pr[i] / whole_of[f / KEYS];
+        }
+#pragma unroll
+        for (u32 i = 0; i < PV; i++) {
+            u32 q = tid + T * i;
+            *(float4*)&vs[b][q / (VALUES / 4)][4 * (q % (VALUES / 4))] = vr[i];
+        }
+    };
+    float acc[8][8];
+#pragma unroll
+    for (u32 u = 0; u < 8; u++) {
+#pragma unroll
+        for (u32 e = 0; e < 8; e++) acc[u][e] = 0.0f;
+    }
+    u32 b = 0;
+    fetch(0);
+    store(0);
+    __syncthreads();
+    for (u32 first = 0; first < n; first += KEYS) {
+        bool more = first + KEYS < n;
+        if (more) fetch(first + KEYS);
+#pragma unroll
+        for (u32 r = 0; r < KEYS / 32; r++) {
+            u32 k = lane + 32 * r;
+            // A key past the last adds nothing, not even a zero, which could turn a sum of -0 into +0.
+            if (first + k < n) {
+                float4 va = *(const float4*)&vs[b][k][vsub], vc = *(const float4*)&vs[b][k][vsub + 4];
+                float4 pa = *(const float4*)&ps[b][k][us], pc = *(const float4*)&ps[b][k][us + 4];
+                float v8[8] = {va.x, va.y, va.z, va.w, vc.x, vc.y, vc.z, vc.w};
+                float p8[8] = {pa.x, pa.y, pa.z, pa.w, pc.x, pc.y, pc.z, pc.w};
+#pragma unroll
+                for (u32 u = 0; u < 8; u++) {
+#pragma unroll
+                    for (u32 e = 0; e < 8; e++) acc[u][e] = fmaf(p8[u], v8[e], acc[u][e]);
+                }
+            }
+        }
+        // The other stage's readers were done at the barrier before this pass, so it is free to write.
+        if (more) store(b ^ 1u);
+        __syncthreads();
+        b ^= 1u;
+    }
+    // Steps 2 to 5, as attention_values_block_* ends.
+    float* a64 = acc[0];
+    halve_lanes<64>(a64, 8, lane);
+    halve_lanes<32>(a64, 16, lane);
+    halve_lanes<16>(a64, 4, lane);
+    halve_lanes<8>(a64, 2, lane);
+    halve_lanes<4>(a64, 1, lane);
+    u32 u = ub + us + (((lane >> 3) & 1u) << 2 | ((lane >> 4) & 1u) << 1 | ((lane >> 2) & 1u));
+    u32 at = cb + vsub + (((lane >> 1) & 1u) << 2 | (lane & 1u) << 1);
+    if (u < count && at < d) *(float2*)&out[((u64)(q_first + u) * heads + h) * d + at] = make_float2(a64[0], a64[1]);
 }
 
 // ---- inkling2_loop (src/model/inkling.rs) ----------------------------------------------------------------
@@ -2886,4 +3072,135 @@ extern "C" __global__ void ink_scores(const float* q, const u16* kc, const float
     float sk = sink[unit];
     float bias = e < extent ? thread_dot(r + (u64)unit * n_rel, rel_bias + (u64)e * n_rel, n_rel) - sk : 0.0f - sk;
     scores[(u64)unit * stride + m] = s / root + bias;
+}
+
+// ---- nemochonk (model/nemochonk.rs) ---------------------------------------------------------------------------
+
+// nemochonk::relu2_clamped: x = max(tanh(x / limit) limit, 0)^2, in place (`inv` is 1 / limit).
+extern "C" __global__ void relu_sqr_clamped(float* x, float limit, float inv, u64 count) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        float r = fmaxf(def_tanh(x[i] * inv) * limit, 0.0f);
+        x[i] = r * r;
+    }
+}
+
+// Model::chonk_read before its norm: out[i] = the sum in stream order, from 0, of streams[s][from + i] w[s], for `hc`
+// streams `stride` values apart.
+extern "C" __global__ void streams_read(const float* streams, const float* w, float* out, u32 hc, u64 stride, u64 from,
+                                        u64 count) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        float acc = 0.0f;
+        for (u32 s = 0; s < hc; s++) acc = acc + streams[(u64)s * stride + from + i] * w[s];
+        out[i] = acc;
+    }
+}
+
+// Model::chonk_write, in place: stream s becomes the sum over the streams r of streams[r] m[s hc + r], from 0 and leaving
+// out the weights that are 0, plus y m[hc hc + s]. At most 4 streams, `stride` values apart, of `count` values.
+#define STREAMS_MAX 4
+extern "C" __global__ void streams_write(float* streams, const float* y, const float* m, u32 hc, u64 stride, u64 count) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        float x[STREAMS_MAX];
+        for (u32 s = 0; s < hc; s++) x[s] = streams[(u64)s * stride + i];
+        for (u32 s = 0; s < hc; s++) {
+            float acc = 0.0f;
+            for (u32 r = 0; r < hc; r++) {
+                float w = m[s * hc + r];
+                if (w != 0.0f) acc = acc + x[r] * w;
+            }
+            streams[(u64)s * stride + i] = acc + y[i] * m[hc * hc + s];
+        }
+    }
+}
+
+// Model::chonk_delta's gates, in place: alpha = softplus(alpha + dt[h]) a[h], the log decay, for `count_a` values of
+// `heads` a token; beta = sigmoid(beta) for `count_b`.
+extern "C" __global__ void delta_product_gates(float* alpha, float* beta, const float* dt, const float* a, u32 heads,
+                                               u64 count_a, u64 count_b) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count_a) {
+        u32 h = (u32)(i % heads);
+        alpha[i] = def_softplus(alpha[i] + dt[h]) * a[h];
+    }
+    if (i < count_b) beta[i] = def_sigmoid(beta[i]);
+}
+
+// nemochonk::delta_product for three updates a token, keys of 128 values and values of 64: one block a head, one thread
+// a column of its state (state[h][i][j], i the key's index), which stays in registers for all n tokens as in
+// `delta_128`. A row of `conv` (`width` values) is Q (heads x 128), then the three updates' K, then their V (heads x 64);
+// `g` the log decay of each token and head, applied before the first update; `beta` a token's first update of every
+// head, then the second's, then the third's. One pass over a column takes an update and, unless it is the last, the next
+// one's read sum (with its token's decay where it is a first update); a token's third update takes its output sum too.
+// The operations on each value and their order are the CPU's. With `snap` 1, the states after token t to snaps + t heads
+// 128 64.
+#define PRODUCT_D 128
+#define PRODUCT_V 64
+#define PRODUCT_U 3
+extern "C" __global__ void __launch_bounds__(PRODUCT_V)
+    delta_product(const float* conv, const float* g, const float* beta, float* state, float* out, u32 n, u32 heads,
+                  u32 width, float root, float* snaps, u32 snap) {
+    __shared__ float ks[2][PRODUCT_D], qs[PRODUCT_D];
+    u32 h = blockIdx.x, j = threadIdx.x, steps = n * PRODUCT_U;
+    float* st = state + (u64)h * PRODUCT_D * PRODUCT_V;
+    float col[PRODUCT_D];
+#pragma unroll
+    for (u32 i = 0; i < PRODUCT_D; i++) col[i] = st[(u64)i * PRODUCT_V + j];
+    // The key of step `s` (token s / 3, update s % 3) into buffer b.
+    auto stage = [&](u32 s, u32 b) {
+        const float* key = conv + (u64)(s / PRODUCT_U) * width + (u64)heads * PRODUCT_D * (1 + s % PRODUCT_U) +
+                           (u64)h * PRODUCT_D;
+        ks[b][j] = key[j];
+        ks[b][j + PRODUCT_V] = key[j + PRODUCT_V];
+    };
+    stage(0, 0);
+    __syncthreads();
+    float decay = def_exp(g[h]), read = 0.0f;
+#pragma unroll
+    for (u32 i = 0; i < PRODUCT_D; i++) {
+        col[i] = col[i] * decay;
+        read = read + ks[0][i] * col[i];
+    }
+    for (u32 s = 0; s < steps; s++) {
+        u32 t = s / PRODUCT_U, u = s % PRODUCT_U, b = s & 1u;
+        const float* row = conv + (u64)t * width;
+        float vj = row[(u64)heads * (PRODUCT_D * (1 + PRODUCT_U) + PRODUCT_V * u) + (u64)h * PRODUCT_V + j];
+        float delta = (vj - read) * beta[((u64)t * PRODUCT_U + u) * heads + h];
+        bool more = s + 1 < steps, last = u == PRODUCT_U - 1;
+        if (more) stage(s + 1, b ^ 1u);
+        if (last) {
+            qs[j] = row[(u64)h * PRODUCT_D + j];
+            qs[j + PRODUCT_V] = row[(u64)h * PRODUCT_D + j + PRODUCT_V];
+        }
+        __syncthreads();
+        float next_read = 0.0f;
+        if (!last) {
+#pragma unroll
+            for (u32 i = 0; i < PRODUCT_D; i++) {
+                col[i] = col[i] + ks[b][i] * delta;
+                next_read = next_read + ks[b ^ 1u][i] * col[i];
+            }
+        } else {
+            float acc = 0.0f;
+            float* sn = snaps + ((u64)t * heads + h) * PRODUCT_D * PRODUCT_V + j;
+            float next_decay = more ? def_exp(g[(u64)(t + 1) * heads + h]) : 1.0f;
+#pragma unroll
+            for (u32 i = 0; i < PRODUCT_D; i++) {
+                col[i] = col[i] + ks[b][i] * delta;
+                if (snap) sn[(u64)i * PRODUCT_V] = col[i];
+                acc = acc + qs[i] * col[i];
+                if (more) {
+                    col[i] = col[i] * next_decay;
+                    next_read = next_read + ks[b ^ 1u][i] * col[i];
+                }
+            }
+            out[((u64)t * heads + h) * PRODUCT_V + j] = acc / root;
+        }
+        read = next_read;
+        __syncthreads();
+    }
+#pragma unroll
+    for (u32 i = 0; i < PRODUCT_D; i++) st[(u64)i * PRODUCT_V + j] = col[i];
 }

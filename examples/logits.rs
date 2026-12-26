@@ -127,6 +127,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         model.set_cache_types(CacheType::from_name(k)?, CacheType::from_name(v)?);
     }
     let mut cache = model.new_cache(n_ctx)?;
+    // CHECK_PICTURE=b:r:c runs the first b ids, then a made-up picture of r rows and c columns on a grid of multi-section
+    // positions, then the other ids, each in a call: for comparing a picture's pass with another program's.
+    // CHECK_PICTURE=b:n gives n rows ordinary positions, one after the other. CHECK_SPLIT=k cuts the picture itself into
+    // calls of k rows.
+    if let Ok(picture) = std::env::var("CHECK_PICTURE") {
+        let sizes: Vec<usize> = picture.split(':').map(str::parse).collect::<Result<_, _>>()?;
+        let (before, rows, cols, line) = match sizes[..] {
+            [before, rows, cols] => (before, rows, cols, false),
+            [before, count] => (before, 1, count, true),
+            _ => return Err("CHECK_PICTURE=b:r:c or b:n".into()),
+        };
+        model.forward(&tokens[..before], &mut cache)?;
+        let (width, start) = (model.config().n_embd, cache.rope_next());
+        let mut state = 1u64;
+        let values: Vec<f32> = (0..rows * cols * width)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 40) as f32 / 16_777_216.0 - 0.5) * 0.1
+            })
+            .collect();
+        let place = |i: usize| match line {
+            true => [start + i, start + i, start + i, 0],
+            false => [start, start + i / cols, start + i % cols, 0],
+        };
+        let rope: Vec<[usize; 4]> = (0..rows * cols).map(place).collect();
+        let size = std::env::var("CHECK_SPLIT").ok().map(|k| k.parse()).transpose()?.unwrap_or(rope.len());
+        for (values, rope) in values.chunks(size * width).zip(rope.chunks(size)) {
+            model.forward_embeddings(values, rope, &mut cache)?;
+        }
+        let logits = model.forward(&tokens[before..], &mut cache)?;
+        let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::io::stdout().write_all(&bytes)?;
+        return Ok(());
+    }
     // CHECK_FEATURES=5,23,41,48 writes, in place of logits, the features a drafter reads of every id: the stream entering
     // those layer visits (the visit count itself: the final norm's output), from one call, or with CHECK_SPLIT=k from
     // two. The CPU's and the GPU's must be the same bytes in the exact mode.

@@ -15,6 +15,8 @@ mod kv;
 #[allow(unsafe_code)]
 mod moe;
 #[allow(unsafe_code)]
+pub(crate) mod nemochonk;
+#[allow(unsafe_code)]
 mod recurrent;
 mod steps;
 #[allow(unsafe_code)]

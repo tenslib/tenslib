@@ -19,6 +19,9 @@ pub(super) enum ExpertAct {
     // UPSTREAM llama.cpp a9d9b7e28652 src/models/nemotron-h.cpp llama_model_nemotron_h::graph::build_ffn_layer
     // (LLM_FFN_RELU_SQR)
     Relu2,
+    /// nemochonk's: the same of `L tanh(up / L)`, for its limit L.
+    // UPSTREAM llama.cpp b3c4781 src/llama-graph.cpp build_relu_clamp
+    Relu2Clamped(f32),
 }
 
 /// deepseek4's clamped SwiGLU: `g` and `u` clamped when `limit` is above 1e-6, then SwiGLU, written into `g`.
@@ -187,6 +190,9 @@ impl Model {
         let mut weights = Vec::with_capacity(n * k);
         for t in 0..n {
             let p = &mut probs[t * c.n_expert..(t + 1) * c.n_expert];
+            // nemochonk with router_bias_space "logit": chosen by the logits plus the bias.
+            // UPSTREAM llama.cpp b3c4781 src/llama-graph.cpp llm_graph_context::build_moe_ffn (router_bias_on_logits)
+            let logits = c.nemochonk.as_ref().is_some_and(|ck| ck.bias_on_logits).then(|| p.to_vec());
             // The scores: a softmax of the router's logits, or (lfm2moe with expert_gating_func 2, and others) a
             // sigmoid of each.
             // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-graph.cpp llm_graph_context::build_moe_ffn
@@ -199,7 +205,7 @@ impl Model {
             // With a selection bias (exp_probs_b), the experts are chosen by score plus bias, but weighted by the
             // score alone.
             let chosen_by: Vec<f32> = match selection_bias {
-                Some(bias) => p.iter().zip(bias).map(|(s, b)| s + b).collect(),
+                Some(bias) => logits.as_deref().unwrap_or(p).iter().zip(bias).map(|(s, b)| s + b).collect(),
                 None => p.to_vec(),
             };
             // On equal scores the lower expert index wins (llama.cpp leaves ties undefined: its CPU sort is not
@@ -289,7 +295,7 @@ impl Model {
         routed: Option<(Vec<usize>, Vec<f32>)>,
     ) -> Result<Vec<f32>> {
         let c = &self.config;
-        let embd = c.n_embd;
+        let embd = c.expert_embd();
         let k = c.n_expert_used;
         // First the routing of every token: its chosen experts in order, and their weights.
         let (chosen, weights) = match routed {
@@ -338,7 +344,7 @@ impl Model {
     ) -> Result<Vec<f32>> {
         let c = &self.config;
         let gelu = act == ExpertAct::Gelu;
-        let (embd, ff) = (c.n_embd, c.n_ff_exp);
+        let (embd, ff) = (c.expert_embd(), c.n_ff_exp);
         let k = c.n_expert_used;
         // Then each expert once, for all the tokens that chose it: a product of m rows gives each row
         // the bits of a product of that row alone (`kernels::linear_rows`), so this is the per-token
@@ -458,12 +464,12 @@ impl Model {
                         }
                         g
                     }
-                    None if act == ExpertAct::Relu2 => {
-                        nemotron_h::relu2(&mut v);
-                        v
-                    }
                     None => {
-                        kernels::silu(&mut v);
+                        match act {
+                            ExpertAct::Relu2 => nemotron_h::relu2(&mut v),
+                            ExpertAct::Relu2Clamped(limit) => nemochonk::relu2_clamped(&mut v, limit),
+                            _ => kernels::silu(&mut v),
+                        }
                         v
                     }
                 }

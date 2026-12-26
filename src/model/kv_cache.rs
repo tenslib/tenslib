@@ -263,6 +263,7 @@ mod tests {
         let mut state = HyperState {
             indexer_keys: vec![Vec::new()],
             indexer_pooled: vec![Vec::new()],
+            places: vec![[0; 4], [1, 1, 1, 0], [2, 2, 2, 0]],
             tokens: vec![7, 8, 9, 10],
             // Two rows read, two spare: the rows after tokens 1 to 4, one value each.
             history: rows(&[1.0, 2.0, 3.0, 4.0]),
@@ -308,6 +309,9 @@ pub(crate) struct HyperState {
     /// Per layer: the pooled key of every complete block of `indexer_keys`, `indexer_d` values each, made once (a
     /// block's keys do not change); `Model::qsa_keep` drops those of blocks past what the keys hold.
     pub(crate) indexer_pooled: Vec<Vec<f32>>,
+    /// qwen4exp: the rotary position (t, h, w, e) of each cached token, for the pooled keys, which stand where their
+    /// block's first token does ([`KvCache::push_places`]).
+    pub(crate) places: Vec<[usize; 4]>,
     /// The tokens of the sequence, for PLE's n-gram hash (empty for a model without PLE).
     pub(crate) tokens: Vec<u32>,
     /// PLE's convolution input of the last tokens, `history_width` values each: the `history_rows` the next call reads
@@ -366,6 +370,7 @@ impl HyperState {
             keys.truncate(to * per);
         }
         self.tokens.truncate(to);
+        self.places.truncate(to);
         true
     }
 }
@@ -965,6 +970,7 @@ impl KvCache {
     }
 
     /// The position of every cached token, in order.
+    #[cfg(gpu)]
     pub(crate) fn positions(&self) -> &[usize] {
         &self.positions
     }
@@ -1450,6 +1456,13 @@ impl KvCache {
             self.rope_after.push(after);
         }
         self.positions.extend_from_slice(positions);
+    }
+
+    /// Notes the rotary positions of the rows just pushed, for a model whose indexer needs them (qwen4exp).
+    pub(crate) fn push_places(&mut self, rope: &[[usize; 4]]) {
+        if let Some(state) = &mut self.hyper {
+            state.places.extend_from_slice(rope);
+        }
     }
 
     /// The rotary position the next text token gets: the number of cached tokens, unless a picture's

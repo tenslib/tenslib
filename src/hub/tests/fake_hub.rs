@@ -199,7 +199,9 @@ fn serve(mut stream: TcpStream, server: &'static str, state: &Mutex<State>, cdn:
     // network with its identity in X-Linked-Etag, a file kept in git redirected (relative 307, a small body of its
     // own) to the resolve cache, which answers with the file and its git blob id as ETag.
     let refused = |st: &State, repo: &str| {
-        st.repos.get(repo).is_some_and(|r| r.gated) && auth.as_deref() != Some("Bearer secret")
+        // An expired token is refused everywhere, as the real Hub does.
+        auth.as_deref() == Some("Bearer expired")
+            || st.repos.get(repo).is_some_and(|r| r.gated) && auth.as_deref() != Some("Bearer secret")
     };
     let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
     if let Some(rest) = route.strip_prefix("/api/models/") {

@@ -147,6 +147,9 @@ impl Model {
         let next = cache.rope_next();
         let rope4: Vec<[usize; 4]> = (next..next + n).map(|p| [p, p, p, 0]).collect();
         cache.push_positions(&(start..start + n).collect::<Vec<_>>());
+        if self.hyper.is_some() {
+            cache.push_places(&rope4);
+        }
         let checkpoint_at = checkpoint_at.filter(|&at| at > start && at < start + n);
         let Some(moves) = cache.window_moves(start, &parts, checkpoint_at) else {
             cache.truncate(start);
@@ -280,12 +283,20 @@ impl Model {
 
     /// What the parts' x may take together, the sizes to try in turn ([`STATE_BYTES`]).
     fn state_bytes(&self) -> &'static [usize] {
-        if self.residual_width() > self.config.n_embd { &[2 * STATE_BYTES, STATE_BYTES] } else { &[STATE_BYTES] }
+        if self.config.nemochonk.is_some() {
+            // Three streams of 3,072 values: 2,048 tokens take 72 MiB, and 4,096, the prompt placement leaves room for, 144.
+            &[9 * STATE_BYTES / 4, 9 * STATE_BYTES / 8]
+        } else if self.residual_width() > self.config.n_embd {
+            &[2 * STATE_BYTES, STATE_BYTES]
+        } else {
+            &[STATE_BYTES]
+        }
     }
 
-    /// The values of a token's x between blocks: qwen4exp's residual is several streams.
+    /// The values of a token's x between blocks: qwen4exp's and nemochonk's residual is several streams.
     fn residual_width(&self) -> usize {
-        self.config.n_embd * self.config.hyper.as_ref().map_or(1, |h| h.streams)
+        let c = &self.config;
+        c.n_embd * c.hyper.as_ref().map(|h| h.streams).or(c.nemochonk.as_ref().map(|ck| ck.streams)).unwrap_or(1)
     }
 
     /// Whether this model's pass can be run block by block: the pass of `Model::forward_gpu` itself (some families have
@@ -302,26 +313,29 @@ impl Model {
     /// The most GPU memory that a prompt's copies for one block take: its streamed matrices, less the experts a store
     /// on the GPU holds; 0 for experts whose biases or scales keep them on the CPU (`Model::experts_on_gpu`).
     fn most_copied_of_a_block(&self, g: &GpuForward) -> u64 {
-        let of = |(block, gb): (&crate::model::Block, &GpuBlock)| -> u64 {
-            let streamed: u64 = Self::block_matrices(block)
-                .iter()
-                .filter(|m| m.streamed_to().is_some())
-                .map(|m| m.byte_len() as u64)
-                .sum();
-            match &gb.experts {
-                None => streamed,
-                Some(x) if x.gate_scales.is_some() || x.up_scales.is_some() || x.gate_bias.is_some() => 0,
-                Some(x) => {
-                    let held = x.cache.as_ref().map_or(0, |store| {
-                        store.lock().unwrap_or_else(|e| e.into_inner()).banks().3.min(self.config.n_expert)
-                    });
-                    let n_expert = self.config.n_expert.max(1);
-                    streamed / n_expert as u64 * (n_expert - held) as u64
-                }
+        let streamed = |matrices: &[&kernels::Matrix]| -> u64 {
+            matrices.iter().filter(|m| m.streamed_to().is_some()).map(|m| m.byte_len() as u64).sum()
+        };
+        let copied = |streamed: u64, experts: Option<&GpuExperts>| match experts {
+            None => streamed,
+            Some(x) if x.gate_scales.is_some() || x.up_scales.is_some() || x.gate_bias.is_some() => 0,
+            Some(x) => {
+                let held = x.cache.as_ref().map_or(0, |store| {
+                    store.lock().unwrap_or_else(|e| e.into_inner()).banks().3.min(self.config.n_expert)
+                });
+                let n_expert = self.config.n_expert.max(1);
+                streamed / n_expert as u64 * (n_expert - held) as u64
             }
         };
+        let most = if self.nemochonk.is_some() {
+            let sets = self.expert_sets(Some(g));
+            sets.iter().map(|(_, up, down, extra)| copied(streamed(&[&up.w, &down.w]), *extra)).max()
+        } else {
+            let blocks = self.blocks.iter().zip(&g.blocks);
+            blocks.map(|(b, gb)| copied(streamed(&Self::block_matrices(b)), gb.experts.as_ref())).max()
+        };
         // The pool of copies rounds each up to its size class, by a quarter at most.
-        self.blocks.iter().zip(&g.blocks).map(of).max().unwrap_or(0) / 4 * 5
+        most.unwrap_or(0) / 4 * 5
     }
 
     /// The working memory the attention of a block takes to read a quantised cache of `tokens` tokens as F16.

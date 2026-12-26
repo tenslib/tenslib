@@ -73,6 +73,15 @@ pub enum Progress<'a> {
         /// The file, in its repository.
         file: &'a str,
     },
+    /// The file has arrived, and is being read through to see that it did so undamaged.
+    Checking {
+        /// The file, in its repository.
+        file: &'a str,
+        /// The bytes checked so far.
+        done: u64,
+        /// The file's size.
+        total: u64,
+    },
     /// Bytes of the file have arrived.
     Receiving {
         /// The file, in its repository.
@@ -89,10 +98,26 @@ pub enum Progress<'a> {
     },
 }
 
+/// The token requests to the Hub carry, and where it was found.
+struct Token {
+    text: String,
+    /// Said to the user when the Hub refuses it: a variable's name or the file.
+    from: String,
+}
+
+/// The tokens the Hub has refused in this process, answering without them: not sent again, and told of once.
+static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+impl Token {
+    fn refused(&self) -> bool {
+        REFUSED.lock().unwrap_or_else(|e| e.into_inner()).contains(&self.text)
+    }
+}
+
 /// The Hub, as seen from this machine: its address, the token, whether the network may be used, and the cache.
 pub struct Hub {
     endpoint: String,
-    token: Option<String>,
+    token: Option<Token>,
     offline: bool,
     cache: PathBuf,
     /// Follows redirects (downloads).
@@ -147,10 +172,13 @@ impl Hub {
     pub fn with_user_agent(env: &Environment, user_agent: &str) -> Hub {
         // The token as huggingface_hub finds it: HF_TOKEN, else HUGGING_FACE_HUB_TOKEN, else the file at
         // HF_TOKEN_PATH (default $HF_HOME/token). (Colab's secret store, asked first there, does not apply.)
-        let token = env.var("HF_TOKEN").or_else(|| env.var("HUGGING_FACE_HUB_TOKEN")).or_else(|| {
+        let variable = |name: &str| env.var(name).map(|text| (text, name.to_string()));
+        let token = variable("HF_TOKEN").or_else(|| variable("HUGGING_FACE_HUB_TOKEN")).or_else(|| {
             let path = env.path("HF_TOKEN_PATH").unwrap_or_else(|| hf_home(env).join("token"));
-            std::fs::read_to_string(path).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+            let text = std::fs::read_to_string(&path).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+            text.map(|text| (text, path.display().to_string()))
         });
+        let token = token.map(|(text, from)| Token { text, from });
         // rustls with ring's cryptography, for every connection of these agents.
         // DECISION (2026-12-12): ring, not aws-lc-rs (ureq's choice from 3.6). aws-lc-rs is a C library whose build
         // needs CMake on each platform a binary is made for (the Python wheels and Node packages are built for five);
@@ -311,8 +339,8 @@ impl Hub {
 
     /// A GET of the Hub's API: its JSON, and the next page's address from a `Link` header.
     fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str, repo: &str) -> Result<(T, Option<String>)> {
-        let answer = self.authorized(self.agent.get(url), url).call().map_err(|e| unreachable(url, &e))?;
-        check(answer.status().as_u16(), repo)?;
+        let answer = self.send(url, || self.agent.get(url))?;
+        self.check(answer.status().as_u16(), repo)?;
         let next = answer.headers().get("link").and_then(|v| v.to_str().ok()).and_then(next_link);
         let text = answer.into_body().read_to_string().map_err(|e| Error::Hub(format!("{url}: {e}")))?;
         let value = serde_json::from_str(&text).map_err(|e| Error::Hub(format!("{url}: {e}")))?;
@@ -405,11 +433,7 @@ impl Hub {
     fn metadata(&self, url: &str, repo: &str) -> Result<Metadata> {
         let mut url = url.to_string();
         for _ in 0..10 {
-            let answer = self
-                .authorized(self.head.head(&url), &url)
-                .header("Accept-Encoding", "identity")
-                .call()
-                .map_err(|e| unreachable(&url, &e))?;
+            let answer = self.send(&url, || self.head.head(&url).header("Accept-Encoding", "identity"))?;
             let header = |name: &str| answer.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
             let status = answer.status().as_u16();
             if (300..400).contains(&status)
@@ -418,7 +442,7 @@ impl Hub {
                 url = format!("{}{location}", origin(&url));
                 continue;
             }
-            check(status, repo)?;
+            self.check(status, repo)?;
             // X-Linked-Etag, else ETag, normalized as huggingface_hub's `_normalize_etag` does (the characters 'W' and '/' stripped from the left, then '"' from both ends);
             // X-Linked-Size, else Content-Length; X-Repo-Commit.
             let etag = header("x-linked-etag").or_else(|| header("etag")).unwrap_or_default();
@@ -462,7 +486,8 @@ impl Hub {
                 meta.size
             )));
         }
-        if let Some(found) = identity(&part, &meta.etag)?
+        let mut checked = |done, total| progress(Progress::Checking { file, done, total });
+        if let Some(found) = identity(&part, &meta.etag, &mut checked)?
             && found != meta.etag
         {
             let _ = std::fs::remove_file(&part);
@@ -485,11 +510,10 @@ impl Hub {
         if have > 0 && meta.size == Some(have) {
             return Ok(());
         }
-        let mut request = self.authorized(self.agent.get(&meta.location), &meta.location);
-        if have > 0 {
-            request = request.header("Range", &format!("bytes={have}-"));
-        }
-        let answer = request.call().map_err(|e| unreachable(&meta.location, &e))?;
+        let answer = self.send(&meta.location, || {
+            let request = self.agent.get(&meta.location);
+            if have > 0 { request.header("Range", &format!("bytes={have}-")) } else { request }
+        })?;
         let status = answer.status().as_u16();
         let append = match status {
             206 => true,
@@ -525,17 +549,63 @@ impl Hub {
         out.flush().map_err(|e| Error::io(part, e))
     }
 
-    /// `request` with the token, when there is one and `url` is the Hub's own address. A file's bytes are often
-    /// elsewhere (a content network), which is not given the token.
+    /// The answer to the request `make` makes for `url`, with the token when there is one and `url` is the Hub's own address.
+    /// A file's bytes are often elsewhere (a content network), which is not given the token.
+    ///
+    /// The Hub refuses a token that has expired or was withdrawn even where the repository is open to everyone. So a request
+    /// refused with the token is made once more without it: where that is answered the token is left out from there on,
+    /// and the user told. Where it is refused as well, the first answer stands. (huggingface_hub reports the first.)
     ///
     // UPSTREAM huggingface_hub 0.36.2 file_download.py: the authorization header is removed when the download's host
     // differs from the request's.
-    fn authorized<B>(&self, request: ureq::RequestBuilder<B>, url: &str) -> ureq::RequestBuilder<B> {
-        match &self.token {
-            Some(token) if origin(url) == origin(&self.endpoint) => {
-                request.header("Authorization", &format!("Bearer {token}"))
+    fn send(
+        &self,
+        url: &str,
+        make: impl Fn() -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let bare = || make().call().map_err(|e| unreachable(url, &e));
+        let ours = origin(url) == origin(&self.endpoint);
+        let Some(token) = self.token.as_ref().filter(|t| ours && !t.refused()) else { return bare() };
+        let request = make().header("Authorization", &format!("Bearer {}", token.text));
+        let answer = request.call().map_err(|e| unreachable(url, &e))?;
+        let status = answer.status().as_u16();
+        if !matches!(status, 401 | 403) {
+            return Ok(answer);
+        }
+        let again = bare()?;
+        if again.status().as_u16() >= 400 {
+            return Ok(answer);
+        }
+        REFUSED.lock().unwrap_or_else(|e| e.into_inner()).push(token.text.clone());
+        log::warn!(
+            "Hugging Face refused your token, which may have expired. This model is public, so it is downloaded without \
+             it. (The token is in {}.)",
+            token.from
+        );
+        Ok(again)
+    }
+
+    /// An error for a Hub answer that is not a success.
+    fn check(&self, status: u16, repo: &str) -> Result<()> {
+        match status {
+            200..=399 => Ok(()),
+            401 | 403 => {
+                let what = match &self.token {
+                    Some(token) => format!(
+                        "It is gated, private or does not exist, and the token in {} does not open it: accept its terms on \
+                         huggingface.co, or give another token in HF_TOKEN (or `hf auth login`)",
+                        token.from
+                    ),
+                    None => {
+                        "If it is gated or private, accept its terms on huggingface.co and give a token in HF_TOKEN \
+                             (or `hf auth login`)"
+                            .to_string()
+                    }
+                };
+                Err(Error::Hub(format!("{repo}: access refused ({status}). {what}")))
             }
-            _ => request,
+            404 => Err(Error::Hub(format!("{repo}: not found (404): check the repository, file and revision"))),
+            _ => Err(Error::Hub(format!("{repo}: the Hub answered {status}"))),
         }
     }
 }
@@ -644,19 +714,6 @@ fn choose(files: &[String], hub: &HubRef) -> Result<(Vec<String>, String)> {
     Ok((chosen, String::new()))
 }
 
-/// An error for a Hub answer that is not a success.
-fn check(status: u16, repo: &str) -> Result<()> {
-    match status {
-        200..=399 => Ok(()),
-        401 | 403 => Err(Error::Hub(format!(
-            "{repo}: access refused ({status}). If it is gated or private, accept its terms on huggingface.co and \
-             give a token in HF_TOKEN (or `hf auth login`)"
-        ))),
-        404 => Err(Error::Hub(format!("{repo}: not found (404): check the repository, file and revision"))),
-        _ => Err(Error::Hub(format!("{repo}: the Hub answered {status}"))),
-    }
-}
-
 fn unreachable(url: &str, error: &ureq::Error) -> Error {
     Error::Hub(format!("{url}: {error}"))
 }
@@ -695,12 +752,21 @@ fn is_commit(text: &str) -> bool {
 
 /// The identity of the file at `path` in the form of `etag`: its SHA-256 for 64 hex digits, git's blob id for 40,
 /// `None` for any other form.
-fn identity(path: &Path, etag: &str) -> Result<Option<String>> {
+fn identity(path: &Path, etag: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Option<String>> {
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let mut file = File::open(path).map_err(|e| Error::io(path, e))?;
     if is_hex(etag, 64) {
-        let mut hasher = Sha256::new();
-        std::io::copy(&mut file, &mut hasher).map_err(|e| Error::io(path, e))?;
+        let size = file.metadata().map_err(|e| Error::io(path, e))?.len();
+        let (mut hasher, mut buffer, mut done) = (Sha256::new(), vec![0u8; 1 << 20], 0);
+        loop {
+            let n = file.read(&mut buffer).map_err(|e| Error::io(path, e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+            done += n as u64;
+            progress(done, size);
+        }
         Ok(Some(hex(&hasher.finalize())))
     } else if is_hex(etag, 40) {
         let size = file.metadata().map_err(|e| Error::io(path, e))?.len();
@@ -727,11 +793,20 @@ fn create_parent(path: &Path) -> Result<()> {
     std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))
 }
 
-/// `pointer` made to point at `blob`: a relative symlink, as huggingface_hub makes it (a copy where symlinks
-/// cannot be made).
+/// `pointer` as another name of `blob`'s bytes without a symlink: a hard link, which needs no privilege and takes no room, or
+/// on a disk without those (exFAT) the blob itself moved there, as huggingface_hub does.
 ///
-/// The link is relative, `../../blobs/<blob>`, with one more `../` for each directory level of the path; a regular
-/// file where links cannot be made.
+/// DECISION (2026-12-26): never a copy. Until then a download on a Windows without Developer Mode, most of them, was
+/// copied whole: every model took its size twice, and minutes after the download.
+#[cfg(any(not(unix), test))]
+pub(super) fn same_bytes(blob: &Path, pointer: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(blob, pointer).or_else(|_| std::fs::rename(blob, pointer))
+}
+
+/// `pointer` made to point at `blob`: a relative symlink, as huggingface_hub makes it, `../../blobs/<blob>` with one more
+/// `../` for each directory level of the path.
+///
+/// Where symlinks cannot be made, a second name for the same bytes ([`same_bytes`]).
 fn link(blob: &Path, pointer: &Path) -> Result<()> {
     create_parent(pointer)?;
     if std::fs::symlink_metadata(pointer).is_ok() {
@@ -747,15 +822,13 @@ fn link(blob: &Path, pointer: &Path) -> Result<()> {
     target.push(blob.file_name().unwrap_or_default());
     #[cfg(unix)]
     let made = std::os::unix::fs::symlink(&target, pointer);
-    // Windows lets a program make a symbolic link only with Developer Mode or the right privilege; without it, a
-    // copy, as huggingface_hub falls back. Not tested: no Windows test runs yet.
+    // Windows lets a program make a symbolic link only with Developer Mode or the right privilege.
     #[cfg(windows)]
-    let made =
-        std::os::windows::fs::symlink_file(&target, pointer).or_else(|_| std::fs::copy(blob, pointer).map(|_| ()));
+    let made = std::os::windows::fs::symlink_file(&target, pointer).or_else(|_| same_bytes(blob, pointer));
     #[cfg(not(any(unix, windows)))]
     let made = {
         let _ = target;
-        std::fs::copy(blob, pointer).map(|_| ())
+        same_bytes(blob, pointer)
     };
     made.map_err(|e| Error::io(pointer, e))
 }

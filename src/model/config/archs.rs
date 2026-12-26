@@ -265,13 +265,19 @@ pub(super) fn hyper(
         if (0..heads).any(|h| vocab[h] == 0 || offsets[h] + vocab[h] > i32::MAX as u64) {
             return Err(rule("a PLE head's range is empty or does not fit int32".into()));
         }
+        let eos =
+            u32::try_from(uint("ple.eos_token_id")?).map_err(|_| rule("ple.eos_token_id does not fit u32".into()))?;
+        // Optional, and 0 is none: files written before the key hash a picture's place as the end token.
+        // UPSTREAM llama.cpp b3c4781 src/models/qwen4exp.cpp llama_model_qwen4exp::load_arch_hparams
+        let image = if get("ple.image_token_id").is_some() { uint("ple.image_token_id")? } else { 0 };
+        let image = u32::try_from(image).map_err(|_| rule("ple.image_token_id does not fit u32".into()))?;
         Some(PleConfig {
             layer,
             ngram,
             per_gram,
             kernel: nonzero("ple.conv_kernel")?,
-            eos: u32::try_from(uint("ple.eos_token_id")?)
-                .map_err(|_| rule("ple.eos_token_id does not fit u32".into()))?,
+            eos,
+            image: if image == 0 { eos } else { image },
             d: nonzero("embedding_length_per_layer_input")?,
             multipliers,
             offsets,
@@ -1252,4 +1258,87 @@ pub(super) fn nemotron_h(
         })
         .collect();
     Ok(NemotronConfig { d_conv, d_inner, d_state, n_ssm_head, n_group, blocks })
+}
+
+/// nemochonk's own keys: all required but `ssm.decay_min`. What the graph takes as fixed is checked: three streams, a
+/// state of 128, heads of 64 values, a convolution of 4 taps, one shared expert, sigmoid gating.
+///
+/// A block has experts where its expert_feed_forward_length is above 0, a dense feed-forward where its
+/// feed_forward_length is, and otherwise none.
+// UPSTREAM llama.cpp b3c4781 src/models/nemochonk.cpp llama_model_nemochonk::load_arch_hparams
+pub(super) fn nemochonk(
+    metadata: &Metadata,
+    path: &Path,
+    n_layer: usize,
+    widths: &[usize],
+    experts: &[usize],
+) -> Result<NemochonkConfig> {
+    let key = |k: &str| format!("nemochonk.{k}");
+    let missing = |k: &str| Error::Malformed {
+        path: path.to_path_buf(),
+        format: "gguf",
+        detail: format!("{} is required but missing", key(k)),
+    };
+    let required =
+        |k: &str| metadata.get(&key(k)).and_then(TypedValue::as_u64).map(|v| v as usize).ok_or_else(|| missing(k));
+    let (heads, d, inner) = (required("ssm.group_count")?, required("ssm.state_size")?, required("ssm.inner_size")?);
+    let (rank, d_conv) = (required("ssm.time_step_rank")?, required("ssm.conv_kernel")?);
+    let (streams, latent) = (required("hyper_connection.count")?, required("moe_latent_size")?);
+    let (shared, gating) = (required("expert_shared_count")?, required("expert_gating_func")?);
+    let (idx_heads, idx_d, idx_top_k) = (
+        required("attention.indexer.head_count")?,
+        required("attention.indexer.key_length")?,
+        required("attention.indexer.top_k")?,
+    );
+    if !(1..=256).contains(&heads)
+        || (d, d_conv, streams, shared, gating) != (128, 4, 3, 1, 2)
+        || rank != heads
+        || inner != 64 * heads
+        || latent == 0
+        || idx_heads == 0
+        || idx_d == 0
+        || idx_top_k == 0
+    {
+        return Err(Error::Unsupported {
+            path: path.to_path_buf(),
+            detail: format!(
+                "a nemochonk model of a form that is not known: {heads} recurrent heads (rank {rank}, state {d}, inner \
+                 size {inner}, {d_conv} taps), {streams} residual streams, experts of width {latent} with {shared} shared \
+                 and gating {gating}, an indexer of {idx_heads} heads of {idx_d} choosing {idx_top_k}"
+            ),
+        });
+    }
+    let bias_on_logits = match metadata.get(&key("router_bias_space")).and_then(TypedValue::as_str) {
+        Some("score") => false,
+        Some("logit") => true,
+        Some(other) => {
+            return Err(Error::Unsupported {
+                path: path.to_path_buf(),
+                detail: format!("{} is {other:?}: only \"score\" and \"logit\" are known", key("router_bias_space")),
+            });
+        }
+        None => return Err(missing("router_bias_space")),
+    };
+    let float = |k: &str| metadata.get(&key(k)).and_then(TypedValue::as_f64).map(|v| v as f32);
+    let ffn = (0..n_layer)
+        .map(|il| match (experts[il], widths[il]) {
+            (0, 0) => ChonkFfn::None,
+            (0, _) => ChonkFfn::Dense,
+            _ => ChonkFfn::Experts,
+        })
+        .collect();
+    Ok(NemochonkConfig {
+        streams,
+        delta: crate::model::nemochonk::DeltaSizes { heads, d, v: 64, updates: 3 },
+        d_conv,
+        decay_min: float("ssm.decay_min").unwrap_or(0.0),
+        latent,
+        bias_on_logits,
+        relu_clamp: 16.0,
+        idx_heads,
+        idx_d,
+        idx_top_k,
+        ln_eps: float("attention.layer_norm_epsilon").ok_or_else(|| missing("attention.layer_norm_epsilon"))?,
+        ffn,
+    })
 }

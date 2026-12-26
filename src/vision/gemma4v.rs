@@ -123,6 +123,9 @@ pub struct Tower {
     /// The GPU the blocks run on for a picture of enough patches ([`Tower::set_gpu`]).
     #[cfg(gpu)]
     gpu: Option<std::sync::Arc<crate::kernels::gpu::Gpu>>,
+    /// Whether the GPU takes the fast mode ([`super::Projector::set_precision`]).
+    #[cfg(gpu)]
+    fast: bool,
     patch_size: usize,
     pool: usize,
     width: usize,
@@ -246,6 +249,8 @@ impl Tower {
         Ok(Self {
             #[cfg(gpu)]
             gpu: None,
+            #[cfg(gpu)]
+            fast: false,
             sizing: (SizeRule::LlamaCpp, DEFAULT_SOFT_TOKENS),
             patch_size,
             pool,
@@ -273,6 +278,12 @@ impl Tower {
         self.gpu = gpu;
     }
 
+    /// Whether that GPU computes in the fast mode, where it has one for a tower.
+    #[cfg(gpu)]
+    pub(super) fn set_fast(&mut self, fast: bool) {
+        self.fast = fast;
+    }
+
     /// The blocks on the GPU: `x` ([n, width], after the patch embedding and the positions) goes through every block
     /// and comes back in place; the steps are those of the CPU's loop in embed, in the same order, each giving its
     /// bits (`kernels/cuda/graph/vision.rs`).
@@ -291,13 +302,12 @@ impl Tower {
         let (width, heads) = (self.width, self.heads);
         let d = width / heads;
         let inner = self.blocks.first().map_or(0, |layer| layer.gate.weight.rows());
-        let mut run = super::gpu::Run::new(gpu);
+        let mut run = super::gpu::Run::new(gpu, self.fast);
         let mut state = run.buffer(n * width)?;
         gpu.upload_f32(x, state.buffer_mut(), 0)?;
         let mut h = run.buffer(n * width)?;
         let (mut q, mut k, mut v) = (run.buffer(n * width)?, run.buffer(n * width)?, run.buffer(n * width)?);
-        let (mut qh, mut kh, mut vh) =
-            (run.buffer(heads * n * d)?, run.buffer(heads * n * d)?, run.buffer(heads * n * d)?);
+        let mut heads_of = run.heads(n, heads, d)?;
         let (mut attended, mut o) = (run.buffer(n * width)?, run.buffer(n * width)?);
         let mut spare = run.buffer(n * width.max(inner))?;
         let turns: Vec<f32> = turns.iter().flat_map(|&(cos, sin)| [cos, sin]).collect();
@@ -336,10 +346,11 @@ impl Tower {
             gpu.vision_rms_norm(k.buffer_mut(), run.held(wk), n * heads, d, self.eps)?;
             gpu.vision_rms_norm(v.buffer_mut(), run.held(wv), n * heads, d, self.eps)?;
             // Rotary positions in two parts of half a head: the first by the patch's column, the second by its row.
-            gpu.vision_by_head(q.buffer(), width, 0, qh.buffer_mut(), Some(turns_gpu.buffer()), n, heads, d, d / 2)?;
-            gpu.vision_by_head(k.buffer(), width, 0, kh.buffer_mut(), Some(turns_gpu.buffer()), n, heads, d, d / 2)?;
-            gpu.vision_by_head(v.buffer(), width, 0, vh.buffer_mut(), None, n, heads, d, d)?;
-            gpu.vision_attention(qh.buffer(), kh.buffer(), vh.buffer(), attended.buffer_mut(), n, heads, d, 1.0)?;
+            let turned = Some((turns_gpu.buffer(), d / 2));
+            run.lay_out(&mut heads_of, super::gpu::Of::Queries, (q.buffer(), width, 0), turned, n)?;
+            run.lay_out(&mut heads_of, super::gpu::Of::Keys, (k.buffer(), width, 0), turned, n)?;
+            run.lay_out(&mut heads_of, super::gpu::Of::Values, (v.buffer(), width, 0), None, n)?;
+            run.attend(&heads_of, n, 1.0, attended.buffer_mut())?;
             clamped(&mut run, &layer.out, attended.buffer(), &mut spare, o.buffer_mut())?;
             let wp = run.upload(&layer.attn_post_norm)?;
             gpu.vision_rms_norm(o.buffer_mut(), run.held(wp), n, width, self.eps)?;

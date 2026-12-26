@@ -139,7 +139,6 @@ impl Model {
         a: &mut crate::kernels::gpu::GpuBuffer,
         (il, n, cached): (usize, usize, usize),
         rope4: &[[usize; 4]],
-        positions: &[usize],
         state: &mut HyperState,
         kq_scale: f32,
     ) -> Result<bool> {
@@ -148,7 +147,7 @@ impl Model {
         let (qw, kvw) = (shape.q_width(), shape.kv_width());
         let mut h_cpu = vec![0.0f32; n * c.n_embd];
         gpu.download_f32(h, 0, &mut h_cpu)?;
-        let keep = self.qsa_keep(indexer, &h_cpu, il, n, rope4, state, positions)?;
+        let keep = self.qsa_keep(indexer, &h_cpu, il, n, rope4, state)?;
         // Token t is cached row cached - n + t, and sees the rows up to it. `attend_rows` computes as `Model::attention`
         // does, whose bits the GPU's attention gives in the exact mode, so this holds in both modes.
         if keep.iter().enumerate().all(|(t, rows)| rows.len() == cached - n + t + 1) {
@@ -171,7 +170,26 @@ impl Model {
             gpu.upload_f32(&out, a, 0)?;
             return Ok(true);
         }
-        // The fast mode: the chosen rows gathered on the GPU. A row of F16 keys or values is kvw halves, kvw / 2 four-byte words, which `gather_rows` copies unchanged.
+        self.attend_gathered_gpu(gpu, q, (kc, vc), a, (il, cached), &keep, kq_scale)?;
+        Ok(true)
+    }
+
+    /// The fast mode's attention over the rows `keep` names for each token, in the order given: the rows gathered from the
+    /// cache's F16 keys and values (`cached` rows of them) into a run a token, and `Gpu::attention` over those runs.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attend_gathered_gpu(
+        &self,
+        gpu: &Gpu,
+        q: &crate::kernels::gpu::GpuBuffer,
+        (kc, vc): (&crate::kernels::gpu::GpuBuffer, &crate::kernels::gpu::GpuBuffer),
+        a: &mut crate::kernels::gpu::GpuBuffer,
+        (il, cached): (usize, usize),
+        keep: &[Vec<usize>],
+        kq_scale: f32,
+    ) -> Result<()> {
+        let shape = self.config.layers[il];
+        let (qw, kvw, n) = (shape.q_width(), shape.kv_width(), keep.len());
+        // A row of F16 keys or values is kvw halves, kvw / 2 four-byte words, which `gather_rows` copies unchanged.
         debug_assert!(kvw.is_multiple_of(2) && keep.iter().flatten().all(|&r| r < cached));
         let words = kvw / 2;
         // Tokens in chunks whose gathered keys and values take at most QSA_GATHER_BYTES together (counted in a prompt
@@ -219,7 +237,7 @@ impl Model {
             )?;
             first += chunk.len();
         }
-        Ok(true)
+        Ok(())
     }
 }
 

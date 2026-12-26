@@ -1195,3 +1195,10 @@ FLASH(80, 80, 64, 1)
 FLASH(96, 96, 64, 1)
 FLASH_REGS(128, 32, 4, 2)
 FLASH(256, 256, 16, 2)
+// Heads of 128 with every sum in 32 bits, as the sizes above have them: for a vision tower's attention (vision_fast.cu), which
+// magnifies what flash_regs rounds more.
+extern "C" __global__ void __launch_bounds__(THREADS)
+    attention_flash_f32_d128(const float* q, const u16* kc, const u16* vc, const u32* range, float* out, u32 n, u32 n_head,
+                             u32 n_head_kv, float scale2, const float* sinks, u32 has_sinks) {
+    flash<128, 128, 32, 2>(q, kc, vc, range, out, n, n_head, n_head_kv, scale2, sinks, has_sinks);
+}

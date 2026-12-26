@@ -1,6 +1,6 @@
 [package]
 name = "tenslib"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Run large language models locally on the CPU or an NVIDIA GPU: GGUF and Hugging Face models, chat, tool calls, pictures and embeddings."
@@ -40,7 +40,7 @@ tensgrammar = { version = "0.2.5" }
 # The tokenizers, re-exported as `tokenizer`.
 tenstok = { version = "0.4.0" }
 # Chat templates and tool calling, re-exported as `chat`.
-tenschat = { version = "0.5.0" }
+tenschat = { version = "0.5.1" }
 # IEEE half precision (f16) and bfloat16 conversions. Its f32 -> f16/bf16 conversion rounds to
 # nearest, ties to even, as numpy and PyTorch round.
 half = "2"

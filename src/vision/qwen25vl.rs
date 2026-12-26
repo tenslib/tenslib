@@ -59,6 +59,9 @@ pub struct Tower {
     /// The GPU the blocks run on for a picture of enough patches ([`Tower::set_gpu`]).
     #[cfg(gpu)]
     gpu: Option<std::sync::Arc<crate::kernels::gpu::Gpu>>,
+    /// Whether the GPU takes the fast mode ([`super::Projector::set_precision`]).
+    #[cfg(gpu)]
+    fast: bool,
     patch_size: usize,
     merge: usize,
     width: usize,
@@ -185,6 +188,8 @@ impl Tower {
         Ok(Self {
             #[cfg(gpu)]
             gpu: None,
+            #[cfg(gpu)]
+            fast: false,
             sizing: (SizeRule::LlamaCpp, llama),
             patch_size,
             merge,
@@ -207,6 +212,12 @@ impl Tower {
     #[cfg(gpu)]
     pub fn set_gpu(&mut self, gpu: Option<std::sync::Arc<crate::kernels::gpu::Gpu>>) {
         self.gpu = gpu;
+    }
+
+    /// Whether that GPU computes in the fast mode, where it has one for a tower.
+    #[cfg(gpu)]
+    pub(super) fn set_fast(&mut self, fast: bool) {
+        self.fast = fast;
     }
 
     /// The width of an output row, which the language model takes.
@@ -410,15 +421,14 @@ impl Tower {
         let (width, heads) = (self.width, self.heads);
         let n = x.len() / width;
         let d = width / heads;
-        let mut run = super::gpu::Run::new(gpu);
+        let mut run = super::gpu::Run::new(gpu, self.fast);
         let mut state = run.buffer(n * width)?;
         gpu.upload_f32(x, state.buffer_mut(), 0)?;
         let mut h = run.buffer(n * width)?;
         let (mut q, mut k, mut v) = (run.buffer(n * width)?, run.buffer(n * width)?, run.buffer(n * width)?);
         let (mut attended, mut o) = (run.buffer(n * width)?, run.buffer(n * width)?);
         let longest = runs.iter().map(|&(a, b)| b - a).max().unwrap_or(n).max(n);
-        let (mut qh, mut kh, mut vh) =
-            (run.buffer(longest * width)?, run.buffer(longest * width)?, run.buffer(longest * width)?);
+        let mut heads_of = run.heads(longest, heads, d)?;
         let mut part = run.buffer(longest * width)?;
         // Each run's rotary turns, a buffer of its own (the by-head step reads them from its first patch).
         let mut turned = Vec::new();
@@ -444,11 +454,11 @@ impl Tower {
             };
             for (start, end, t) in these {
                 let len = end - start;
-                let turns = Some(turned[t].buffer());
-                gpu.vision_by_head(q.buffer(), width, start * width, qh.buffer_mut(), turns, len, heads, d, d)?;
-                gpu.vision_by_head(k.buffer(), width, start * width, kh.buffer_mut(), turns, len, heads, d, d)?;
-                gpu.vision_by_head(v.buffer(), width, start * width, vh.buffer_mut(), None, len, heads, d, d)?;
-                gpu.vision_attention(qh.buffer(), kh.buffer(), vh.buffer(), part.buffer_mut(), len, heads, d, divisor)?;
+                let turns = Some((turned[t].buffer(), d));
+                run.lay_out(&mut heads_of, super::gpu::Of::Queries, (q.buffer(), width, start * width), turns, len)?;
+                run.lay_out(&mut heads_of, super::gpu::Of::Keys, (k.buffer(), width, start * width), turns, len)?;
+                run.lay_out(&mut heads_of, super::gpu::Of::Values, (v.buffer(), width, start * width), None, len)?;
+                run.attend(&heads_of, len, divisor, part.buffer_mut())?;
                 gpu.copy_f32(part.buffer(), 0, attended.buffer_mut(), start * width, len * width)?;
             }
             run.linear(&layer.out.0, Some(&layer.out.1), attended.buffer(), n, o.buffer_mut())?;

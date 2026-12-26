@@ -116,7 +116,12 @@ impl Model {
 
         // inkling2_loop's layers are its own (`inkling.rs`, read by `Loader::inkling_weights`).
         // deepseek4's blocks too (`deepseek4.rs`, `Loader::deepseek4_weights`).
-        let n_blocks = if c.inkling.is_some() || c.deepseek4.is_some() || c.glm5.is_some() || c.nemotron.is_some() {
+        let n_blocks = if c.inkling.is_some()
+            || c.deepseek4.is_some()
+            || c.glm5.is_some()
+            || c.nemotron.is_some()
+            || c.nemochonk.is_some()
+        {
             0
         } else {
             c.n_layer
@@ -774,6 +779,10 @@ impl Model {
             Some(nm) => Some(Box::new(loader.nemotron_weights(nm)?)),
             None => None,
         };
+        let nemochonk = match &config.nemochonk {
+            Some(ck) => Some(Box::new(loader.nemochonk_weights(ck)?)),
+            None => None,
+        };
         // A Qwen3 reranker's `cls.output` ([2, n_embd]: the "yes" row, then the "no" row) and its optional bias.
         // UPSTREAM llama.cpp f6d944f6d5d3 src/models/qwen3.cpp llama_model_qwen3::load_arch_tensors
         let cls_output = match loader.tensor("cls.output.weight") {
@@ -822,6 +831,7 @@ impl Model {
             deepseek4,
             glm5,
             nemotron,
+            nemochonk,
             #[cfg(gpu)]
             gpu_forward: None,
             #[cfg(feature = "cuda")]
@@ -1323,6 +1333,106 @@ impl<'a> Loader<'a> {
             blocks.push(nemotron_h::NemotronBlock { norm: self.vector(&name("attn_norm.weight"), embd)?, layer });
         }
         Ok(nemotron_h::NemotronWeights { blocks })
+    }
+
+    /// nemochonk's blocks, each tensor checked against the shape the architecture gives it; every matrix with its optional
+    /// `.scale`.
+    // UPSTREAM llama.cpp b3c4781 src/models/nemochonk.cpp llama_model_nemochonk::load_arch_tensors
+    fn nemochonk_weights(&self, ck: &config::NemochonkConfig) -> Result<nemochonk::ChonkWeights> {
+        use nemochonk::{
+            ChonkAttention, ChonkBlock, ChonkDelta, ChonkExperts, ChonkFfnWeights, ChonkMixer, ChonkRead, ChonkWrite,
+        };
+        let c = &self.config;
+        let (embd, streams) = (c.n_embd as u64, ck.streams as u64);
+        let (heads, d, vd, ups) =
+            (ck.delta.heads as u64, ck.delta.d as u64, ck.delta.v as u64, ck.delta.updates as u64);
+        let (ih, id) = (ck.idx_heads as u64, ck.idx_d as u64);
+        let (e, ff, latent) = (c.n_expert as u64, c.n_ff_exp as u64, ck.latent as u64);
+        let mut blocks = Vec::with_capacity(c.n_layer);
+        for (il, &ffn) in ck.ffn.iter().enumerate() {
+            let name = |n: &str| format!("blk.{il}.{n}");
+            let linear = |n: &str, shape: &[u64]| -> Result<Linear> {
+                Ok(Linear {
+                    w: self.matrix(&name(&format!("{n}.weight")), shape)?,
+                    bias: None,
+                    scale: self.optional_scale(&name(&format!("{n}.scale")))?,
+                })
+            };
+            let vector = |n: &str, len: u64| self.vector(&name(n), len);
+            let read = |weights: &str, norm: &str| -> Result<ChonkRead> {
+                Ok(ChonkRead { weights: vector(weights, streams)?, norm: vector(norm, embd)? })
+            };
+            let write = |of: &str| -> Result<ChonkWrite> {
+                Ok(ChonkWrite {
+                    mix: self.matrix(&name(&format!("hc_{of}_mix.weight")), &[streams, streams])?.to_vec()?,
+                    write: vector(&format!("hc_{of}_write.weight"), streams)?,
+                })
+            };
+            let mixer = if c.is_recurrent(il) {
+                ChonkMixer::Delta(Box::new(ChonkDelta {
+                    q: linear("attn_q", &[heads * d, embd])?,
+                    k: linear("attn_k", &[heads * d * ups, embd])?,
+                    v: linear("attn_v", &[heads * vd * ups, embd])?,
+                    out: linear("attn_output", &[embd, heads * vd])?,
+                    gate: linear("attn_gate", &[heads * vd, embd])?,
+                    conv: self
+                        .matrix(&name("ssm_conv1d.weight"), &[ck.conv_channels() as u64, ck.d_conv as u64])?
+                        .to_vec()?,
+                    alpha: linear("ssm_alpha", &[heads, embd])?,
+                    beta: linear("ssm_beta", &[heads * ups, embd])?,
+                    a: vector("ssm_a.weight", heads)?,
+                    dt_bias: vector("ssm_dt.bias", heads)?,
+                    norm: vector("ssm_norm.weight", heads * vd)?,
+                }))
+            } else {
+                let (qw, kvw) = (c.layers[il].q_width() as u64, c.layers[il].kv_width() as u64);
+                ChonkMixer::Attention(Box::new(ChonkAttention {
+                    q: linear("attn_q", &[qw, embd])?,
+                    k: linear("attn_k", &[kvw, embd])?,
+                    v: linear("attn_v", &[kvw, embd])?,
+                    out: linear("attn_output", &[embd, qw])?,
+                    idx_q_norm: [vector("indexer.q_norm.weight", embd)?, vector("indexer.q_norm.bias", embd)?],
+                    idx_k_norm: [vector("indexer.k_norm.weight", id)?, vector("indexer.k_norm.bias", id)?],
+                    idx_q: linear("indexer.attn_q_b", &[ih * id, embd])?,
+                    idx_k: linear("indexer.attn_k", &[id, embd])?,
+                    idx_proj: linear("indexer.proj", &[ih, embd])?,
+                }))
+            };
+            let weights = match ffn {
+                config::ChonkFfn::None => None,
+                config::ChonkFfn::Dense => {
+                    let w = c.layers[il].n_ff as u64;
+                    Some(ChonkFfnWeights::Dense(Box::new([
+                        linear("ffn_up", &[w, embd])?,
+                        linear("ffn_down", &[embd, w])?,
+                    ])))
+                }
+                config::ChonkFfn::Experts => Some(ChonkFfnWeights::Experts(Box::new((
+                    ChonkExperts {
+                        router: linear("ffn_gate_inp", &[e, embd])?,
+                        selection_bias: vector("exp_probs_b.bias", e)?,
+                        latent_down: linear("ffn_latent_down", &[latent, embd])?,
+                        routed_norm: vector("ffn_routed_norm.weight", latent)?,
+                        latent_up: linear("ffn_latent_up", &[embd, latent])?,
+                        up_exps: linear("ffn_up_exps", &[e, ff, latent])?,
+                        down_exps: linear("ffn_down_exps", &[e, latent, ff])?,
+                        up_shexp: linear("ffn_up_shexp", &[ff, embd])?,
+                        down_shexp: linear("ffn_down_shexp", &[embd, ff])?,
+                    },
+                    read("hc_moe_read.weight", "ffn_pre_exp_norm.weight")?,
+                )))),
+            };
+            blocks.push(ChonkBlock {
+                attn_read: read("hc_attn_read.weight", "attn_norm.weight")?,
+                mixer,
+                attn_write: write("attn")?,
+                ffn: match weights {
+                    Some(w) => Some((read("hc_ffn_read.weight", "ffn_norm.weight")?, w, write("ffn")?)),
+                    None => None,
+                },
+            });
+        }
+        Ok(nemochonk::ChonkWeights { blocks, head_read: self.vector("hc_head_read.weight", streams)? })
     }
 
     /// glm5-next's blocks, each tensor checked against the shape the architecture gives it; every matrix with its

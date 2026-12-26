@@ -37,7 +37,7 @@ fn download(env: &Environment, name: &str) -> Result<(PathBuf, Vec<String>), Err
     let path = Hub::new(env).download(&HubRef::parse(name).unwrap(), &mut |p| match p {
         Progress::Have { file } => events.push(format!("have {file}")),
         Progress::Received { file } => events.push(format!("received {file}")),
-        Progress::Receiving { .. } => {}
+        Progress::Receiving { .. } | Progress::Checking { .. } => {}
     })?;
     Ok((path, events))
 }
@@ -168,6 +168,33 @@ fn the_token_goes_to_the_hub_only_and_a_gated_repository_says_what_to_do() {
     let seen = hub.seen();
     assert!(seen.iter().filter(|s| s.server == "cdn").all(|s| !s.auth), "{seen:?}");
     assert!(seen.iter().rfind(|s| s.server == "api").unwrap().auth);
+}
+
+/// Where symlinks cannot be made, the file in the snapshot is the blob's own bytes, not a copy of them.
+#[test]
+fn without_symlinks_nothing_is_stored_twice() {
+    let dir = temp("hard-link");
+    let (blob, pointer) = (dir.join("blob"), dir.join("pointer"));
+    std::fs::write(&blob, b"one").unwrap();
+    super::download::same_bytes(&blob, &pointer).unwrap();
+    // The same bytes under two names: written through one, read through the other.
+    std::fs::write(&blob, b"two").unwrap();
+    assert_eq!(std::fs::read(&pointer).unwrap(), b"two");
+}
+
+/// An expired token does not stand between a person and a repository that is open to everyone; one that is not still
+/// says which token was refused.
+#[test]
+fn a_refused_token_is_left_out_where_the_repository_is_open() {
+    let (dir, hub) = (temp("expired"), FakeHub::start());
+    hub.add("org/open-GGUF", vec![file("o-Q8_0.gguf", &[4; 10], true), file("README.md", b"hello", false)], false);
+    hub.add("org/g-GGUF", vec![file("g-Q8_0.gguf", &[3; 10], true)], true);
+    let env = locations(&dir, &hub, &[("HF_TOKEN", "expired")]);
+    download(&env, "org/open-GGUF").unwrap();
+    let seen = hub.seen();
+    assert_eq!(seen.iter().filter(|s| s.auth).count(), 1, "sent once, refused, and not sent again: {seen:?}");
+    let refused = download(&env, "org/g-GGUF").unwrap_err().to_string();
+    assert!(refused.contains("access refused (401)") && refused.contains("the token in HF_TOKEN"), "{refused}");
 }
 
 #[test]

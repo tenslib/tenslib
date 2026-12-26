@@ -88,6 +88,8 @@
 //!   accesses Rust cannot see either (with the metal feature)
 //! - `kernels::metal::vision`: queueing a vision tower's kernels on an Apple GPU (with the metal feature)
 //! - `kernels::metal::inkling`: queueing inkling2_loop's kernels on an Apple GPU (with the metal feature)
+//! - `kernels::metal::nemochonk`: queueing nemochonk's kernels on an Apple GPU (with the metal feature)
+//! - `host`: asking Windows how much memory there is
 //! - `model::gpu::streaming`: letting the GPU copy model weights straight from CPU memory
 //! - `model::gpu::expert_cache`: the same for the experts a store on the GPU takes in as a reply goes
 //!
@@ -108,6 +110,10 @@ pub mod convert;
 pub mod draft_table;
 pub mod embedding;
 pub mod encoder;
+// The computer's memory, for tensrun: not an interface.
+#[doc(hidden)]
+#[allow(unsafe_code)]
+pub mod host;
 #[cfg(feature = "hub")]
 pub mod hub;
 // The arithmetic and the GPU kernels the models run on: the library's machinery, not an interface. Thread settings
