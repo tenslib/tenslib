@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "tenslib"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "fancy-regex",
  "half",
@@ -848,9 +848,9 @@ dependencies = [
 
 [[package]]
 name = "tenstok"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0a093ec6c321ca609a02cbc331f3b634183e1438243a4f81104b9e303a1250b"
+checksum = "e900e1b1a914fa38fa1adfd0172121af19a71098d4b4573a0347eb5f3b30ed7a"
 dependencies = [
  "fancy-regex",
  "serde_json",

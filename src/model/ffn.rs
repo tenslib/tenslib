@@ -91,21 +91,20 @@ impl Model {
     pub(super) fn feed_forward(&self, block: &Block, x: &mut [f32], n: usize) -> Result<()> {
         let c = &self.config;
         let embd = c.n_embd;
-        let gemma = c.arch.uses_gelu();
 
         let mut h = x.to_vec();
         residual_norm(&mut h, embd, c.norm_groups, c.eps, &block.ffn_norm);
         let mut f = match &block.ffn {
             Ffn::Dense { gate, up, down } => {
                 let [mut g, u] = apply_group(&h, n, [gate, up])?;
-                if gemma {
+                match c.arch.dense_gate() {
                     // gemma3 and gemma4 gate with GELU (its tanh form) where the others use SiLU: down of
                     // gelu(gate) * up, gemma4's with each block's own width.
                     // UPSTREAM llama.cpp f6d944f6d5d3 src/models/gemma3.cpp llama_model_gemma3::graph
                     // UPSTREAM llama.cpp f6d944f6d5d3 src/models/gemma4.cpp llama_model_gemma4::graph::graph
-                    kernels::geglu(&mut g, &u);
-                } else {
-                    kernels::swiglu(&mut g, &u);
+                    DenseGate::GeluTanh => kernels::geglu(&mut g, &u),
+                    DenseGate::GeluErf => kernels::geglu_erf(&mut g, &u),
+                    DenseGate::Silu => kernels::swiglu(&mut g, &u),
                 }
                 down.apply(&g, n)?
             }

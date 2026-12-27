@@ -23,6 +23,37 @@ kernel void vision_clamp(device const float* x [[buffer(0)]], device float* y [[
     }
 }
 
+// The exact GELU in float32: `kernels/gelu.rs`'s operations and its constants.
+static inline float gelu_erf32(float x) {
+    float a = fabs(x);
+    float t = 1.0f / (1.0f + 0.3f * a);
+    float q = 0.03840757f;
+    q = q * t + -0.1693083f;
+    q = q * t + 0.22895342f;
+    q = q * t + -0.076841444f;
+    q = q * t + 0.14276643f;
+    q = q * t + 0.094585404f;
+    q = q * t + 0.12194537f;
+    q = q * t + 0.11948419f;
+    q = q * t + 7.3731444e-6f;
+    q = q * def_exp(-0.5f * a * a);
+    return x < 0.0f ? x * q : x - x * q;
+}
+
+// The exact GELU gate, in place on g: g = gelu(g) * u.
+kernel void geglu_erf(device float* g [[buffer(0)]], device const float* u [[buffer(1)]],
+                      constant VisionCount& s [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < s.count) {
+        g[i] = gelu_erf32(g[i]) * u[i];
+    }
+}
+
+// The exact GELU, in place.
+kernel void vision_gelu_exact(device float* x [[buffer(0)]], constant VisionCount& s [[buffer(1)]],
+                              uint i [[thread_position_in_grid]]) {
+    if (i < s.count) x[i] = gelu_erf32(x[i]);
+}
+
 // The tower's GELU, in place: 0.5 * x * (1 + tanh(k * x * (1 + 0.044715 * x * x))), k = sqrt(2 / pi) (s.a).
 kernel void vision_gelu_tanh(device float* x [[buffer(0)]], constant VisionCount& s [[buffer(1)]],
                              uint i [[thread_position_in_grid]]) {

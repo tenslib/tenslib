@@ -453,8 +453,17 @@ const GRAMMAR_DRAFT_MOST: usize = DRAFT_MOST;
 const GRAMMAR_DRAFT_CHARS: usize = 96;
 const GRAMMAR_DRAFT_CONTEXT: usize = 512;
 
-/// The most tokens prompt lookup proposes at a time by default ([`SessionOptions::lookup`]): [`DRAFT_MOST`].
-pub const LOOKUP_TOKENS: usize = DRAFT_MOST;
+/// The most tokens prompt lookup proposes at a time, and by default ([`SessionOptions::lookup`]). The exact mode takes
+/// [`DRAFT_MOST`] at most.
+// DECISION: 48 in the fast mode, all at once after a long match (LOOKUP_LONG). Giving text back with a change (three edits of
+// about 350 tokens each, RTX 5060 Ti, tokens a second with runs up to 14, up to 48, and up to 48 with the long match):
+// Llama-3.1-8B 209, 248 and 346; gemma-4-26B IQ4_XS 259, 299 and 440. Questions the same within 0.5%, documents within 1%. Runs of 63
+// and 96 gave 1 to 13% more; a check of 64 tokens and more keeps no recurrent state after each token (`KvCache::rewind`).
+pub const LOOKUP_TOKENS: usize = 48;
+
+/// After this many tokens of the conversation's end that occurred before in the same order, prompt lookup proposes as many as it
+/// may at once: a run that long is text being copied. (After 8 edits were 1 to 8% faster and documents up to 1% slower.)
+const LOOKUP_LONG: usize = 12;
 
 /// The most tokens a draft table proposes at a time ([`SessionOptions::draft_tables`]).
 pub const DRAFT_TABLE_MOST: usize = 2;
@@ -2011,6 +2020,7 @@ impl Session {
             Projector::Qwen25Vl(_) => arch == crate::model::config::Architecture::Qwen2Vl,
             Projector::Gemma4(_) => arch == crate::model::config::Architecture::Gemma4,
             Projector::Pixtral(_) => arch == crate::model::config::Architecture::Nemochonk,
+            Projector::Muse(_) => arch == crate::model::config::Architecture::MuseGlimmer,
         };
         if !fits {
             return Err(bad(format!("this projector is not one for a {} model", arch.name())));
@@ -2603,17 +2613,22 @@ impl Session {
         }
         // Prompt lookup's checks are calls of several tokens, as a draft's are, and refused where those cost what they save:
         // the same rules as for a draft model (`open_draft`), and a recurrent state kept after each token.
-        let mut lookup = options.lookup.unwrap_or(0).min(DRAFT_MOST);
+        let most = match options.precision {
+            crate::model::Precision::Exact => DRAFT_MOST,
+            _ => LOOKUP_TOKENS,
+        };
+        let mut lookup = options.lookup.unwrap_or(0).min(most);
         if mtp.is_some() {
             lookup = 0;
         }
         if lookup > 0 {
             let whole = model.gpu_forward_enabled() && cache.is_on_gpu();
             let exact = options.precision == crate::model::Precision::Exact;
-            // On mixtures that keep several GiB of their experts on the CPU, the whole pass on the GPU, even a reply
-            // that repeats a list three times (the best case for lookup) is generated 3 to 11% slower with lookup in
-            // the exact mode, and from no faster to about a fifth faster in the fast mode. So in the exact mode
-            // experts held on the CPU count as the model's products there do.
+            // On mixtures that keep some of their experts on the CPU, the whole pass on the GPU, a check needs the experts of
+            // several tokens, and the more of them there are the more are missing from the GPU. The exact mode was 3 to 11%
+            // slower with lookup even on a reply that repeats a list three times. In the fast mode, since the GPU keeps the
+            // experts in use (2026-12-27, edits as in LOOKUP_TOKENS, tokens a second without and with lookup): Qwen3-30B-A3B
+            // Q4_K_M 121 and 92, gemma-4-26B IQ4_XS with 7 GiB 74 and 55; no better with longer runs, or after long matches alone.
             let why = if draft.is_some() {
                 Some("the draft model proposes".to_string())
             } else if exact && (!whole || model.experts_held_on_cpu()) {
@@ -2622,7 +2637,7 @@ impl Session {
                      and some of this model's run there"
                         .to_string(),
                 )
-            } else if model.config().n_expert > 0 && !whole {
+            } else if model.config().n_expert > 0 && (!whole || model.experts_held_on_cpu()) {
                 Some("this mixture's experts are not all on the GPU, and a check reads several tokens' experts".into())
             } else if !cache.prepare_rewind(lookup + 1)? {
                 Some("the recurrent states could not be kept after each proposed token".into())
@@ -3508,8 +3523,10 @@ impl Session {
         let n_vocab = self.model.config().n_vocab;
         let Some(draft) = self.draft.as_mut() else {
             let context: Vec<u32> = self.cached.iter().copied().chain([last]).collect();
-            let found = lookup_proposals(&context, count.min(self.lookup_run));
+            let found = lookup_proposals(&context, count.min(self.lookup_run), count.min(self.lookup));
             if !found.is_empty() {
+                // A long match's run stands for those that would have led up to it.
+                self.lookup_run = self.lookup_run.max(found.len());
                 return Ok(found);
             }
             let (most, share, product) = draft_table_settings();
@@ -4844,10 +4861,16 @@ impl crate::embedding::Embedder for Session {
     }
 }
 
+/// How many tokens before `at` in `context` are the ones before its end, in the same order, counted up to `most`.
+fn matched_before(context: &[u32], at: usize, most: usize) -> usize {
+    context[..at].iter().rev().zip(context.iter().rev()).take(most).take_while(|(a, b)| a == b).count()
+}
+
 /// Prompt lookup's proposals ([`SessionOptions::lookup`]): the tokens that followed the latest earlier occurrence of the
 /// last `n` tokens of `context`, for `n` from [`LOOKUP_LONGEST`] down to [`LOOKUP_SHORTEST`] (the longest that occurred),
-/// at most `count` of them; none where no run of them occurred before.
-fn lookup_proposals(context: &[u32], count: usize) -> Vec<u32> {
+/// at most `count` of them, or `long_count` where at least [`LOOKUP_LONG`] tokens match; none where no run of them occurred
+/// before.
+fn lookup_proposals(context: &[u32], count: usize, long_count: usize) -> Vec<u32> {
     let len = context.len();
     for n in (LOOKUP_SHORTEST..=LOOKUP_LONGEST).rev() {
         if len <= n {
@@ -4857,6 +4880,7 @@ fn lookup_proposals(context: &[u32], count: usize) -> Vec<u32> {
         // The latest start i < len - n with context[i..i + n] == tail.
         if let Some(i) = (0..len - n).rev().find(|&i| &context[i..i + n] == tail) {
             let from = i + n;
+            let count = if matched_before(context, from, LOOKUP_LONG) == LOOKUP_LONG { long_count } else { count };
             return context[from..(from + count).min(len)].to_vec();
         }
     }
@@ -4927,6 +4951,7 @@ mod tests {
     fn lookup_proposes_what_followed_the_last_time() {
         // ... 1 2 3 4 [5 6 7] ... 9 2 3 4 -> the tail "2 3 4" was last followed by 5 6 7.
         let c = [1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 4];
+        let lookup_proposals = |context: &[u32], count| super::lookup_proposals(context, count, count);
         assert_eq!(lookup_proposals(&c, 3), [5, 6, 7]);
         assert_eq!(lookup_proposals(&c, 20), [5, 6, 7, 8, 9, 2, 3, 4]);
         // The latest occurrence wins: "0 1 2" was followed by 3, then later by 9.
@@ -4937,6 +4962,10 @@ mod tests {
         assert_eq!(lookup_proposals(&[7, 1, 2, 4, 1, 2, 5, 7, 1, 2], 1), [4]);
         assert!(lookup_proposals(&[1, 2, 3, 4], 4).is_empty());
         assert!(lookup_proposals(&[5], 4).is_empty());
+        // Copied text: from the twelfth token that matches on, as many as may be proposed at once.
+        let copied = |matching: u32| -> Vec<u32> { (0..60).chain([99]).chain(20..20 + matching).collect() };
+        assert_eq!(super::lookup_proposals(&copied(11), 2, 9), [31, 32]);
+        assert_eq!(super::lookup_proposals(&copied(12), 2, 9), (32..41).collect::<Vec<_>>());
     }
 
     #[test]

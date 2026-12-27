@@ -271,7 +271,7 @@ mod tests {
     }
 
     fn held(rows: usize, cols: usize) -> Option<Picture> {
-        let image = Arc::new(Image { width: 1, height: 1, rgb: vec![0; 3] });
+        let image = Arc::new(Image { width: 1, height: 1, rgb: vec![0; 3], alpha: None });
         let embeddings = Embeddings { rows, cols, width: 2, values: vec![0.0; rows * cols * 2] };
         Some(Picture { image, embeddings, placing: Placing::Grid })
     }

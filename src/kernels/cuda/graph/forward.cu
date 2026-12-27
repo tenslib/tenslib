@@ -2601,6 +2601,37 @@ extern "C" __global__ void vision_clamp_in_place(float* x, u64 count, float low,
     }
 }
 
+// The exact GELU in float32: `kernels/gelu.rs`'s operations and its constants.
+static __device__ inline float gelu_erf32(float x) {
+    float a = fabsf(x);
+    float t = 1.0f / (1.0f + 0.3f * a);
+    float q = 0.03840757f;
+    q = q * t + -0.1693083f;
+    q = q * t + 0.22895342f;
+    q = q * t + -0.076841444f;
+    q = q * t + 0.14276643f;
+    q = q * t + 0.094585404f;
+    q = q * t + 0.12194537f;
+    q = q * t + 0.11948419f;
+    q = q * t + 7.3731444e-6f;
+    q = q * def_exp(-0.5f * a * a);
+    return x < 0.0f ? x * q : x - x * q;
+}
+
+// The exact GELU gate, in place on g: g = gelu(g) * u.
+extern "C" __global__ void geglu_erf(float* g, const float* u, u64 count) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        g[i] = gelu_erf32(g[i]) * u[i];
+    }
+}
+
+// The exact GELU, in place.
+extern "C" __global__ void vision_gelu_exact(float* x, u64 count) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) x[i] = gelu_erf32(x[i]);
+}
+
 // The tower's GELU, in place: 0.5 * x * (1 + tanh(k * x * (1 + 0.044715 * x * x))), k = sqrt(2 / pi) as the CPU
 // has it (passed in). `geglu` without the second factor.
 extern "C" __global__ void vision_gelu_tanh(float* x, u64 count, float k) {

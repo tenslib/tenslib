@@ -57,9 +57,10 @@ struct Taps {
 
 /// The integer weights of every output position of an axis resized from `n_in` to `n_out`, and their precision
 /// (the number of bits a sum of products is shifted by).
-fn axis_taps(n_in: usize, n_out: usize) -> (Vec<Taps>, u32) {
+fn axis_taps(n_in: usize, n_out: usize, filter: Filter) -> (Vec<Taps>, u32) {
     let scale = n_in as f64 / n_out as f64;
-    let support = if scale >= 1.0 { 2.0 * scale } else { 2.0 };
+    let reach = if filter == Filter::Bicubic { 2.0 } else { 3.0 };
+    let support = if scale >= 1.0 { reach * scale } else { reach };
     let most = support.ceil() as usize * 2 + 1;
     let inverse = if scale >= 1.0 { 1.0 / scale } else { 1.0 };
     let mut largest = 0.0f64;
@@ -70,8 +71,13 @@ fn axis_taps(n_in: usize, n_out: usize) -> (Vec<Taps>, u32) {
             let first = ((center - support + 0.5) as i64).max(0) as usize;
             let end = ((center + support + 0.5) as i64).min(n_in as i64);
             let count = (end - first as i64).clamp(0, most as i64) as usize;
-            let mut weights: Vec<f64> =
-                (0..count).map(|j| cubic(((j + first) as f64 - center + 0.5) * inverse)).collect();
+            // The cubic's sources multiply by the inverse scale and Lanczos's divide by the scale, which can differ in the
+            // last bit.
+            let weight = |away: f64| match filter {
+                Filter::Bicubic => cubic(away * inverse),
+                _ => lanczos(away / scale.max(1.0)),
+            };
+            let mut weights: Vec<f64> = (0..count).map(|j| weight((j + first) as f64 - center + 0.5)).collect();
             // Summed in order, as the source does: the order decides the last bit.
             let total = weights.iter().fold(0.0, |sum, w| sum + w);
             if total != 0.0 {
@@ -83,7 +89,7 @@ fn axis_taps(n_in: usize, n_out: usize) -> (Vec<Taps>, u32) {
             (first, weights)
         })
         .collect();
-    let mut precision = 0u32;
+    let mut precision = if filter == Filter::LanczosPillow { 22 } else { 0 };
     while precision < 22 && ((0.5 + largest * f64::from(1u32 << (precision + 1))) as i64) < (1 << 15) {
         precision += 1;
     }
@@ -99,6 +105,24 @@ fn axis_taps(n_in: usize, n_out: usize) -> (Vec<Taps>, u32) {
         })
         .collect();
     (taps, precision)
+}
+
+/// The filter a picture is resized with, each widened by the scale where it is reduced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Filter {
+    /// torchvision's bicubic for 8-bit pictures: weights of 16 bits.
+    Bicubic,
+    /// torchvision's Lanczos (a = 3) for them, the same way.
+    Lanczos,
+    /// Pillow's Lanczos: weights of 22 bits after the point.
+    LanczosPillow,
+}
+
+/// The Lanczos window of size 3 at `x`.
+fn lanczos(x: f64) -> f64 {
+    // The weights are rounded to 22 bits at most, so the last bit of the platform's sine does not matter.
+    let sinc = |v: f64| if v == 0.0 { 1.0 } else { (v * std::f64::consts::PI).sin() / (v * std::f64::consts::PI) };
+    if (-3.0..3.0).contains(&x) { sinc(x) * sinc(x / 3.0) } else { 0.0 }
 }
 
 /// One value of the result: the weighted sum of `values` (every `step`-th of them from `start`), rounded and
@@ -125,13 +149,30 @@ pub fn resize_bicubic_aa(
     to_height: usize,
     to_width: usize,
 ) -> Vec<u8> {
+    resize(pixels, height, width, channels, to_height, to_width, Filter::Bicubic)
+}
+
+/// [`resize_bicubic_aa`] with a filter of choice.
+///
+/// # Panics
+///
+/// As [`resize_bicubic_aa`].
+pub(crate) fn resize(
+    pixels: &[u8],
+    height: usize,
+    width: usize,
+    channels: usize,
+    to_height: usize,
+    to_width: usize,
+    filter: Filter,
+) -> Vec<u8> {
     assert_eq!(pixels.len(), height * width * channels, "the pixels are not height x width x channels");
     assert!(height > 0 && width > 0 && to_height > 0 && to_width > 0, "an image side of zero");
     // Across each row.
     let rows = if to_width == width {
         pixels.to_vec()
     } else {
-        let (taps, precision) = axis_taps(width, to_width);
+        let (taps, precision) = axis_taps(width, to_width, filter);
         let mut out = vec![0u8; height * to_width * channels];
         for (y, row) in out.chunks_exact_mut(to_width * channels).enumerate() {
             let from = &pixels[y * width * channels..(y + 1) * width * channels];
@@ -147,7 +188,7 @@ pub fn resize_bicubic_aa(
         return rows;
     }
     // Down each column.
-    let (taps, precision) = axis_taps(height, to_height);
+    let (taps, precision) = axis_taps(height, to_height, filter);
     let stride = to_width * channels;
     let mut out = vec![0u8; to_height * stride];
     for (row, taps) in out.chunks_exact_mut(stride).zip(&taps) {

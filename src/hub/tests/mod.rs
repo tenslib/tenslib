@@ -360,6 +360,16 @@ fn a_stopped_download_keeps_what_arrived_and_resumes() {
         .map(|e| e.metadata().unwrap().len())
         .collect();
     assert!(partial.len() == 1 && partial[0] > 0 && partial[0] < bytes.len() as u64, "{partial:?}");
-    let (path, _) = download(&l, "org/big-GGUF:Q8_0").unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    // The rest came in a second run, so the whole file is read through to check it; a file that comes in one run is not.
+    let read_again = |name: &str| {
+        let mut again = false;
+        let hub = Hub::new(&l);
+        let path =
+            hub.download(&HubRef::parse(name).unwrap(), &mut |p| again |= matches!(p, Progress::Checking { .. }));
+        assert_eq!(std::fs::read(path.unwrap()).unwrap(), bytes);
+        again
+    };
+    assert!(read_again("org/big-GGUF:Q8_0"));
+    hub.add("org/one-GGUF", vec![file("one-Q8_0.gguf", &bytes, true)], false);
+    assert!(!read_again("org/one-GGUF:Q8_0"));
 }

@@ -45,6 +45,9 @@ pub use tensmath::ops::{
     rope_table, rope_table_multi, silu, situ, softmax, softmax_with_sink, swiglu, swiglu_oai,
 };
 pub use tensmath::{dot, hadamard, math, packed, packing, pool};
+// The exact GELU gate in float32, the same bits on every device.
+mod gelu;
+pub use gelu::{geglu_erf, gelu_exact};
 
 pub use dot::dot;
 // The two modes of a product (exact, the same bits on every device; fast, llama.cpp's packed 8-bit products),

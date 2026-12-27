@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.6.1
+
+- **Pictures for Muse Glimmer** (`muse-glimmer`, 1.5 and 1.0), with its projector file or from its Hugging Face directory, on the processor, NVIDIA GPUs
+  and Macs, the same bits on all three. A picture of 672 x 480 pixels takes about a second on an RTX 5060 Ti and 8 on an M6. (1.0's was
+  not run.)
+- **Prompt lookup proposes up to 48 tokens at once in the fast mode** (`LOOKUP_TOKENS`, was 14), after 12 tokens in a row that were in the
+  conversation before. Giving a text back with changes, RTX 5060 Ti, tokens a second before and after: gemma-4-26B IQ4_XS 259 to 440,
+  Llama-3.1-8B 209 to 346. The exact mode keeps its 14.
+- **Fixed: prompt lookup was used by mixtures with some of their experts off the GPU, and made them slower** (since 0.4.0's stores of
+  experts): Qwen3-30B-A3B Q4_K_M giving a text back 92 tokens a second, and 121 without it, as it is now.
+- **Spark X2.5 follows its publisher's model more closely**: its feed-forward uses the exact GELU, where it was the usual
+  approximation. Replies can differ in places from before. The results are still the same on the processor, NVIDIA GPUs and Macs.
+- **NemoChonk sees a transparent picture on white**, as its publisher's own code has it, and not on whatever colour the file holds
+  under the transparency (often black).
+- **Words with accents and other scripts are cut as the vocabularies mean** (tenstok 0.4.1), for Mistral's, gpt-oss's, Kimi K2's and about
+  twenty other kinds.
+- On Windows a model downloaded over an SSH connection was not found again, where Developer Mode is on: Windows follows no symbolic
+  links there. It is a hard link then.
+- **A download is checked while it arrives**, so there is no wait at its end. One that was interrupted and goes on in a later run is
+  still read through once.
+
 ## 0.6.0
 
 - **NemoChonk Nano** (`nemochonk`, also called Mistral 5 Nano), from GGUF files. It runs on the processor, on

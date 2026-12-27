@@ -239,8 +239,8 @@ impl Model {
                 let (cw, hv) = (ssm.conv_width() as u64, ssm.n_v_heads as u64);
                 let grouped =
                     if arch == Architecture::Qwen3Next { Some(loader.qwen3next_linear(il, &ssm)?) } else { None };
-                // qwen4exp files, and qwen35 and qwen35moe files from the converter at llama.cpp f6d944f6d5d3,
-                // join `attn_qkv` and `attn_gate` into one tensor `attn_qkv_gate` (the Q, K, V rows, then the z
+                // qwen4exp files, and qwen35 files from llama.cpp's converter since f6d944f6d5d3 and qwen35moe files
+                // since 9835ebd03ce7, join `attn_qkv` and `attn_gate` into one tensor `attn_qkv_gate` (the Q, K, V rows, then the z
                 // rows), and `ssm_beta` and `ssm_alpha` into `ssm_beta_alpha` (all beta rows, then all alpha rows);
                 // older files keep them apart. Both forms are read.
                 // UPSTREAM llama.cpp f6d944f6d5d3 src/models/qwen4exp.cpp llama_model_qwen4exp::load_arch_tensors

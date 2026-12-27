@@ -480,6 +480,14 @@ impl VisionGpu for Gpu {
         super::vision::gelu_tanh(self, x, count)
     }
 
+    fn geglu_erf(&self, g: &mut GpuBuffer, u: &GpuBuffer, count: usize) -> Result<()> {
+        super::vision::geglu_erf(self, g, u, count)
+    }
+
+    fn vision_gelu_exact(&self, x: &mut GpuBuffer, count: usize) -> Result<()> {
+        super::vision::gelu_exact(self, x, count)
+    }
+
     fn vision_geglu(&self, g: &mut GpuBuffer, u: &GpuBuffer, count: usize) -> Result<()> {
         Ok(self.gate(g, 0, u, 0, count, Some((2.0 / std::f32::consts::PI).sqrt()))?)
     }

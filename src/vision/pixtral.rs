@@ -243,7 +243,8 @@ impl Tower {
     /// The picture as the tower reads it: resized ([`resize_cubic`]), then each value `(v / 255 - mean) / std`.
     pub fn preprocess(&self, image: &Image) -> Pixels {
         let (height, width) = self.size(image.height, image.width);
-        let resized = resize_cubic(image, height, width);
+        // White behind a transparent picture, as the publisher's own preprocessing has it.
+        let resized = resize_cubic(&image.over_white(), height, width);
         let mut values = vec![0.0f32; 3 * height * width];
         for (c, plane) in values.chunks_exact_mut(height * width).enumerate() {
             for (value, pixel) in plane.iter_mut().zip(resized.as_chunks::<3>().0) {
@@ -534,7 +535,7 @@ mod tests {
     /// order and its ends near the picture's (the cubic goes past them a little, which is not cut off).
     #[test]
     fn the_cubic_resize_keeps_what_it_should() {
-        let picture = |height: usize, width: usize, rgb: Vec<u8>| Image { height, width, rgb };
+        let picture = |height: usize, width: usize, rgb: Vec<u8>| Image { height, width, rgb, alpha: None };
         let ramp = picture(1, 4, [0u8, 80, 160, 240].iter().flat_map(|&v| [v; 3]).collect());
         assert_eq!(resize_cubic(&ramp, 1, 4)[..6], [0.0, 0.0, 0.0, 80.0, 80.0, 80.0]);
         let flat = picture(3, 5, vec![77; 45]);

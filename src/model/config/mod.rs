@@ -31,6 +31,7 @@ use std::path::Path;
 mod arch;
 mod archs;
 pub use arch::Architecture;
+pub(crate) use arch::DenseGate;
 pub(crate) use archs::ASSISTANT_KEY;
 use archs::*;
 

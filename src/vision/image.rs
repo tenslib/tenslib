@@ -16,6 +16,9 @@
 //! high byte. Where they differ, it takes the high byte for 16-bit grey too, and applies the EXIF orientation as
 //! transformers' `load_image` and image viewers do (stb_image does not apply it).
 //!
+//! The transparency is kept beside the pixels, since Mistral's own preprocessing puts white behind a picture:
+//! `Image::over_white`, for its towers alone.
+//!
 //! The JPEG decoder here is zune-jpeg. JPEG leaves the rounding of its inverse transform and the upsampling of
 //! its colour planes to the decoder, so Pillow's (libjpeg-turbo) and stb_image can differ from it
 //! by a level or two in some pixels. A PNG's pixels are the same everywhere.
@@ -35,6 +38,8 @@ pub struct Image {
     pub(crate) height: usize,
     /// `height * width * 3` bytes, row after row from the top.
     pub(crate) rgb: Vec<u8>,
+    /// How opaque each pixel is, 0 to 255 (`height * width` bytes), where the file says so and a pixel is not opaque.
+    pub(crate) alpha: Option<Vec<u8>>,
 }
 
 fn unreadable(detail: String) -> Error {
@@ -86,6 +91,13 @@ impl Image {
             reader.next_frame(&mut pixels).map_err(|e| unreadable(format!("the PNG image cannot be read: {e}")))?;
         pixels.truncate(frame.buffer_size());
         let (width, height) = (frame.width as usize, frame.height as usize);
+        // A PNG of full colour that names one colour as transparent is taken as opaque, as Pillow does.
+        let named = reader.info().color_type == png::ColorType::Rgb;
+        let alpha: Option<Vec<u8>> = match frame.color_type {
+            png::ColorType::Rgba if !named => Some(pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect()),
+            png::ColorType::GrayscaleAlpha => Some(pixels.as_chunks::<2>().0.iter().map(|p| p[1]).collect()),
+            _ => None,
+        };
         let rgb: Vec<u8> = match frame.color_type {
             png::ColorType::Rgb => pixels,
             png::ColorType::Rgba => pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(),
@@ -95,7 +107,8 @@ impl Image {
             }
             png::ColorType::Indexed => return Err(unreadable("the PNG image's palette was not looked up".into())),
         };
-        Self::of(width, height, rgb)
+        let image = Self::of(width, height, rgb)?;
+        Ok(Self { alpha: alpha.filter(|alpha| alpha.iter().any(|&a| a != 255)), ..image })
     }
 
     fn decode_jpeg(bytes: &[u8]) -> Result<Self> {
@@ -130,6 +143,7 @@ impl Image {
         // Orientations 5 to 8 swap the sides.
         let (width, height) = if orientation >= 5 { (h, w) } else { (w, h) };
         let mut rgb = Vec::with_capacity(self.rgb.len());
+        let mut alpha = self.alpha.as_ref().map(|alpha| Vec::with_capacity(alpha.len()));
         for y in 0..height {
             for x in 0..width {
                 // The pixel of the stored picture that comes to (x, y).
@@ -143,16 +157,38 @@ impl Image {
                     _ => (x, w - 1 - y),
                 };
                 rgb.extend_from_slice(&self.rgb[(from_y * w + from_x) * 3..][..3]);
+                if let (Some(to), Some(from)) = (&mut alpha, &self.alpha) {
+                    to.push(from[from_y * w + from_x]);
+                }
             }
         }
-        Self { width, height, rgb }
+        Self { width, height, rgb, alpha }
+    }
+
+    /// The picture with white behind it: each value `v` of a pixel with opacity `a` becomes
+    /// `(v * a + 255 * (255 - a)) / 255`, rounded to the nearest. The same picture where every pixel is opaque.
+    ///
+    /// Dropping the transparency instead shows the model whatever colour the file has under it, often black: dark writing
+    /// on a transparent background would be black on black.
+    // UPSTREAM mistral_common v1.13.1 src/mistral_common/tokens/tokenizers/image.py _convert_to_rgb (Pillow's paste with
+    // the picture as its own mask)
+    pub(crate) fn over_white(&self) -> std::borrow::Cow<'_, Self> {
+        let Some(alpha) = &self.alpha else { return std::borrow::Cow::Borrowed(self) };
+        let mut rgb = self.rgb.clone();
+        for (pixel, &a) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(alpha) {
+            let a = u32::from(a);
+            for v in pixel {
+                *v = ((u32::from(*v) * a + 255 * (255 - a) + 127) / 255) as u8;
+            }
+        }
+        std::borrow::Cow::Owned(Self { rgb, alpha: None, ..*self })
     }
 
     fn of(width: usize, height: usize, rgb: Vec<u8>) -> Result<Self> {
         if width == 0 || height == 0 || width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
             return Err(unreadable(format!("the image's pixels do not fit its size of {width} x {height}")));
         }
-        Ok(Self { width, height, rgb })
+        Ok(Self { width, height, rgb, alpha: None })
     }
 
     /// A picture from its pixels: `height` rows of `width` pixels, each a red, a green and a blue byte, row after
@@ -272,7 +308,7 @@ mod tests {
     /// A picture of 3 x 2 pixels, each its own shade: a b c over d e f.
     fn picture() -> Image {
         let rgb = (b'a'..=b'f').flat_map(|v| [v, v, v]).collect();
-        Image { width: 3, height: 2, rgb }
+        Image { width: 3, height: 2, rgb, alpha: None }
     }
 
     fn shades(image: &Image) -> String {
@@ -295,6 +331,33 @@ mod tests {
         assert_eq!(turned(7), "fc/eb/da");
         assert_eq!(turned(8), "cf/be/ad");
         assert_eq!(turned(9), "abc/def");
+    }
+
+    /// White comes behind a transparent picture, turned with it, and only where asked: the pixels stay as the file has
+    /// them. The values are Pillow's (its paste rounds `v * a + 255 * (255 - a)` over 255 to the nearest).
+    #[test]
+    fn white_comes_behind_a_transparent_picture() {
+        let png = |color: png::ColorType, data: &[u8], palette: Option<(&[u8], &[u8])>| {
+            let mut file = Vec::new();
+            let mut encoder = png::Encoder::new(&mut file, 2, 1);
+            encoder.set_color(color);
+            if let Some((colours, opacity)) = palette {
+                encoder.set_palette(colours.to_vec());
+                encoder.set_trns(opacity.to_vec());
+            }
+            encoder.write_header().unwrap().write_image_data(data).unwrap();
+            file
+        };
+        let image = Image::decode(&png(png::ColorType::Rgba, &[0, 10, 200, 0, 0, 10, 200, 128], None)).unwrap();
+        assert_eq!(image.rgb, [0, 10, 200, 0, 10, 200]);
+        assert_eq!(image.over_white().rgb, [255, 255, 255, 127, 132, 227]);
+        assert_eq!(image.clone().turned(2).over_white().rgb, [127, 132, 227, 255, 255, 255]);
+        let grey = Image::decode(&png(png::ColorType::GrayscaleAlpha, &[40, 255, 40, 0], None)).unwrap();
+        assert_eq!(grey.over_white().rgb, [40, 40, 40, 255, 255, 255]);
+        let looked_up = png(png::ColorType::Indexed, &[0, 1], Some((&[1, 2, 3, 4, 5, 6], &[255, 0])));
+        assert_eq!(Image::decode(&looked_up).unwrap().over_white().rgb, [1, 2, 3, 255, 255, 255]);
+        let opaque = Image::decode(&png(png::ColorType::Rgba, &[1, 2, 3, 255, 4, 5, 6, 255], None)).unwrap();
+        assert_eq!((opaque.alpha.is_none(), &opaque.over_white().rgb), (true, &opaque.rgb));
     }
 
     /// The orientation is found in a JPEG's Exif segment and in a PNG's eXIf chunk, in either byte order, and a

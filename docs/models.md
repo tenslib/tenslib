@@ -23,7 +23,7 @@ instead. They're marked with a star.
 | DeepSeek-V4, V4.1 and GLM-5.3-Flash * | yes | yes |
 | LFM2, LFM2.5, LFM3 | yes | yes |
 | Granite 3 and 4 (dense) | yes | yes |
-| Muse Glimmer (text), Nemotron 3.5 Lightning (text) | yes | yes |
+| Muse Glimmer, Nemotron 3.5 Lightning (text) | yes | yes |
 | NemoChonk Nano, also called Mistral 5 Nano | yes | not yet |
 | Inkling-2-Mini | yes | yes |
 | SmolLM3, Spark X2.5, K2-Horizon (dense), Mellum2, Flint, Ling 3.0 | yes | yes |
@@ -34,7 +34,7 @@ instead. They're marked with a star.
 
 "Yes" doesn't mean every file of it works. The [details for each model](#details-for-each-model) are further down.
 
-**Pictures** work with Qwen4-35B-A3B, NemoChonk Nano, Qwen 3.5, Qwen3-VL, Qwen2.5-VL and Gemma 4 (E2B, E4B and the larger ones), using a projector file or the Hugging Face folder.
+**Pictures** work with Qwen4-35B-A3B, NemoChonk Nano, Muse Glimmer 1.5, Qwen 3.5, Qwen3-VL, Qwen2.5-VL and Gemma 4 (E2B, E4B and the larger ones), using a projector file or the Hugging Face folder.
 Audio and video don't work yet.
 
 ## Files
@@ -139,6 +139,9 @@ This is for when you want to know exactly what's covered, or you're working on t
 - **LFM2 and LFM2.5** (`lfm2`, `lfm2moe`): with and without experts. They use short convolutions with a small running state.
 - **Ling 3.0** (`bailingmoe3`): mostly linear attention, with latent attention in every fourth block, and experts.
 - **Muse Glimmer** (`muse-glimmer`): checked on the 30B at 4 bits, and a tiny model.
+  - Pictures work, using the projector file published beside it or the Hugging Face folder (1.5 checked; 1.0's picture part is written
+    but not run). A 672 x 480 picture takes about 1 second on my RTX 5060 Ti and 8 on an M6. It read 21 of 23 pieces of writing in
+    made-up pictures.
 - **Nemotron 3.5 Lightning** (`nemotron_h_moe`): a mix of Mamba-2, attention and expert blocks. The cache is always 16-bit on a graphics card.
   Files whose experts take a smaller (latent) input are refused for now.
 - **NemoChonk Nano** (`nemochonk`): 95 billion weights, with 512 small experts in most blocks, of which 10 are used for each token.

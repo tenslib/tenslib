@@ -694,6 +694,12 @@ pub(crate) trait VisionGpu {
     /// The tower's GELU in place for `count` values.
     fn vision_gelu_tanh(&self, x: &mut GpuBuffer, count: usize) -> Result<()>;
 
+    /// [`super::geglu_erf`]: `g = gelu(g) * u` with the exact GELU, in place on `g`, for `count` values.
+    fn geglu_erf(&self, g: &mut GpuBuffer, u: &GpuBuffer, count: usize) -> Result<()>;
+
+    /// [`super::gelu_exact`], in place for `count` values.
+    fn vision_gelu_exact(&self, x: &mut GpuBuffer, count: usize) -> Result<()>;
+
     /// `geglu`: `g = gelu(g) * u` in place on `g`, for `count` values.
     fn vision_geglu(&self, g: &mut GpuBuffer, u: &GpuBuffer, count: usize) -> Result<()>;
 

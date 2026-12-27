@@ -63,6 +63,19 @@ pub(super) fn clamp(gpu: &Gpu, x: &GpuBuffer, y: &GpuBuffer, count: usize, low: 
     unsafe { each(gpu, "vision_clamp", count, &[(x, 0), (y, 0)], &count_bytes(count, 1, low, high)?) }
 }
 
+pub(super) fn geglu_erf(gpu: &Gpu, g: &mut GpuBuffer, u: &GpuBuffer, count: usize) -> Result<()> {
+    need(g, count)?;
+    need(u, count)?;
+    // SAFETY: geglu_erf(g, u, VisionCount): `count` floats of each (checked).
+    unsafe { each(gpu, "geglu_erf", count, &[(g, 0), (u, 0)], &count_bytes(count, 1, 0.0, 0.0)?) }
+}
+
+pub(super) fn gelu_exact(gpu: &Gpu, x: &mut GpuBuffer, count: usize) -> Result<()> {
+    need(x, count)?;
+    // SAFETY: vision_gelu_exact(x, VisionCount): `count` floats of x (checked).
+    unsafe { each(gpu, "vision_gelu_exact", count, &[(x, 0)], &count_bytes(count, 1, 0.0, 0.0)?) }
+}
+
 pub(super) fn gelu_tanh(gpu: &Gpu, x: &mut GpuBuffer, count: usize) -> Result<()> {
     need(x, count)?;
     let k = (2.0 / std::f32::consts::PI).sqrt();
@@ -340,6 +353,16 @@ mod tests {
         let mut xg = put(&gpu, &x);
         gpu.vision_gelu_tanh(xg.buffer_mut(), x.len()).unwrap();
         assert_same_bits("gelu", &back(&gpu, xg.buffer(), x.len()), &want);
+        let u = floats(5, 5000, 2.0);
+        let mut want = x.clone();
+        crate::kernels::geglu_erf(&mut want, &u);
+        let (mut xg, ug) = (put(&gpu, &x), put(&gpu, &u));
+        gpu.geglu_erf(xg.buffer_mut(), ug.buffer(), x.len()).unwrap();
+        assert_same_bits("exact gelu", &back(&gpu, xg.buffer(), x.len()), &want);
+        let (mut want, mut xg) = (x.clone(), put(&gpu, &x));
+        crate::kernels::gelu_exact(&mut want);
+        gpu.vision_gelu_exact(xg.buffer_mut(), x.len()).unwrap();
+        assert_same_bits("exact gelu, no gate", &back(&gpu, xg.buffer(), x.len()), &want);
         let bias = floats(4, 100, 1.0);
         let want: Vec<f32> = x.iter().enumerate().map(|(i, v)| v + bias[i % 100]).collect();
         let mut xg = put(&gpu, &x);

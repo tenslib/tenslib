@@ -2,14 +2,33 @@
 //! and `Model::moe`.
 
 use super::*;
+use crate::model::config::DenseGate;
 
 /// Up to how many tokens a call's experts run token by token in the exact mode (`Model::experts_on_gpu`).
 const BY_TOKEN_EXACT: usize = 16;
 /// Up to how many tokens a call's experts run token by token in the fast mode (`Model::experts_on_gpu`).
 const BY_TOKEN_FAST: usize = 8;
 
+/// The dense feed-forward's gate for `count` values, in place on `gt`.
+fn dense_gate(
+    gpu: &Gpu,
+    gt: &mut crate::kernels::gpu::pool::PooledBuffer,
+    up: &crate::kernels::gpu::pool::PooledBuffer,
+    count: usize,
+    act: DenseGate,
+) -> Result<()> {
+    match act {
+        DenseGate::GeluErf => gpu.geglu_erf(gt.buffer_mut(), up.buffer(), count),
+        DenseGate::Silu => Ok(gpu.gate(gt.buffer_mut(), 0, up.buffer(), 0, count, None)?),
+        // The constant as the CPU computes it.
+        DenseGate::GeluTanh => {
+            Ok(gpu.gate(gt.buffer_mut(), 0, up.buffer(), 0, count, Some((2.0 / std::f32::consts::PI).sqrt()))?)
+        }
+    }
+}
+
 impl Model {
-    /// The dense feed-forward's last two steps for `m` tokens: `gate(gt, up)` (swiglu, or gemma's geglu with `gelu`), then
+    /// The dense feed-forward's last two steps for `m` tokens: the gate `act` of `gt` and `up`, then
     /// the down projection `down` = (weights, bias, affine, scale) into `o` from element `o_at`, rows of `embd`.
     ///
     /// In the fast mode, where the down projection reads packed activations (`Gpu::products_fast_cover`), the swiglu and
@@ -24,7 +43,7 @@ impl Model {
         up: &crate::kernels::gpu::pool::PooledBuffer,
         m: usize,
         ff: usize,
-        gelu: Option<f32>,
+        act: DenseGate,
         down: (&Weights, Option<&GpuVec>, bool, f32),
         o: &mut crate::kernels::gpu::GpuBuffer,
         o_at: usize,
@@ -33,8 +52,8 @@ impl Model {
         let (wd, bd, affine, sd) = down;
         // Not for a down projection the 4-bit prompt mode takes, which packs the gated values itself.
         let fp4 = self.fp4_prompts && m >= crate::model::FP4_FROM_TOKENS;
-        let fused = match (gelu, wd.gpu.as_deref()) {
-            (None, Some(w))
+        let fused = match (act, wd.gpu.as_deref()) {
+            (DenseGate::Silu, Some(w))
                 if self.precision == crate::model::Precision::Fast && !(fp4 && gpu.fp4_covers(w) && wd.matrix.a4()) =>
             {
                 Gpu::products_fast_cover(&[(w, 0, embd)], m)
@@ -44,7 +63,7 @@ impl Model {
         let packed = match fused {
             Some(packing) => Some(gpu.swiglu_packed(gt.buffer(), 0, up.buffer(), 0, m, ff, packing)?),
             None => {
-                gpu.gate(gt.buffer_mut(), 0, up.buffer(), 0, m * ff, gelu)?;
+                dense_gate(gpu, gt, up, m * ff, act)?;
                 None
             }
         };
@@ -81,7 +100,7 @@ impl Model {
         let c = &self.config;
         // The block's own width (gemma4's differ).
         let (embd, ff) = (c.n_embd, c.layers[il].n_ff);
-        let gemma = c.arch.uses_gelu();
+        let act = c.arch.dense_gate();
         // The mixer's residual, then the feed-forward's norm (k2-horizon's group norm in a launch of its own); with
         // `normed`, `h` is the feed-forward's input already (qwen4exp's mixer) and x is left alone.
         if normed {
@@ -108,7 +127,6 @@ impl Model {
                     let wd = self.weights(down, n)?;
                     let affine = down.scale.is_some() || down.bias.is_some();
                     let sd = down.scale.as_ref().map_or(1.0, |s| s[0]);
-                    let gelu = gemma.then(|| (2.0 / std::f32::consts::PI).sqrt());
                     for t0 in (0..n).step_by(part) {
                         let m = part.min(n - t0);
                         let mut input = FastInput::new(self, h.buffer(), t0 * embd, embd, m);
@@ -116,7 +134,7 @@ impl Model {
                         product_into(gpu, &mut input, &wu, 0, ff, up.buffer_mut(), 0, ff, bu, true, su)?;
                         let bd = gb.ffn[2].bias.as_ref();
                         let down_part = (&wd, bd, affine, sd);
-                        self.gated_down(gpu, gt, up, m, ff, gelu, down_part, o.buffer_mut(), t0 * embd, embd)?;
+                        self.gated_down(gpu, gt, up, m, ff, act, down_part, o.buffer_mut(), t0 * embd, embd)?;
                     }
                 } else {
                     // One token: gate and up in one launch where they can share it.
@@ -126,16 +144,15 @@ impl Model {
                         product_into(gpu, &mut input, &wg, 0, ff, gt.buffer_mut(), 0, ff, bg, true, sg)?;
                         product_into(gpu, &mut input, &wu, 0, ff, up.buffer_mut(), 0, ff, bu, true, su)?;
                     }
-                    let gelu = gemma.then(|| (2.0 / std::f32::consts::PI).sqrt());
                     if n > 1 {
                         // A prompt: the swiglu and the down projection's packing in one pass where they can be.
                         let wd = self.weights(down, n)?;
                         let affine = down.scale.is_some() || down.bias.is_some();
                         let sd = down.scale.as_ref().map_or(1.0, |s| s[0]);
                         let down_part = (&wd, gb.ffn[2].bias.as_ref(), affine, sd);
-                        self.gated_down(gpu, gt, up, n, ff, gelu, down_part, o.buffer_mut(), 0, embd)?;
+                        self.gated_down(gpu, gt, up, n, ff, act, down_part, o.buffer_mut(), 0, embd)?;
                     } else {
-                        gpu.gate(gt.buffer_mut(), 0, up.buffer(), 0, n * ff, gelu)?;
+                        dense_gate(gpu, gt, up, n * ff, act)?;
                         self.linear_on_gpu(gpu, down, &gb.ffn[2], gt.buffer(), n, o.buffer_mut(), 0, 0)?;
                     }
                 }
@@ -167,7 +184,7 @@ impl Model {
                     let affine = down.scale.is_some() || down.bias.is_some();
                     let sd = down.scale.as_ref().map_or(1.0, |s| s[0]);
                     let down_part = (&wd, gb.ffn[1].bias.as_ref(), affine, sd);
-                    self.gated_down(gpu, gt, up, n, ff, None, down_part, o.buffer_mut(), 0, embd)?;
+                    self.gated_down(gpu, gt, up, n, ff, DenseGate::Silu, down_part, o.buffer_mut(), 0, embd)?;
                 } else {
                     gpu.gate(gt.buffer_mut(), 0, up.buffer(), 0, n * ff, None)?;
                     self.linear_on_gpu(gpu, down, &gb.ffn[1], gt.buffer(), n, o.buffer_mut(), 0, 0)?;

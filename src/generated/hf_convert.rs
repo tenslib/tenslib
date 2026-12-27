@@ -10,7 +10,7 @@
 //! them. `crate::model::hf_checkpoint` uses them.
 
 /// (the name in config.json `architectures`, the convert_hf_to_gguf converter class registered for it, that class's `general.architecture`).
-pub static HF_ARCHITECTURES: [(&str, &str, &str); 73] = [
+pub static HF_ARCHITECTURES: [(&str, &str, &str); 74] = [
     ("LLaMAForCausalLM", "LlamaModel", "llama"),
     ("LlamaForCausalLM", "LlamaModel", "llama"),
     ("MistralForCausalLM", "LlamaModel", "llama"),
@@ -33,6 +33,7 @@ pub static HF_ARCHITECTURES: [(&str, &str, &str); 73] = [
     ("Qwen3ForCausalLM", "Qwen3Model", "qwen3"),
     ("Qwen3Model", "Qwen3Model", "qwen3"),
     ("LlavaOnevision2ForConditionalGeneration", "Qwen3Model", "qwen3"),
+    ("MageVLForConditionalGeneration", "Qwen3Model", "qwen3"),
     ("Gemma3ForCausalLM", "Gemma3Model", "gemma3"),
     ("Gemma3ForConditionalGeneration", "Gemma3Model", "gemma3"),
     ("Phi3ForCausalLM", "Phi3MiniModel", "phi3"),
@@ -1783,6 +1784,34 @@ pub static HF_HAND_TABLES: [(&str, &[HfHandRow]); 19] = [
                 false,
             ),
             (
+                "model.language_model.layers.{N}.linear_attn.in_proj_qkv.weight",
+                "blk.{N}.attn_qkv_gate.weight",
+                &["v_reorder"],
+                &[],
+                false,
+            ),
+            (
+                "model.language_model.layers.{N}.linear_attn.in_proj_z.weight",
+                "blk.{N}.attn_qkv_gate.weight",
+                &["v_reorder"],
+                &[],
+                false,
+            ),
+            (
+                "model.language_model.layers.{N}.linear_attn.in_proj_b.weight",
+                "blk.{N}.ssm_beta_alpha.weight",
+                &["v_reorder"],
+                &[],
+                false,
+            ),
+            (
+                "model.language_model.layers.{N}.linear_attn.in_proj_a.weight",
+                "blk.{N}.ssm_beta_alpha.weight",
+                &["v_reorder"],
+                &[],
+                false,
+            ),
+            (
                 "model.language_model.layers.{N}.linear_attn.conv1d.weight",
                 "blk.{N}.ssm_conv1d.weight",
                 &["v_reorder", "squeeze"],
@@ -2623,6 +2652,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -2647,6 +2677,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -2708,6 +2739,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -2758,6 +2790,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -2780,6 +2813,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -2801,6 +2835,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -2844,6 +2879,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -2910,6 +2946,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -2932,6 +2969,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -2975,6 +3013,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -3023,6 +3062,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -3105,6 +3145,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -3129,6 +3170,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -3190,6 +3232,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -3240,6 +3283,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -3262,6 +3306,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -3283,6 +3328,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -3326,6 +3372,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -3358,6 +3405,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -3380,6 +3428,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -3423,6 +3472,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -3471,6 +3521,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
         ],
@@ -3507,6 +3558,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -3531,6 +3583,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -3592,6 +3645,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -3642,6 +3696,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -3660,6 +3715,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -3682,6 +3738,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -3701,6 +3758,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -3722,6 +3780,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -3765,6 +3824,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -3797,6 +3857,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -3819,6 +3880,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -3862,6 +3924,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -3910,6 +3973,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             ("dense_2", &["dense_2_out"]),
@@ -3947,6 +4011,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -3989,6 +4054,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -4039,6 +4105,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -4057,6 +4124,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -4079,6 +4147,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -4098,6 +4167,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -4119,6 +4189,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -4162,6 +4233,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -4184,6 +4256,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -4227,6 +4300,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -4275,6 +4349,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -4314,6 +4389,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -4387,6 +4463,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -4411,6 +4488,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -4470,6 +4548,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -4520,6 +4599,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -4542,6 +4622,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -4563,6 +4644,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -4606,6 +4688,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -4638,6 +4721,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -4681,6 +4765,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -4729,6 +4814,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
         ],
@@ -4765,6 +4851,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -4782,6 +4869,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.embedding_norm",
                     "model.embed_tokens.embed_norm",
                     "model.embed_norm",
+                    "model.norm_emb",
                 ],
             ),
             ("blk.{bid}.shortconv.conv", &["model.layers.{bid}.conv.conv"]),
@@ -4807,6 +4895,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -4850,6 +4939,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -4898,6 +4988,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -4930,6 +5021,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -4969,6 +5061,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -4987,6 +5080,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -5006,6 +5100,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -5056,6 +5151,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -5078,6 +5174,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -5099,6 +5196,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -5142,6 +5240,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -5201,6 +5300,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -5225,6 +5325,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -5283,6 +5384,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -5304,6 +5406,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -5322,6 +5425,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -5344,6 +5448,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -5363,6 +5468,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -5384,6 +5490,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -5427,6 +5534,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -5505,6 +5613,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -5548,6 +5657,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -5596,6 +5706,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -5721,6 +5832,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -5763,6 +5875,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -5813,6 +5926,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -5831,6 +5945,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -5853,6 +5968,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -5872,6 +5988,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -5893,6 +6010,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -5936,6 +6054,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -5958,6 +6077,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -6001,6 +6121,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -6049,6 +6170,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -6142,6 +6264,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -6266,6 +6389,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -6308,6 +6432,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -6358,6 +6483,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -6376,6 +6502,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -6398,6 +6525,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -6417,6 +6545,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -6438,6 +6567,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -6481,6 +6611,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -6503,6 +6634,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -6546,6 +6678,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -6594,6 +6727,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -6687,6 +6821,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -6807,6 +6942,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -6824,6 +6960,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.embedding_norm",
                     "model.embed_tokens.embed_norm",
                     "model.embed_norm",
+                    "model.norm_emb",
                 ],
             ),
             ("blk.{bid}.shortconv.conv", &["model.layers.{bid}.conv.conv"]),
@@ -6849,6 +6986,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -6892,6 +7030,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -6940,6 +7079,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -6972,6 +7112,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -7011,6 +7152,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -7029,6 +7171,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -7048,6 +7191,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -7098,6 +7242,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -7120,6 +7265,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -7141,6 +7287,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -7184,6 +7331,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -7312,6 +7460,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -7336,6 +7485,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -7393,6 +7543,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -7414,6 +7565,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -7432,6 +7584,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -7454,6 +7607,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -7473,6 +7627,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -7494,6 +7649,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -7537,6 +7693,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -7594,6 +7751,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.attention.wqkv",
                 ],
             ),
+            ("blk.{bid}.attn_qkv_gate", &[]),
             (
                 "blk.{bid}.ffn_gate_inp",
                 &[
@@ -7788,6 +7946,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                 "blk.{bid}.ssm_alpha",
                 &["model.layers.{bid}.linear_attn.in_proj_a", "layers.{bid}.linear_attn.in_proj_a"],
             ),
+            ("blk.{bid}.ssm_beta_alpha", &[]),
             (
                 "blk.{bid}.ssm_out",
                 &[
@@ -7840,6 +7999,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -7864,6 +8024,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -7921,6 +8082,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -8006,6 +8168,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -8038,6 +8201,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -8060,6 +8224,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -8103,6 +8268,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -8151,6 +8317,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
         ],
@@ -8187,6 +8354,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -8211,6 +8379,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -8268,6 +8437,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -8318,6 +8488,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -8340,6 +8511,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -8361,6 +8533,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -8404,6 +8577,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -8436,6 +8610,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -8458,6 +8633,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -8501,6 +8677,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -8549,6 +8726,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
         ],
@@ -8585,6 +8763,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -8609,6 +8788,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -8670,6 +8850,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -8720,6 +8901,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -8742,6 +8924,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -8763,6 +8946,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -8806,6 +8990,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -8847,6 +9032,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -8869,6 +9055,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -8912,6 +9099,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -8960,6 +9148,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
         ],
@@ -8996,6 +9185,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -9020,6 +9210,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -9067,6 +9258,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -9110,6 +9302,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -9158,6 +9351,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -9190,6 +9384,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -9243,6 +9438,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -9272,6 +9468,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -9291,6 +9488,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -9312,6 +9510,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -9334,6 +9533,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -9355,6 +9555,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -9398,6 +9599,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -9447,6 +9649,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -9471,6 +9674,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -9528,6 +9732,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -9549,6 +9754,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -9567,6 +9773,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -9589,6 +9796,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -9608,6 +9816,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -9629,6 +9838,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             ("blk.{bid}.attn_v_gate", &["model.layers.{bid}.self_attn.v_router"]),
@@ -9674,6 +9884,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -9719,6 +9930,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -9741,6 +9953,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -9789,6 +10002,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -9832,6 +10046,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -10007,6 +10222,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -10031,6 +10247,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -10088,6 +10305,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -10109,6 +10327,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -10127,6 +10346,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -10149,6 +10369,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -10168,6 +10389,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -10189,6 +10411,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -10232,6 +10455,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -10264,6 +10488,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -10375,6 +10600,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -10399,6 +10625,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -10456,6 +10683,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -10506,6 +10734,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -10524,6 +10753,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -10546,6 +10776,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -10565,6 +10796,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -10586,6 +10818,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -10629,6 +10862,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -10661,6 +10895,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -10763,6 +10998,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -10811,6 +11047,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -10854,6 +11091,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -10958,6 +11196,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -10982,6 +11221,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -11039,6 +11279,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -11060,6 +11301,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -11106,6 +11348,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -11127,6 +11370,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -11170,6 +11414,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -11251,6 +11496,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -11273,6 +11519,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -11316,6 +11563,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -11364,6 +11612,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -11618,6 +11867,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -11642,6 +11892,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -11699,6 +11950,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -11720,6 +11972,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -11738,6 +11991,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -11760,6 +12014,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -11779,6 +12034,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -11800,6 +12056,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -11843,6 +12100,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -12145,6 +12403,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -12169,6 +12428,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -12226,6 +12486,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -12276,6 +12537,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -12294,6 +12556,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -12316,6 +12579,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -12335,6 +12599,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -12356,6 +12621,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -12399,6 +12665,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -12431,6 +12698,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -12453,6 +12721,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -12496,6 +12765,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -12544,6 +12814,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
         ],
@@ -12580,6 +12851,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -12604,6 +12876,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -12661,6 +12934,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -12711,6 +12985,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -12729,6 +13004,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -12751,6 +13027,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -12770,6 +13047,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -12791,6 +13069,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -12834,6 +13113,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -12866,6 +13146,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -12973,6 +13254,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -12997,6 +13279,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -13058,6 +13341,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -13108,6 +13392,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -13126,6 +13411,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -13148,6 +13434,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -13167,6 +13454,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -13188,6 +13476,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -13231,6 +13520,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -13263,6 +13553,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -13285,6 +13576,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -13328,6 +13620,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -13376,6 +13669,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
         ],
@@ -13412,6 +13706,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -13436,6 +13731,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -13493,6 +13789,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -13556,6 +13853,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -13578,6 +13876,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -13599,6 +13898,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -13642,6 +13942,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -13758,6 +14059,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -13782,6 +14084,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -13843,6 +14146,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -13864,6 +14168,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -13914,6 +14219,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -13943,6 +14249,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -14010,6 +14317,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -14076,6 +14384,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -14098,6 +14407,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -14141,6 +14451,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -14189,6 +14500,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -14345,6 +14657,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -14369,6 +14682,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -14430,6 +14744,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -14451,6 +14766,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -14501,6 +14817,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -14530,6 +14847,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -14597,6 +14915,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -14663,6 +14982,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -14685,6 +15005,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -14728,6 +15049,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -14776,6 +15098,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -14932,6 +15255,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -14956,6 +15280,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -15013,6 +15338,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -15063,6 +15389,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -15085,6 +15412,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -15106,6 +15434,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -15149,6 +15478,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -15181,6 +15511,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -15203,6 +15534,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -15246,6 +15578,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -15294,6 +15627,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
         ],
@@ -15330,6 +15664,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -15345,6 +15680,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.norm",
                     "model.embed_tokens.embed_norm",
                     "model.embed_norm",
+                    "model.norm_emb",
                 ],
             ),
             (
@@ -15387,6 +15723,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.final_layer_norm",
                     "model.transformer.ln_f",
                     "final_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             ("output_res_query", &["model.final_input.query", "model.attn_res.output_query"]),
@@ -15427,6 +15764,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -15448,6 +15786,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -15470,6 +15809,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -15491,6 +15831,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -15534,6 +15875,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -15620,6 +15962,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -15810,6 +16153,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -15834,6 +16178,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -15894,6 +16239,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -16042,6 +16388,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -16178,6 +16525,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -16202,6 +16550,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -16259,6 +16608,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -16409,6 +16759,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -16539,6 +16890,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -16563,6 +16915,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -16620,6 +16973,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -16662,6 +17016,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -16684,6 +17039,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -16705,6 +17061,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -16748,6 +17105,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -16915,6 +17273,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "layers.{bid}.mlp_norm",
                     "head.layers.{bid}.norm2",
                     "model.layers.{bid}.mlp_norm",
+                    "transf_decoder._decoder.layers.{bid}.ffn_norm",
                 ],
             ),
             (
@@ -16937,6 +17296,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -16980,6 +17340,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -17028,6 +17389,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -17209,6 +17571,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -17251,6 +17614,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -17301,6 +17665,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -17319,6 +17684,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.layers.{bid}.mixer.q_norm",
                     "model.blocks.{bid}.attn.head_gain.head_g",
                     "layers.{bid}.attention.q_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_norm",
                 ],
             ),
             (
@@ -17341,6 +17707,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -17360,6 +17727,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.self_attn.k_rope_only_layernorm",
                     "model.layers.{bid}.attention.k_norm",
                     "layers.{bid}.attention.k_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_norm",
                 ],
             ),
             (
@@ -17381,6 +17749,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -17424,6 +17793,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -17459,6 +17829,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.layers.{bid}.mlp.language_mlp.gate_proj",
                     "model.blocks.{bid}.mlp.mlp_gate",
                     "model.layers.{bid}.feedforward.gate_proj",
+                    "transf_decoder._decoder.layers.{bid}.ffn.gate_proj",
                 ],
             ),
             (
@@ -17502,6 +17873,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -17550,6 +17922,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
             (
@@ -17589,6 +17962,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -17662,6 +18036,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.wte",
                     "model.embed",
                     "embedding",
+                    "transf_decoder._decoder.embedding.token_embedding",
                 ],
             ),
             (
@@ -17686,6 +18061,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.transformer.ln_f",
                     "final_norm",
                     "model.embedding_norm",
+                    "transf_decoder._decoder.final_norm",
                 ],
             ),
             (
@@ -17743,6 +18119,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.norm1",
                     "model.layers.{bid}.attn_norm",
                     "model.layers.{bid}.pre_attention_norm",
+                    "transf_decoder._decoder.layers.{bid}.self_norm",
                 ],
             ),
             (
@@ -17879,6 +18256,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.q_proj",
                     "model.blocks.{bid}.attn.attn_query",
                     "model.layers.{bid}.attn.wq_du",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.q_proj",
                 ],
             ),
             (
@@ -17901,6 +18279,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.k_proj",
                     "model.blocks.{bid}.attn.attn_key",
                     "model.layers.{bid}.attn.wk_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.k_proj",
                 ],
             ),
             (
@@ -17922,6 +18301,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "backbone.layers.{bid}.mixer.v_proj",
                     "model.blocks.{bid}.attn.attn_value",
                     "model.layers.{bid}.attn.wv_dv",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.v_proj",
                 ],
             ),
             (
@@ -17965,6 +18345,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "head.layers.{bid}.self_attn.out_proj",
                     "layers.{bid}.mixer.out",
                     "model.layers.{bid}.attn.wo_ud",
+                    "transf_decoder._decoder.layers.{bid}.self_attention.o_proj",
                 ],
             ),
             (
@@ -18008,6 +18389,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_resid",
                     "head.layers.{bid}.linear2",
                     "layers.{bid}.feed_forward.down",
+                    "transf_decoder._decoder.layers.{bid}.ffn.down_proj",
                 ],
             ),
             (
@@ -18056,6 +18438,7 @@ pub static HF_TENSOR_NAMES: [(&str, HfTensorNames); 33] = [
                     "model.blocks.{bid}.mlp.mlp_linear",
                     "head.layers.{bid}.linear1",
                     "layers.{bid}.feed_forward.up",
+                    "transf_decoder._decoder.layers.{bid}.ffn.up_proj",
                 ],
             ),
         ],

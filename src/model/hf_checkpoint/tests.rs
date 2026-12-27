@@ -1073,6 +1073,83 @@ fn qkvz_rows_are_regrouped_as_the_converter_does() {
     assert!(tensors::qkvz_rows(Path::new("."), &short, &dict, false).is_err());
 }
 
+/// The linear-attention projections of a Qwen3.5 directory, dense or a mixture: the converter now joins qkv with z and beta with
+/// alpha, and its table lists both forms. Each checkpoint tensor gives one tensor, the separate one, its value heads
+/// in the tiled order: the rows that the joined tensors hold one after the other. Two key heads and four value heads of
+/// one value each; a row's first value is its own index.
+#[test]
+fn qwen35_linear_attention_is_read_unjoined() {
+    let projections = [
+        ("in_proj_qkv", 8, "attn_qkv"),
+        ("in_proj_z", 4, "attn_gate"),
+        ("in_proj_b", 4, "ssm_beta"),
+        ("in_proj_a", 4, "ssm_alpha"),
+    ];
+    for (hf_arch, model_type) in
+        [("Qwen3_5ForConditionalGeneration", "qwen3_5"), ("Qwen3_5MoeForConditionalGeneration", "qwen3_5_moe")]
+    {
+        let mut config = qwen35();
+        config["architectures"] = json!([hf_arch]);
+        config["model_type"] = json!(model_type);
+        let text = config["text_config"].as_object_mut().unwrap();
+        text.insert("model_type".into(), json!(format!("{model_type}_text")));
+        for (key, value) in [
+            ("hidden_size", 2),
+            ("linear_key_head_dim", 1),
+            ("linear_num_key_heads", 2),
+            ("linear_num_value_heads", 4),
+            ("linear_value_head_dim", 1),
+        ] {
+            text.insert(key.into(), json!(value));
+        }
+
+        let root = std::env::temp_dir().join(format!("tenslib-{model_type}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (mut header, mut data) = (Map::new(), Vec::new());
+        for (name, rows, _) in projections {
+            let start = data.len();
+            data.extend((0..rows).flat_map(|r| [r as f32, 0.5]).flat_map(f32::to_le_bytes));
+            let entry = json!({"dtype": "F32", "shape": [rows, 2], "data_offsets": [start, data.len()]});
+            header.insert(format!("model.language_model.layers.1.linear_attn.{name}.weight"), entry);
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let file = [&(header.len() as u64).to_le_bytes()[..], &header, &data].concat();
+        std::fs::write(root.join("model.safetensors"), file).unwrap();
+        std::fs::write(root.join("config.json"), config.to_string()).unwrap();
+
+        let weights = HfDirectory::open(&root).unwrap().read_weights(&ReadOptions::default()).unwrap();
+        let (dict, converter) = dict(config);
+        let tensors = tensors::convert_tensors(&root, &weights, &dict, &converter).unwrap();
+        for file in ["model.safetensors", "config.json"] {
+            std::fs::remove_file(root.join(file)).unwrap();
+        }
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(tensors.len(), 4, "{hf_arch}");
+        for (_, rows, name) in projections {
+            let name = format!("blk.1.{name}.weight");
+            let tensor = tensors.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("{hf_arch}: no {name}"));
+            // The value heads are the last four rows: grouped k0v0 k0v1 k1v0 k1v1, tiled k0v0 k1v0 k0v1 k1v1.
+            let v = rows - 4;
+            let want: Vec<f32> = (0..v).chain([v, v + 2, v + 1, v + 3]).flat_map(|r| [r as f32, 0.5]).collect();
+            assert_eq!(f32_values(tensor), want, "{hf_arch}: {name}");
+        }
+    }
+}
+
+/// Mage-VL's language model is a Qwen3 under another name: its tensors take Qwen3's names, and the picture part is left out.
+#[test]
+fn mage_vl_is_read_as_qwen3() {
+    let path = Path::new("dir");
+    let map = names("MageVLForConditionalGeneration");
+    for prefix in ["model.language_model.", "model."] {
+        assert_eq!(
+            map.rename(&format!("{prefix}layers.1.self_attn.q_norm.weight"), path).unwrap(),
+            Renamed::Gguf("blk.1.attn_q_norm.weight".into())
+        );
+    }
+    assert_eq!(map.rename("model.visual.blocks.0.norm1.weight", path).unwrap(), Renamed::Dropped);
+}
+
 /// gpt-oss's experts: the gate's rows are the even ones, the up projection's the odd ones,
 /// and each MXFP4 block of the checkpoint (value 2k in the low nibble of byte k, 2k + 1 in the high one) becomes GGUF's
 /// (value j low, j + 16 high, after the scale byte); the bias's values the same way along their last axis.

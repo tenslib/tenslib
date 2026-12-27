@@ -1604,9 +1604,9 @@ pub(super) fn convert_tensors(
             };
             return hand_tensors(root, weights, dict, table, n_layer, &skip, &choose, None);
         }
-        // Since llama.cpp f6d944f6d5d3 the converter fuses in_proj_qkv with in_proj_z, and in_proj_b with in_proj_a,
-        // into one attn_qkv_gate and one ssm_beta_alpha tensor, unless the checkpoint has a quantization_config,
-        // keeps FP8, is Hadamard-folded or is a LoRA; the table lists both forms. The qwen35 graph takes either with
+        // Since llama.cpp f6d944f6d5d3 (qwen35moe since 9835ebd03ce7) the converter fuses in_proj_qkv with in_proj_z, and
+        // in_proj_b with in_proj_a, into one attn_qkv_gate and one ssm_beta_alpha tensor, unless the checkpoint has a quantization_config,
+        // keeps FP8, is Hadamard-folded or is a LoRA; the table lists both forms. The graph of either takes both with
         // the same values. DECISION: the separate rows are taken, one tensor per checkpoint tensor, rather than the
         // fused ones, which would need the two checkpoint tensors joined here for nothing.
         // UPSTREAM llama.cpp f6d944f6d5d3 conversion/qwen.py _LinearAttentionVReorderBase._merge_shared_input

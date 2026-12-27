@@ -1044,8 +1044,8 @@ impl Model {
             if c.arch.is_gemma() && !placed {
                 gpu.scale(x, 0, n * embd, (embd as f32).sqrt())?;
             }
-            // muse-glimmer's RMS norm of the token embeddings, with no weight, as `forward`.
-            if c.arch.traits().embd_norm && !placed {
+            // muse-glimmer's RMS norm of the token embeddings and of a picture's, with no weight, as `forward`.
+            if c.arch.traits().embd_norm {
                 let ones = &g.ones.iter().find(|(size, _)| *size == embd).expect("ones of the model width").1;
                 gpu.rms_norm_in_place(x, 0, ones, n, embd, c.eps)?;
             }

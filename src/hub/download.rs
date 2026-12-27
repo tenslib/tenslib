@@ -464,9 +464,10 @@ impl Hub {
         let part = PathBuf::from(format!("{}.incomplete", blob.display()));
         create_parent(&part)?;
         let mut tries = 0;
+        let mut sum = Sum::default();
         loop {
             let before = std::fs::metadata(&part).map_or(0, |m| m.len());
-            match self.receive_once(meta, file, &part, progress) {
+            match self.receive_once(meta, file, &part, &mut sum, progress) {
                 Ok(()) => break,
                 Err(Error::Stopped) => return Err(Error::Stopped),
                 Err(error) => {
@@ -487,7 +488,12 @@ impl Hub {
             )));
         }
         let mut checked = |done, total| progress(Progress::Checking { file, done, total });
-        if let Some(found) = identity(&part, &meta.etag, &mut checked)?
+        // Worked out while the bytes arrived, where all of them came in this run.
+        let found = match sum.of(have).filter(|_| is_hex(&meta.etag, 64)) {
+            Some(found) => Some(found),
+            None => identity(&part, &meta.etag, &mut checked)?,
+        };
+        if let Some(found) = found
             && found != meta.etag
         {
             let _ = std::fs::remove_file(&part);
@@ -501,6 +507,7 @@ impl Hub {
         meta: &Metadata,
         file: &str,
         part: &Path,
+        sum: &mut Sum,
         progress: &mut dyn FnMut(Progress<'_>),
     ) -> Result<()> {
         let mut have = std::fs::metadata(part).map_or(0, |m| m.len());
@@ -539,6 +546,7 @@ impl Hub {
                 break;
             }
             out.write_all(&buffer[..n]).map_err(|e| Error::io(part, e))?;
+            sum.add(have, &buffer[..n]);
             have += n as u64;
             progress(Progress::Receiving { file, done: have, total: meta.size });
             if self.stopped().is_err() {
@@ -750,6 +758,34 @@ fn is_commit(text: &str) -> bool {
     is_hex(text, 40)
 }
 
+/// The SHA-256 of a file worked out while it arrives, so that a large one need not be read again to check it (about a minute
+/// for 13 GB on a processor without instructions for it).
+#[derive(Default)]
+struct Sum {
+    hasher: Sha256,
+    /// The bytes from the file's start it has taken in.
+    done: u64,
+}
+
+impl Sum {
+    /// Takes in the file's bytes from `at` on. A file started again starts the sum again; bytes that do not follow the
+    /// ones before (the first part came in an earlier run) leave it short, and [`Sum::of`] says so.
+    fn add(&mut self, at: u64, bytes: &[u8]) {
+        if at == 0 {
+            *self = Sum::default();
+        }
+        if at == self.done {
+            self.hasher.update(bytes);
+            self.done += bytes.len() as u64;
+        }
+    }
+
+    /// The sum in hexadecimal, if it is of a file's whole `size` bytes.
+    fn of(self, size: u64) -> Option<String> {
+        (self.done == size).then(|| self.hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
 /// The identity of the file at `path` in the form of `etag`: its SHA-256 for 64 hex digits, git's blob id for 40,
 /// `None` for any other form.
 fn identity(path: &Path, etag: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Option<String>> {
@@ -806,7 +842,7 @@ pub(super) fn same_bytes(blob: &Path, pointer: &Path) -> std::io::Result<()> {
 /// `pointer` made to point at `blob`: a relative symlink, as huggingface_hub makes it, `../../blobs/<blob>` with one more
 /// `../` for each directory level of the path.
 ///
-/// Where symlinks cannot be made, a second name for the same bytes ([`same_bytes`]).
+/// Where symlinks cannot be made or followed, a second name for the same bytes ([`same_bytes`]).
 fn link(blob: &Path, pointer: &Path) -> Result<()> {
     create_parent(pointer)?;
     if std::fs::symlink_metadata(pointer).is_ok() {
@@ -824,7 +860,14 @@ fn link(blob: &Path, pointer: &Path) -> Result<()> {
     let made = std::os::unix::fs::symlink(&target, pointer);
     // Windows lets a program make a symbolic link only with Developer Mode or the right privilege.
     #[cfg(windows)]
-    let made = std::os::windows::fs::symlink_file(&target, pointer).or_else(|_| same_bytes(blob, pointer));
+    let made = match std::os::windows::fs::symlink_file(&target, pointer) {
+        // Made is not always readable: Windows follows no link that an ordinary user made for a program started by some of its
+        // services, SSH among them ("the path cannot be traversed because it contains an untrusted mount point").
+        Ok(()) if File::open(pointer).is_err() => {
+            std::fs::remove_file(pointer).and_then(|()| same_bytes(blob, pointer))
+        }
+        made => made.or_else(|_| same_bytes(blob, pointer)),
+    };
     #[cfg(not(any(unix, windows)))]
     let made = {
         let _ = target;

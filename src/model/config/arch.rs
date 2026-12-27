@@ -112,6 +112,17 @@ pub enum Architecture {
     Nemochonk,
 }
 
+/// How a dense feed-forward's gate acts on its up values: `down(act(gate) * up)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DenseGate {
+    /// SwiGLU, most models'.
+    Silu,
+    /// The tanh form of GELU (gemma3, gemma4).
+    GeluTanh,
+    /// The exact GELU (spark2_5).
+    GeluErf,
+}
+
 impl Architecture {
     /// Whether this is one of the architectures of the Qwen 3.5 family, whose blocks are linear attention or
     /// gated attention (qwen35, qwen35moe, and qwen3next, which differs in four places).
@@ -134,7 +145,18 @@ impl Architecture {
 
     /// Whether the feed-forward is `gelu(gate) * up` (gemma3, gemma4, spark2_5) rather than SwiGLU.
     pub fn uses_gelu(self) -> bool {
-        self.is_gemma() || self == Architecture::Spark2_5
+        self.dense_gate() != DenseGate::Silu
+    }
+
+    /// The dense feed-forward's gate.
+    pub(crate) fn dense_gate(self) -> DenseGate {
+        match self {
+            _ if self.is_gemma() => DenseGate::GeluTanh,
+            // The publisher's model has the exact GELU (its `hidden_act` is "gelu"), and llama.cpp since c67eecf646.
+            // UPSTREAM llama.cpp 9835ebd03ce7 src/models/spark2-5.cpp llama_model_spark2_5::graph: LLM_FFN_GELU_ERF
+            Architecture::Spark2_5 => DenseGate::GeluErf,
+            _ => DenseGate::Silu,
+        }
     }
 
     /// Whether this is llama or an architecture its graph serves with small additions (granite, smollm3):

@@ -223,7 +223,7 @@ use crate::kernels::gpu::steps::*;
 use crate::kernels::{self, Matrix, RopeParams};
 #[doc(hidden)]
 pub use assistant::Assistant;
-use config::{Architecture, ModelConfig, RopeScaling};
+use config::{Architecture, DenseGate, ModelConfig, RopeScaling};
 #[doc(hidden)]
 pub use dflash::{Dflash, DflashCache, Dspark, DsparkCache};
 use kv_cache::KvCache;
@@ -1156,14 +1156,16 @@ impl Model {
     ///
     /// # Errors
     ///
-    /// As for [`Model::forward`]; and [`Error::Unsupported`] for an architecture other than qwen35's and
-    /// gemma4's, or values that are not whole rows.
+    /// As for [`Model::forward`]; and [`Error::Unsupported`] for an architecture that takes no
+    /// pictures, or values that are not whole rows.
     // UPSTREAM llama.cpp f6d944f6d5d3 tools/mtmd/mtmd.cpp mtmd_image_tokens_get_decoder_pos
     #[doc(hidden)]
     pub fn forward_embeddings(&self, values: &[f32], rope: &[[usize; 4]], cache: &mut KvCache) -> Result<Logits> {
         let unsupported = |detail: &str| Error::Unsupported { path: Default::default(), detail: detail.into() };
         let arch = self.config.arch;
-        if !self.config.multi_section_rope() && !matches!(arch, Architecture::Gemma4 | Architecture::Nemochonk) {
+        if !self.config.multi_section_rope()
+            && !matches!(arch, Architecture::Gemma4 | Architecture::Nemochonk | Architecture::MuseGlimmer)
+        {
             return Err(unsupported("this model's architecture cannot be given a picture's embeddings yet"));
         }
         if rope.is_empty() || values.len() != rope.len() * self.config.input_width() {
@@ -1364,9 +1366,9 @@ impl Model {
         if c.embedding_scale != 0.0 && !placed {
             x.iter_mut().for_each(|v| *v *= c.embedding_scale);
         }
-        // muse-glimmer RMS-norms the token embeddings, with no weight (ones change no bit).
+        // muse-glimmer RMS-norms the token embeddings, with no weight (ones change no bit), and a picture's as well.
         // UPSTREAM llama.cpp a9d9b7e28652 src/models/muse-glimmer.cpp llama_model_muse_glimmer::graph::graph
-        if c.arch.traits().embd_norm && !placed {
+        if c.arch.traits().embd_norm {
             kernels::rms_norm(&mut x, embd, c.eps, &vec![1.0; embd]);
         }
         // qwen4exp: the residual is several streams, with a mixer in place of every norm (`hyper.rs`).

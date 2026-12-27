@@ -15,7 +15,8 @@
 //!
 //! [`Projector`] is the whole of it for a caller: open the projector file, give it a picture, get embeddings.
 //!
-//! Towers so far: Qwen3-VL's and Qwen3.5's ([`qwen3vl`]) and Gemma 4's ([`gemma4v`]). They compute in the exact mode's arithmetic,
+//! Towers so far: Qwen's ([`qwen3vl`], [`qwen25vl`]), Gemma 4's ([`gemma4v`]), Mistral's ([`pixtral`]) and Muse Glimmer's
+//! ([`muse`]). They compute in the exact mode's arithmetic,
 //! but for an NVIDIA GPU in a session of the fast mode ([`Projector::set_precision`]): the patch embedding and the merger or pooler on the CPU, and the blocks (nearly all the time, and
 //! quadratic in the patches) on the GPU when the session is on one and the picture has [`GPU_FROM_PATCHES`] patches
 //! or more, giving the CPU's bits (`kernels/cuda/graph/vision.rs`; [`Projector::set_gpu`]). Giving the embeddings to a
@@ -35,6 +36,8 @@ pub mod gemma4v;
 #[cfg(gpu)]
 mod gpu;
 pub mod image;
+#[doc(hidden)]
+pub mod muse;
 #[doc(hidden)]
 pub mod pixtral;
 #[doc(hidden)]
@@ -137,7 +140,9 @@ pub enum Placing {
     Line,
 }
 
-/// A projector file's network: a vision tower and its projector.
+/// A projector file's network: a vision tower and its projector. More kinds are added as they are written: a `match` on it
+/// should have an arm for the others.
+// To be `#[non_exhaustive]` at the next release that may break (0.6.1 added Muse).
 #[derive(Debug)]
 pub enum Projector {
     /// Qwen3-VL's and Qwen3.5's (`clip.projector_type` `qwen3vl_merger`).
@@ -148,6 +153,8 @@ pub enum Projector {
     Gemma4(Box<gemma4v::Tower>),
     /// Mistral's newer models', NemoChonk Nano's among them (`clip.projector_type` `pixtral`).
     Pixtral(Box<pixtral::Tower>),
+    /// Muse Glimmer's (`clip.vision.projector_type` `muse-glimmer-1.5` or `muse-glimmer`).
+    Muse(Box<muse::Tower>),
 }
 
 impl Projector {
@@ -186,6 +193,7 @@ impl Projector {
             Some("qwen2.5vl_merger") => Ok(Self::Qwen25Vl(Box::new(qwen25vl::Tower::read(file)?))),
             Some("gemma4v") => Ok(Self::Gemma4(Box::new(gemma4v::Tower::read(file)?))),
             Some("pixtral") => Ok(Self::Pixtral(Box::new(pixtral::Tower::read(file)?))),
+            Some("muse-glimmer-1.5" | "muse-glimmer") => Ok(Self::Muse(Box::new(muse::Tower::read(file)?))),
             Some(other) => Err(bad(format!("vision towers of the kind '{other}' are not supported yet"))),
             None => Err(bad("the projector file does not say what kind it is (clip.projector_type)".into())),
         }
@@ -199,6 +207,7 @@ impl Projector {
             Self::Qwen25Vl(tower) => tower.out_width(),
             Self::Gemma4(tower) => tower.out_width(),
             Self::Pixtral(tower) => tower.out_width(),
+            Self::Muse(tower) => tower.out_width(),
         }
     }
 
@@ -216,6 +225,7 @@ impl Projector {
             Self::Qwen3Vl(_) | Self::Qwen25Vl(_) => "<|image_pad|>",
             Self::Gemma4(_) => "<|image|>",
             Self::Pixtral(_) => "[IMG]",
+            Self::Muse(_) => "<|patch|>",
         }
     }
 
@@ -227,7 +237,7 @@ impl Projector {
             // UPSTREAM llama.cpp f6d944f6d5d3 tools/mtmd/mtmd.cpp mtmd_image_tokens_get_decoder_pos,
             // mtmd_image_tokens_get_n_pos
             Self::Qwen3Vl(_) | Self::Qwen25Vl(_) => Placing::Grid,
-            Self::Gemma4(_) | Self::Pixtral(_) => Placing::Line,
+            Self::Gemma4(_) | Self::Pixtral(_) | Self::Muse(_) => Placing::Line,
         }
     }
 
@@ -239,6 +249,7 @@ impl Projector {
             Self::Qwen3Vl(_) | Self::Qwen25Vl(_) => (None, None),
             Self::Gemma4(_) => (Some("<|image>"), Some("<image|>")),
             Self::Pixtral(_) => (None, Some("[IMG_END]")),
+            Self::Muse(_) => (Some("<|image_start|>"), Some("<|image_end|>")),
         }
     }
 
@@ -252,6 +263,7 @@ impl Projector {
             Self::Qwen25Vl(tower) => tower.set_gpu(gpu),
             Self::Gemma4(tower) => tower.set_gpu(gpu),
             Self::Pixtral(tower) => tower.set_gpu(gpu),
+            Self::Muse(tower) => tower.set_gpu(gpu),
         }
     }
 
@@ -266,6 +278,7 @@ impl Projector {
             Self::Qwen25Vl(tower) => tower.set_fast(fast),
             Self::Gemma4(tower) => tower.set_fast(fast),
             Self::Pixtral(tower) => tower.set_fast(fast),
+            Self::Muse(tower) => tower.set_fast(fast),
         }
     }
 
@@ -278,6 +291,7 @@ impl Projector {
             Self::Gemma4(tower) => tower.set_size_rule(rule, None),
             // Its one rule is both.
             Self::Pixtral(_) => {}
+            Self::Muse(tower) => tower.set_size_rule(rule, None),
         }
     }
 
@@ -317,6 +331,14 @@ impl Projector {
                 tower.set_size_rule(SizeRule::Publisher, tokens);
             }
             Self::Pixtral(_) => {}
+            // Muse Glimmer's processor_config.json: max_image_tokens, beside or inside image_processor.
+            Self::Muse(tower) => {
+                let tokens = read("processor_config.json").and_then(|config| {
+                    number(&config["image_processor"]["max_image_tokens"])
+                        .or_else(|| number(&config["max_image_tokens"]))
+                });
+                tower.set_size_rule(SizeRule::Publisher, tokens);
+            }
         }
     }
 
@@ -327,6 +349,7 @@ impl Projector {
             Self::Qwen25Vl(tower) => tower.size_rule(),
             Self::Gemma4(tower) => tower.size_rule(),
             Self::Pixtral(_) => SizeRule::LlamaCpp,
+            Self::Muse(tower) => tower.size_rule(),
         }
     }
 
@@ -341,6 +364,7 @@ impl Projector {
             Self::Qwen25Vl(tower) => Ok(tower.grid(image.height, image.width)),
             Self::Gemma4(tower) => tower.grid(image.height, image.width),
             Self::Pixtral(tower) => Ok(tower.grid(image.height, image.width)),
+            Self::Muse(tower) => Ok(tower.grid(image.height, image.width)),
         }
     }
 
@@ -356,6 +380,7 @@ impl Projector {
             Self::Qwen25Vl(tower) => tower.embed(&tower.preprocess(image)),
             Self::Gemma4(tower) => tower.embed(&tower.preprocess(image)?),
             Self::Pixtral(tower) => tower.embed(&tower.preprocess(image)),
+            Self::Muse(tower) => tower.embed(&tower.preprocess(image)),
         })
     }
 }

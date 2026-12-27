@@ -1,7 +1,8 @@
 //! # A vision tower from a Hugging Face model directory
 //!
 //! A model published as a directory holds its vision tower's weights beside the language model's (`model.visual.*`
-//! for Qwen3.5, `model.vision_tower.*` and `model.embed_vision.*` for Gemma 4). A GGUF converter writes them,
+//! for Qwen3.5, `model.vision_tower.*` and `model.embed_vision.*` for Gemma 4, `model.vision_tower.*`, `model.vision_adapter.*` and
+//! `model.vision_projection.*` for Muse Glimmer). A GGUF converter writes them,
 //! renamed and rearranged, as a second GGUF, the projector file; this module does the same in memory, so that a
 //! directory shows pictures without that file:
 //!
@@ -43,6 +44,7 @@ enum Kind {
     Qwen3Vl,
     Qwen25Vl,
     Gemma4,
+    Muse,
 }
 
 fn unsupported(root: &Path, detail: impl Into<String>) -> Error {
@@ -57,6 +59,7 @@ fn kind_of(config: &Value) -> Option<Kind> {
         "Qwen3_5ForConditionalGeneration" | "Qwen3VLForConditionalGeneration" if has_tower => Some(Kind::Qwen3Vl),
         "Qwen2_5_VLForConditionalGeneration" if has_tower => Some(Kind::Qwen25Vl),
         "Gemma4ForConditionalGeneration" if has_tower => Some(Kind::Gemma4),
+        "MuseGlimmerForConditionalGeneration" if has_tower => Some(Kind::Muse),
         _ => None,
     }
 }
@@ -85,6 +88,14 @@ enum Transform {
     UnsqueezeScalar,
     /// Third `i` of a fused tensor along its first axis (Q, K or V of a vision qkv).
     Third(usize),
+    /// Frame `i` of a patch projection over two frames, `[out, 2 * 3 * ps * ps]`, as a kernel `[out, 3, ps, ps]`.
+    LinearFrame(usize),
+    /// The rows of each of `heads` heads, the first half of which turn with the second (transformers' `rotate_half`), reordered so
+    /// that a pair is two neighbours: rows 2 j and 2 j + 1 are the head's rows j and j + d / 2.
+    PairRows {
+        /// The heads.
+        heads: usize,
+    },
 }
 
 /// What a checkpoint tensor becomes: the names it has in a projector file, each with what is done to it.
@@ -259,6 +270,47 @@ fn gemma_name(name: &str) -> Option<Renamed> {
 }
 
 /// A new float32 tensor of `values`.
+/// The name Muse Glimmer's tower has `name` in a projector file, and what is done to it; `heads` is the tower's.
+// UPSTREAM llama.cpp 9835ebd03ce7 conversion/muse_glimmer.py MuseGlimmerVisionModel.modify_tensors
+fn muse_name(name: &str, heads: usize) -> Option<Renamed> {
+    let one = |gguf: String| Some(vec![(gguf, Transform::None)]);
+    match name {
+        "model.vision_adapter.fc1.weight" => return one("mm.0.weight".into()),
+        "model.vision_adapter.fc2.weight" => return one("mm.1.weight".into()),
+        "model.vision_projection.weight" => return one("mm.2.weight".into()),
+        _ => {}
+    }
+    let rest = name.strip_prefix("model.vision_tower.")?;
+    if rest == "patch_embedder.patch_embedding.weight" {
+        return Some(vec![
+            ("v.patch_embd.weight".into(), Transform::LinearFrame(0)),
+            ("v.patch_embd.weight.1".into(), Transform::LinearFrame(1)),
+        ]);
+    }
+    if rest == "patch_embedder.position_embedding_table.weight" {
+        return one("v.position_embd.weight".into());
+    }
+    let (part, kind) = rest.rsplit_once('.')?;
+    match part {
+        "ln_pre" => return one(format!("v.pre_ln.{kind}")),
+        "ln_post" => return one(format!("v.post_ln.{kind}")),
+        _ => {}
+    }
+    let (block, part) = part.strip_prefix("layers.")?.split_once('.')?;
+    let (part, transform) = match part {
+        "norm1" => ("ln1", Transform::None),
+        "norm2" => ("ln2", Transform::None),
+        "attn.q_proj" => ("attn_q", Transform::PairRows { heads }),
+        "attn.k_proj" => ("attn_k", Transform::PairRows { heads }),
+        "attn.v_proj" => ("attn_v", Transform::None),
+        "attn.proj" => ("attn_out", Transform::None),
+        "mlp.fc1" => ("ffn_up", Transform::None),
+        "mlp.fc2" => ("ffn_down", Transform::None),
+        _ => return None,
+    };
+    Some(vec![(format!("v.blk.{block}.{part}.{kind}"), transform)])
+}
+
 fn f32_tensor(name: String, shape: Vec<u64>, values: &[f32]) -> Result<CanonicalTensor> {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let data = TensorData::from_bytes(&bytes)?;
@@ -282,12 +334,42 @@ fn transformed(root: &Path, gguf: String, tensor: &CanonicalTensor, transform: T
         shape[0] = rows / 3;
         return Ok(CanonicalTensor { name: gguf, shape, data, ..tensor.clone() });
     }
+    // Whole rows in another order, taken as the stored bytes.
+    if let Transform::PairRows { heads } = transform {
+        let rows = tensor.shape.first().copied().unwrap_or(0) as usize;
+        if rows == 0 || heads == 0 || !rows.is_multiple_of(2 * heads) {
+            return Err(unsupported(
+                root,
+                format!("{}: {:?} is not {heads} heads of pairs", tensor.name, tensor.shape),
+            ));
+        }
+        let (bytes, d) = (tensor.data.bytes()?, rows / heads);
+        let row = bytes.len() / rows;
+        let mut ordered = Vec::with_capacity(bytes.len());
+        for r in 0..rows {
+            let (head, i) = (r / d, r % d);
+            let from = head * d + i / 2 + i % 2 * (d / 2);
+            ordered.extend_from_slice(&bytes[from * row..(from + 1) * row]);
+        }
+        return Ok(CanonicalTensor { name: gguf, data: TensorData::from_bytes(&ordered)?, ..tensor.clone() });
+    }
     let mut values = Vec::new();
     crate::dtype::to_f32(tensor.dtype, tensor.data.bytes()?, &mut values)?;
     let shape: Vec<usize> = tensor.shape.iter().map(|&d| d as usize).collect();
     let bad = |what: &str| unsupported(root, format!("{}: {what} (shape {:?})", tensor.name, tensor.shape));
     match transform {
-        Transform::None | Transform::Third(_) => unreachable!("returned above"),
+        Transform::None | Transform::Third(_) | Transform::PairRows { .. } => unreachable!("returned above"),
+        Transform::LinearFrame(frame) => {
+            let [n, columns] = shape[..] else { return Err(bad("not a patch projection")) };
+            let ps = ((columns / 6) as f64).sqrt().round() as usize;
+            if ps * ps * 6 != columns {
+                return Err(bad("its rows are not two frames of patches of 3 channels"));
+            }
+            let half = columns / 2;
+            let chosen: Vec<f32> =
+                values.chunks_exact(columns).flat_map(|row| &row[frame * half..(frame + 1) * half]).copied().collect();
+            f32_tensor(gguf, vec![n as u64, 3, ps as u64, ps as u64], &chosen)
+        }
         Transform::Frame0 | Transform::Frame1 => {
             let [out, channels, frames, h, w] = shape[..] else { return Err(bad("not a Conv3d kernel")) };
             let frame = usize::from(transform == Transform::Frame1);
@@ -376,7 +458,7 @@ fn keys(root: &Path, config: &Value, kind: Kind) -> Result<Metadata> {
     // The image normalisation: the processor's, in the file the publisher gives it in.
     let processor = match kind {
         Kind::Qwen3Vl | Kind::Qwen25Vl => read_json(root, "preprocessor_config.json")?,
-        Kind::Gemma4 => read_json(root, "processor_config.json")?["image_processor"].clone(),
+        Kind::Gemma4 | Kind::Muse => read_json(root, "processor_config.json")?["image_processor"].clone(),
     };
     for (key, field) in [("clip.vision.image_mean", "image_mean"), ("clip.vision.image_std", "image_std")] {
         let values: Option<Vec<f32>> =
@@ -450,6 +532,17 @@ fn keys(root: &Path, config: &Value, kind: Kind) -> Result<Metadata> {
             let eps = vision["rms_norm_eps"].as_f64().or(vision["layer_norm_eps"].as_f64()).unwrap_or(1e-6);
             put("clip.vision.attention.layer_norm_epsilon", TypedValue::F32(eps as f32));
         }
+        Kind::Muse => {}
+    }
+    if kind == Kind::Muse {
+        // 1.5 says use_ij_pos_encoding; 1.0, whose positions are read otherwise, does not.
+        let of =
+            if vision["use_ij_pos_encoding"].as_bool() == Some(true) { "muse-glimmer-1.5" } else { "muse-glimmer" };
+        meta.insert("clip.vision.projector_type".into(), TypedValue::String(of.into()));
+        let eps = vision["layer_norm_eps"].as_f64().ok_or_else(|| missing("vision layer_norm_eps"))?;
+        meta.insert("clip.vision.attention.layer_norm_epsilon".into(), TypedValue::F32(eps as f32));
+        let merge = vision["merge_size"].as_u64().unwrap_or(2);
+        meta.insert("clip.vision.spatial_merge_size".into(), TypedValue::U32(merge as u32));
     }
     Ok(meta)
 }
@@ -469,8 +562,9 @@ pub fn projector_file(root: &Path) -> Result<CanonicalFile> {
     let rename = match kind {
         Kind::Qwen3Vl => qwen_name,
         Kind::Qwen25Vl => qwen25_name,
-        Kind::Gemma4 => gemma_name,
+        Kind::Gemma4 | Kind::Muse => gemma_name,
     };
+    let heads = directory.config["vision_config"]["num_attention_heads"].as_u64().unwrap_or(0) as usize;
     let deepstack: Vec<u64> = directory.config["vision_config"]["deepstack_visual_indexes"]
         .as_array()
         .into_iter()
@@ -486,6 +580,7 @@ pub fn projector_file(root: &Path) -> Result<CanonicalFile> {
                     None => rename(&tensor.name),
                 },
                 Kind::Qwen25Vl | Kind::Gemma4 => rename(&tensor.name),
+                Kind::Muse => muse_name(&tensor.name, heads),
             };
             for (gguf, transform) in renamed.into_iter().flatten() {
                 tensors.push(transformed(root, gguf, tensor, transform)?);
@@ -599,5 +694,27 @@ mod tests {
         let scalar = transformed(root, "d".into(), &make(vec![], vec![2.5]), Transform::UnsqueezeScalar).unwrap();
         assert_eq!((scalar.shape.clone(), read(&scalar)), (vec![1], vec![2.5]));
         assert!(transformed(root, "e".into(), &make(vec![2], vec![1., 2.]), Transform::UnsqueezeScalar).is_err());
+    }
+
+    /// Muse Glimmer's names, its two-frame projection cut in two, and a head's rows as pairs of neighbours.
+    #[test]
+    fn muse_tensors_become_the_projector_files() {
+        let named = |name| muse_name(name, 2).map(|r| r.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
+        assert_eq!(named("model.vision_adapter.fc2.weight").unwrap(), ["mm.1.weight"]);
+        assert_eq!(named("model.vision_tower.layers.7.attn.proj.bias").unwrap(), ["v.blk.7.attn_out.bias"]);
+        assert_eq!(named("model.vision_tower.ln_pre.weight").unwrap(), ["v.pre_ln.weight"]);
+        assert!(named("model.language_model.layers.0.mlp.up_proj.weight").is_none());
+        let root = Path::new("nowhere");
+        let rows: Vec<f32> = (0..8).map(|v| v as f32).collect();
+        let q = f32_tensor("q".into(), vec![8, 1], &rows).unwrap();
+        let paired = transformed(root, "q".into(), &q, Transform::PairRows { heads: 2 }).unwrap();
+        let mut values = Vec::new();
+        crate::dtype::to_f32(paired.dtype, paired.data.bytes().unwrap(), &mut values).unwrap();
+        assert_eq!(values, [0.0, 2.0, 1.0, 3.0, 4.0, 6.0, 5.0, 7.0]);
+        let patch = f32_tensor("p".into(), vec![2, 6], &(0..12).map(|v| v as f32).collect::<Vec<_>>()).unwrap();
+        let second = transformed(root, "p".into(), &patch, Transform::LinearFrame(1)).unwrap();
+        values.clear();
+        crate::dtype::to_f32(second.dtype, second.data.bytes().unwrap(), &mut values).unwrap();
+        assert_eq!((second.shape, values), (vec![2, 3, 1, 1], vec![3.0, 4.0, 5.0, 9.0, 10.0, 11.0]));
     }
 }

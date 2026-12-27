@@ -129,7 +129,8 @@ A few more things you might need:
 
 ## Pictures
 
-Some models can look at pictures: Qwen4-35B-A3B, NemoChonk Nano, Qwen3.5, Qwen3-VL, Qwen2.5-VL and Gemma 4 so far. With a GGUF model that takes a second file,
+Some models can look at pictures: Qwen4-35B-A3B, NemoChonk Nano, Muse Glimmer 1.5, Qwen3.5, Qwen3-VL, Qwen2.5-VL and Gemma 4
+so far. With a GGUF model that takes a second file,
 the projector (often called `mmproj-*.gguf`). A Hugging Face folder already has that part in it.
 
 ```rust,no_run

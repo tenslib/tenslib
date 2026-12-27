@@ -166,6 +166,25 @@ impl VisionGpu for Gpu {
         Ok(())
     }
 
+    fn geglu_erf(&self, g: &mut GpuBuffer, u: &GpuBuffer, count: usize) -> Result<()> {
+        need(g, count)?;
+        need(u, count)?;
+        let blocks = u32::try_from(count.div_ceil(BLOCK as usize)).map_err(|_| too_large())?;
+        let mut arguments = [KernelArg::Out(g), KernelArg::In(u), KernelArg::U64(count as u64)];
+        // SAFETY: geglu_erf(float* g, const float* u, u64 count): `count` floats of each, inside.
+        unsafe { super::kernels_of(self)?.geglu_erf.launch([blocks, 1, 1], [BLOCK, 1, 1], &mut arguments) }?;
+        Ok(())
+    }
+
+    fn vision_gelu_exact(&self, x: &mut GpuBuffer, count: usize) -> Result<()> {
+        need(x, count)?;
+        let blocks = u32::try_from(count.div_ceil(BLOCK as usize)).map_err(|_| too_large())?;
+        let mut arguments = [KernelArg::Out(x), KernelArg::U64(count as u64)];
+        // SAFETY: vision_gelu_exact(float* x, u64 count): `count` floats of x, inside.
+        unsafe { super::kernels_of(self)?.vision_gelu_exact.launch([blocks, 1, 1], [BLOCK, 1, 1], &mut arguments) }?;
+        Ok(())
+    }
+
     fn vision_geglu(&self, g: &mut GpuBuffer, u: &GpuBuffer, count: usize) -> Result<()> {
         need(g, count)?;
         need(u, count)?;
@@ -765,6 +784,16 @@ mod tests {
         let mut xg = put(&gpu, &x);
         gpu.vision_gelu_tanh(xg.buffer_mut(), x.len()).unwrap();
         assert_same_bits("gelu", &back(&gpu, xg.buffer(), x.len()), &want);
+        let u = floats(5, 5000, 2.0);
+        let mut want = x.clone();
+        crate::kernels::geglu_erf(&mut want, &u);
+        let (mut xg, ug) = (put(&gpu, &x), put(&gpu, &u));
+        gpu.geglu_erf(xg.buffer_mut(), ug.buffer(), x.len()).unwrap();
+        assert_same_bits("exact gelu", &back(&gpu, xg.buffer(), x.len()), &want);
+        let (mut want, mut xg) = (x.clone(), put(&gpu, &x));
+        crate::kernels::gelu_exact(&mut want);
+        gpu.vision_gelu_exact(xg.buffer_mut(), x.len()).unwrap();
+        assert_same_bits("exact gelu, no gate", &back(&gpu, xg.buffer(), x.len()), &want);
         let bias = floats(4, 100, 1.0);
         let want: Vec<f32> = x.iter().enumerate().map(|(i, v)| v + bias[i % 100]).collect();
         let mut xg = put(&gpu, &x);
