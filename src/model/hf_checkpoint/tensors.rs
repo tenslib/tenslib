@@ -4,7 +4,13 @@
 use super::*;
 
 /// Copies `bytes` into a new CPU buffer and describes all of it.
+///
+/// In a shapes-only load ([`ShapesOnly`]) a long tensor's bytes are not kept (a mebibyte and more: the tensors computed
+/// from config.json, whose bytes are used, are far shorter).
 pub(super) fn owned_data(bytes: &[u8]) -> Result<TensorData> {
+    if ShapesOnly::on() && bytes.len() >= 1 << 20 {
+        return unfilled(bytes.len());
+    }
     TensorData::from_bytes(bytes)
 }
 
@@ -93,7 +99,7 @@ fn qwen3_cls_output(root: &Path, head: &CanonicalTensor, ids: [usize; 2]) -> Res
         dtype: DTypeId::Float32,
         shape: vec![2, width as u64],
         data: owned_data(&values)?,
-        attrs: Metadata::new(),
+        attrs: head.attrs.clone(),
     })
 }
 
@@ -326,7 +332,7 @@ fn fp8_dequantize(root: &Path, tensor: &CanonicalTensor, scale: &CanonicalTensor
 #[allow(clippy::too_many_arguments)]
 pub(super) fn hand_tensors(
     root: &Path,
-    weights: &ShardedWeights,
+    weights: &[&CanonicalTensor],
     dict: &Map<String, Value>,
     table: &[HfHandRow],
     n_layer: usize,
@@ -365,11 +371,12 @@ pub(super) fn hand_tensors(
     let hadamard = hadamard_manifest(root)?;
     // A row's companions (`with`, a quantised tensor's `scales`) are read with it, by their local names; a tensor that
     // is only some row's companion has no row of its own.
-    let by_local: HashMap<String, &CanonicalTensor> = weights.tensors().map(|t| (hand_local(&t.name), t)).collect();
+    let by_local: HashMap<String, &CanonicalTensor> =
+        weights.iter().copied().map(|t| (hand_local(&t.name), t)).collect();
     let companion_patterns: Vec<&String> = rows.iter().flat_map(|(.., with)| with).collect();
     // FP8 weights dequantized first (`fp8_setting`), each with its sibling scale (`<module>.scale`, DeepSeek's;
     // `<name>_scale_inv`, the transformers form), which is then not a tensor of its own.
-    let by_name: HashMap<&str, &CanonicalTensor> = weights.tensors().map(|t| (t.name.as_str(), t)).collect();
+    let by_name: HashMap<&str, &CanonicalTensor> = weights.iter().copied().map(|t| (t.name.as_str(), t)).collect();
     let mut dequantized: HashMap<String, CanonicalTensor> = HashMap::new();
     let mut consumed: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(fp8) = fp8 {
@@ -380,7 +387,7 @@ pub(super) fn hand_tensors(
                 transforms.contains(&"engram_rows") && hand_match(pattern, &local, n_layer).is_some()
             })
         };
-        for tensor in weights.tensors() {
+        for tensor in weights.iter().copied() {
             if !matches!(tensor.dtype, DTypeId::Float8E4m3fn | DTypeId::Float8E5m2)
                 || skip(&tensor.name)
                 || own_fp8(&tensor.name)
@@ -400,7 +407,7 @@ pub(super) fn hand_tensors(
     // An expert's own value change, made before its block's experts are stacked (the stacks then hold the changed
     // tensors): DeepseekV4Model's packed FP4 experts, each repacked into MXFP4 with its own scales.
     let mut repacked: HashMap<String, CanonicalTensor> = HashMap::new();
-    for tensor in weights.tensors() {
+    for tensor in weights.iter().copied() {
         if skip(&tensor.name) {
             continue;
         }
@@ -427,7 +434,7 @@ pub(super) fn hand_tensors(
             break;
         }
     }
-    for tensor in weights.tensors() {
+    for tensor in weights.iter().copied() {
         if skip(&tensor.name) || consumed.contains(&tensor.name) {
             continue;
         }
@@ -894,11 +901,11 @@ const FLINT_BIAS: &str = ".mlp.gate.expert_bias";
 // UPSTREAM llama.cpp f6d944f6d5d3 conversion/flint.py FlintModel.modify_tensors
 fn flint_dropped_bias(
     root: &Path,
-    weights: &ShardedWeights,
+    weights: &[&CanonicalTensor],
     dict: &Map<String, Value>,
     converter: &Converter,
 ) -> Result<bool> {
-    if converter.class != "FlintModel" || !weights.tensors().any(|tensor| tensor.name.ends_with(FLINT_BIAS)) {
+    if converter.class != "FlintModel" || !weights.iter().copied().any(|tensor| tensor.name.ends_with(FLINT_BIAS)) {
         return Ok(false);
     }
     match dict.get("router_expert_bias") {
@@ -917,10 +924,12 @@ fn flint_dropped_bias(
 thread_local! {
     /// Set while [`HfCheckpoint::load_shapes`](super::HfCheckpoint::load_shapes) runs on this thread.
     static SHAPES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The zeros every tensor of the load whose bytes are not made shares ([`unfilled`]).
+    static ZEROS: std::cell::RefCell<Option<Arc<tensmem::Buffer>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Marks this thread's loading as for shapes only until it is dropped: the expert steps then allocate their tensors
-/// (zeroed pages, which take no memory until written) without copying the experts into them.
+/// Marks this thread's loading as for shapes only until it is dropped: the expert steps then give their tensors zeros
+/// ([`unfilled`]) without copying the experts.
 pub(super) struct ShapesOnly;
 
 impl ShapesOnly {
@@ -937,30 +946,55 @@ impl ShapesOnly {
 impl Drop for ShapesOnly {
     fn drop(&mut self) {
         SHAPES_ONLY.with(|f| f.set(false));
+        ZEROS.with(|z| z.borrow_mut().take());
     }
 }
 
-/// A zeroed buffer of `len` bytes, for a tensor whose bytes a shapes-only load does not make: a sparse file of the
-/// cache directory, mapped and unlinked, so that it takes neither memory nor disk (an aligned allocation is zeroed by
-/// writing every page, which for a large mixture's experts is more memory than the machine has). In memory where the
-/// cache directory cannot take it.
-fn unfilled(len: usize) -> Result<tensmem::Buffer> {
-    let sparse = (|| {
-        let dir = cache_dir()?;
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = dir.join(format!("shapes-{}-{n}.tmp", std::process::id()));
-        let mapped = std::fs::File::create(&path)
-            .and_then(|f| f.set_len(len as u64))
-            .and_then(|()| tensmem::mmap::map_file(&path).map_err(std::io::Error::other));
-        let removed = std::fs::remove_file(&path);
-        let buffer = mapped?;
-        removed?;
-        Ok::<_, std::io::Error>(buffer)
-    })();
-    match sparse {
-        Ok(buffer) => Ok(buffer),
-        Err(_) => Ok(tensmem::MemoryBackend::allocate(&tensmem::backend::cpu::CpuBackend::new(), len)?),
+/// `len` zeros, for a tensor whose bytes a shapes-only load does not make. The tensors of one load share them, so that
+/// they come to the largest tensor's size and not to all of theirs: a sparse file of the cache directory, mapped and
+/// unlinked, which takes neither memory nor disk; in memory where that cannot be done (Windows removes no mapped file).
+fn unfilled(len: usize) -> Result<TensorData> {
+    let shared = ZEROS.with(|z| z.borrow().clone()).filter(|b| b.len() >= len);
+    let zeros = match shared {
+        Some(zeros) => zeros,
+        None => {
+            let sparse = (|| {
+                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = cache_dir()?.join(format!("shapes-{}-{n}.tmp", std::process::id()));
+                map_unlinked(&path, |file| file.set_len(len as u64))
+            })();
+            let zeros = Arc::new(match sparse {
+                Ok(buffer) => buffer,
+                Err(_) => tensmem::MemoryBackend::allocate(&tensmem::backend::cpu::CpuBackend::new(), len)?,
+            });
+            ZEROS.with(|z| *z.borrow_mut() = Some(zeros.clone()));
+            zeros
+        }
+    };
+    TensorData::new(zeros, 0, len)
+}
+
+/// The new file `path`, written by `write`, mapped, and its name removed: the mapping keeps the bytes until it is dropped, and
+/// no file is left. Nor is one where this fails, as it does where a mapped file cannot be removed.
+fn map_unlinked(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<tensmem::Buffer> {
+    let mapped = std::fs::File::create(path)
+        .and_then(|mut file| write(&mut file))
+        .and_then(|()| tensmem::mmap::map_file(path).map_err(std::io::Error::other));
+    let removed = std::fs::remove_file(path);
+    match (mapped, removed) {
+        (Ok(buffer), Ok(())) => Ok(buffer),
+        (mapped, removed) => {
+            // Unmapped first: the file can then be removed.
+            let error = mapped.err();
+            if removed.is_err() {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(error.or(removed.err()).unwrap_or_else(|| std::io::Error::other("the file could not be mapped")))
+        }
     }
 }
 
@@ -997,6 +1031,22 @@ pub(super) fn stack_experts(
             ));
         }
     };
+    // Plain floats of different kinds are stacked as F32, which holds the others exactly: some experts' values
+    // changed (convert::Change, F32) and the rest as the checkpoint has them.
+    let plain = |t: &CanonicalTensor| matches!(t.dtype, DTypeId::Float32 | DTypeId::Float16 | DTypeId::Bfloat16);
+    if slices.iter().flatten().any(|s| s.dtype != first.dtype) && slices.iter().flatten().all(|s| plain(s)) {
+        let wide = slices
+            .iter()
+            .flatten()
+            .map(|slice| {
+                let mut values = Vec::new();
+                crate::dtype::to_f32(slice.dtype, slice.data.bytes()?, &mut values)?;
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                Ok(CanonicalTensor { dtype: DTypeId::Float32, data: owned_data(&bytes)?, ..(*slice).clone() })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return stack_experts(root, gguf_name, &wide.iter().map(Some).collect::<Vec<_>>(), spill);
+    }
     let each = first.data.len();
     for slice in slices.iter().flatten() {
         if slice.dtype != first.dtype || slice.shape != first.shape {
@@ -1006,8 +1056,13 @@ pub(super) fn stack_experts(
             ));
         }
     }
-    let buffer = match (!ShapesOnly::on() && spill).then(|| stack_to_file(slices)) {
-        _ if ShapesOnly::on() => unfilled(each * slices.len())?,
+    let mut shape = vec![slices.len() as u64];
+    shape.extend_from_slice(&first.shape);
+    if ShapesOnly::on() {
+        let data = unfilled(each * slices.len())?;
+        return Ok(CanonicalTensor { name: gguf_name, dtype: first.dtype, shape, data, attrs: first.attrs.clone() });
+    }
+    let buffer = match spill.then(|| stack_to_file(slices)) {
         Some(Ok(buffer)) => buffer,
         other => {
             if let Some(Err(error)) = other {
@@ -1021,8 +1076,6 @@ pub(super) fn stack_experts(
             buffer
         }
     };
-    let mut shape = vec![slices.len() as u64];
-    shape.extend_from_slice(&first.shape);
     let data = TensorData::new(Arc::new(buffer), 0, each * slices.len())?;
     Ok(CanonicalTensor { name: gguf_name, dtype: first.dtype, shape, data, attrs: first.attrs.clone() })
 }
@@ -1035,18 +1088,13 @@ fn stack_to_file(slices: &[Option<&CanonicalTensor>]) -> std::io::Result<tensmem
     let dir = cache_dir()?;
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("experts-{}-{n}.tmp", std::process::id()));
-    let written = (|| {
-        let mut file = std::io::BufWriter::with_capacity(1 << 22, std::fs::File::create(&path)?);
+    map_unlinked(&path, |file| {
+        let mut file = std::io::BufWriter::with_capacity(1 << 22, file);
         for slice in slices.iter().flatten() {
             file.write_all(slice.data.bytes().map_err(std::io::Error::other)?)?;
         }
-        file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        tensmem::mmap::map_file(&path).map_err(std::io::Error::other)
-    })();
-    let removed = std::fs::remove_file(&path);
-    let buffer = written?;
-    removed?;
-    Ok(buffer)
+        file.into_inner().map_err(|e| e.into_error())?.sync_all()
+    })
 }
 
 /// The gate or up half of a fused expert tensor, split on its second-to-last axis.
@@ -1073,7 +1121,7 @@ pub(super) fn expert_half(root: &Path, tensor: &CanonicalTensor, up: bool) -> Re
     if ShapesOnly::on() {
         let mut shape = tensor.shape.clone();
         shape[n - 2] /= 2;
-        let data = TensorData::new(Arc::new(unfilled(half * outer)?), 0, half * outer)?;
+        let data = unfilled(half * outer)?;
         return Ok(CanonicalTensor {
             name: tensor.name.clone(),
             dtype: tensor.dtype,
@@ -1521,12 +1569,24 @@ pub(super) fn converter_token_count(root: &Path) -> Result<u64> {
     Ok((vocab + added) as u64)
 }
 
-/// Renames every tensor, drops what the converter drops, and reorders the llama Q and K rows.
+/// What [`convert_tensors`] works out from a directory whatever tensors it is given, kept from its first call to the
+/// next: called for each tensor alone, it would spend its time on these.
+#[derive(Default)]
+pub(super) struct Kept {
+    /// The architecture's name table, filled in for every block.
+    names: std::cell::OnceCell<NameMap>,
+    /// For a Qwen3 reranker, the ids of "yes" and "no".
+    reranker: std::cell::OnceCell<Option<[usize; 2]>>,
+}
+
+/// Renames every tensor, drops what the converter drops, and reorders the llama Q and K rows. `kept` is new, or that of
+/// an earlier call for the same directory.
 pub(super) fn convert_tensors(
     root: &Path,
-    weights: &ShardedWeights,
+    weights: &[&CanonicalTensor],
     dict: &Map<String, Value>,
     converter: &Converter,
+    kept: &Kept,
 ) -> Result<Vec<CanonicalTensor>> {
     let n_layer = find_hparam(dict, &["n_layers", "num_hidden_layers", "n_layer", "num_layers"])
         .and_then(Value::as_u64)
@@ -1620,7 +1680,7 @@ pub(super) fn convert_tensors(
         }
         return Ok(out);
     }
-    let names = NameMap::new(converter, n_layer);
+    let names = kept.names.get_or_init(|| NameMap::new(converter, n_layer));
 
     // Qwen3Model renames like Qwen2Model unless the checkpoint is a reranker or has a `linear.weight` tensor; then
     // it changes the head. Loading such a checkpoint as a plain language model would silently give the wrong model.
@@ -1635,10 +1695,14 @@ pub(super) fn convert_tensors(
     // F32 output.
     let mut reranker_rows: Option<[usize; 2]> = None;
     if converter.class == "Qwen3Model" {
-        if qwen3_is_reranker(root, dict, converter)? {
-            reranker_rows = Some(qwen3_yes_no(root)?);
-        }
-        if weights.tensor("linear.weight").is_some() {
+        reranker_rows = match kept.reranker.get() {
+            Some(rows) => *rows,
+            None => {
+                let rows = if qwen3_is_reranker(root, dict, converter)? { Some(qwen3_yes_no(root)?) } else { None };
+                *kept.reranker.get_or_init(|| rows)
+            }
+        };
+        if weights.iter().any(|t| t.name == "linear.weight") {
             return Err(unsupported(
                 root,
                 "this Qwen3 checkpoint has a linear.weight tensor, the output projection of an embedding model; \
@@ -1651,7 +1715,7 @@ pub(super) fn convert_tensors(
     let mut out: Vec<CanonicalTensor> = Vec::with_capacity(weights.len());
     let mut seen: HashMap<String, String> = HashMap::new();
     let tied = dict.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false);
-    for tensor in weights.tensors() {
+    for tensor in weights.iter().copied() {
         // For a reranker with a tied head, the tensor whose name contains `embed_tokens` also gives cls.output.weight
         // (its rows for yes and no, in that order) and is then renamed as usual. With an untied head, the tensor whose
         // name contains `lm_head` gives only cls.output.weight, and the head itself is not written.
@@ -1728,6 +1792,8 @@ pub(super) fn convert_tensors(
         }
         let data = match names.permuted_heads(&filtered, dict) {
             None => tensor.data.clone(),
+            // Reordering rows changes no shape (its check is made when the values are).
+            Some(_) if ShapesOnly::on() => tensor.data.clone(),
             Some(heads) => {
                 let rows = tensor.shape.first().copied().unwrap_or(0) as usize;
                 let permuted = permute_rows(tensor.data.bytes()?, rows, heads as usize).ok_or_else(|| {

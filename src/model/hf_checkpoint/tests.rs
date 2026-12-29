@@ -628,6 +628,12 @@ fn experts_stack_on_a_new_outer_axis() {
         assert_eq!(out.shape, [2, 2, 2]);
         assert_eq!(f32_values(&out), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
     }
+    // Experts stored in different plain floats are stacked as F32.
+    let half: Vec<u8> = [5.0f32, 6.0, 7.0, 8.0].iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect();
+    let f16 = CanonicalTensor { dtype: DTypeId::Float16, data: owned_data(&half).unwrap(), ..e1.clone() };
+    let out = stack_experts(root, "x".into(), &[Some(&f16), Some(&e0)], false).unwrap();
+    assert_eq!(out.dtype, DTypeId::Float32);
+    assert_eq!(f32_values(&out), [5.0, 6.0, 7.0, 8.0, 1.0, 2.0, 3.0, 4.0]);
     // A missing expert is the converter's failure.
     assert!(stack_experts(root, "x".into(), &[Some(&e0), None], false).is_err());
     let odd = f32_tensor("e1", &[5.0, 6.0], vec![1, 2]);
@@ -662,6 +668,9 @@ fn a_shapes_only_load_gives_the_shapes_without_the_experts() {
             let out = stack_experts(root, "s".into(), &[Some(&e0), Some(&e1)], spill).unwrap();
             assert_eq!((out.shape.as_slice(), out.dtype), (&[2, 2, 2][..], e0.dtype));
             assert_eq!(f32_values(&out), [0.0; 8]);
+            // The tensors of a load share their zeros.
+            let again = stack_experts(root, "t".into(), &[Some(&e1), Some(&e0)], spill).unwrap();
+            assert!(Arc::ptr_eq(out.data.buffer(), again.data.buffer()));
         }
         let up = expert_half(root, &fused, true).unwrap();
         assert_eq!((up.shape.as_slice(), f32_values(&up)), (&[2, 2, 1][..], vec![0.0; 4]));
@@ -1119,7 +1128,14 @@ fn qwen35_linear_attention_is_read_unjoined() {
 
         let weights = HfDirectory::open(&root).unwrap().read_weights(&ReadOptions::default()).unwrap();
         let (dict, converter) = dict(config);
-        let tensors = tensors::convert_tensors(&root, &weights, &dict, &converter).unwrap();
+        let tensors = tensors::convert_tensors(
+            &root,
+            &weights.tensors().collect::<Vec<_>>(),
+            &dict,
+            &converter,
+            &Default::default(),
+        )
+        .unwrap();
         for file in ["model.safetensors", "config.json"] {
             std::fs::remove_file(root.join(file)).unwrap();
         }

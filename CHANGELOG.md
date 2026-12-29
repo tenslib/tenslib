@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.3
+
+- **Converting a model needs much less memory** (`convert`): each tensor is read, renamed, converted and written before the next, a mixture's
+  experts a block at a time. Before, a Llama's attention matrices and every mixture's experts were rearranged first, all of them at
+  once. The files are the same, byte for byte. Qwen3.5-35B-A3B from its 67 GB folder: 24.3 GB of memory before, 3.2 GB now.
+- The API gains `convert::Source`: a model folder opened for conversion, whose tensors can be given new values as each is converted (`Source::convert`'s
+  `change`): a merge of two models, for example, with no folder of its own in between. `Source::choices` lists the tensors whose format a
+  plan chooses, with the model's own name for each.
+
 ## 0.6.2
 
 - **Inkling-2-Mini is a good deal faster on an NVIDIA GPU that does not hold all of it.** Its repeated layers' experts go to the GPU first, the
@@ -14,7 +23,7 @@
   now 1,000. The exact mode's results are the same.
 - **Macs read prompts and check guesses much faster in many cases** (tensmath-metal 0.2.1). On an M5 or later, a few tokens at a time: giving a
   text back with changes, gemma-4-E2B Q8_0 on an M6, 68 tokens a second and now 118, and guessing ahead no longer slows new writing. On an M1 to M4,
-  every prompt, but for Q4_K weights, was read hardly faster than a reply is written, and is now read many times as fast; there prompt lookup
+  every prompt, but for Q4_K, Q4_1 and Q5_1 weights, was read hardly faster than a reply is written, and is now read many times as fast; there prompt lookup
   guesses only after 12 tokens in a row that were in the conversation before. (Those Macs' figures are from an M6 with its newer matrix units
   turned off.)
 - Docs: in the fast mode guessing ahead can change the wording of any model's reply a little, not only a mixture's.

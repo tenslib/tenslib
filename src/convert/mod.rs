@@ -14,8 +14,11 @@
 //! The names, keys and the tensors' values follow llama.cpp's converter (`convert_hf_to_gguf.py`), so that a
 //! directory converted with [`TypePlan::Converter`] gives the tensors and keys that converter gives with the same
 //! `--outtype`; the types of the tensors may instead be chosen tensor by tensor ([`TypePlan::Each`]), which is how
-//! mixes of number formats are made. One tensor is converted at a time, its values spread over the thread pool, and
-//! written at its place: memory holds the mapped weights and one tensor's output.
+//! mixes of number formats are made.
+//!
+//! One tensor is read, renamed, converted and written at a time (a mixture's experts a block at a time, as they become
+//! one tensor), its values spread over the thread pool: memory holds that tensor and its output, however large the
+//! model. A [`Source`] may be given other values for its tensors, asked for as each is converted.
 //!
 //! ## Not done here
 //!
@@ -30,6 +33,7 @@
 // ModelBase.__init__ (--outtype auto), TextModel.set_gguf_parameters (general.file_type); gguf-py/gguf/metadata.py
 // (general.sampling.* from generation_config.json).
 
+use std::collections::HashMap;
 use std::path::Path;
 
 pub mod imatrix;
@@ -37,13 +41,13 @@ pub mod presets;
 
 use serde_json::Value;
 
-use crate::canonical::{ArrayValue, CanonicalTensor, Metadata, TypedValue};
+use crate::canonical::{ArrayValue, CanonicalTensor, Metadata, TensorData, TypedValue};
 use crate::dtype::DTypeId;
 use crate::error::{Error, Result};
 use crate::formats::gguf_write::{GgufWriter, Layout, TensorEntry};
-use crate::formats::hf_dir::HfDirectory;
+use crate::formats::hf_dir::{HfDirectory, ShardedWeights};
 use crate::formats::policy::ReadOptions;
-use crate::model::hf_checkpoint::{HfCheckpoint, tokenizer_keys};
+use crate::model::hf_checkpoint::{HfCheckpoint, TensorRules, tokenizer_keys};
 
 /// The `--outtype` choices of llama.cpp's converter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +139,12 @@ pub fn convert_with_keys(
     matrix: Option<(&imatrix::ImportanceMatrix, &Path)>,
     keys: &[(String, TypedValue)],
 ) -> Result<Converted> {
+    descriptive_only(out, keys)?;
+    Source::open(dir)?.convert(out, plan, matrix, keys, None)
+}
+
+/// Refuses a key that is not a descriptive one ([`convert_with_keys`]).
+fn descriptive_only(out: &Path, keys: &[(String, TypedValue)]) -> Result<()> {
     for (key, _) in keys {
         let structural =
             ["general.architecture", "general.alignment", "general.file_type", "general.quantization_version"];
@@ -145,9 +155,264 @@ pub fn convert_with_keys(
             });
         }
     }
-    let directory = HfDirectory::open(dir)?;
-    let checkpoint = HfCheckpoint::load(&directory, &ReadOptions::default())?;
-    let (tensors, targets, mut metadata) = prepare(dir, &directory, &checkpoint, plan)?;
+    Ok(())
+}
+
+/// A Hugging Face directory opened for conversion, whose tensors' values may be changed as they are converted: a
+/// merge of two models, or weights changed in some other way, written without saving a directory of its own in between.
+///
+/// [`convert`] and [`plan_file`] are this with nothing changed. The weights are mapped, not read, until they are
+/// converted, a tensor at a time.
+#[derive(Debug, Clone)]
+pub struct Source {
+    directory: HfDirectory,
+    weights: ShardedWeights,
+}
+
+/// New values for a checkpoint's tensors, asked for as each is converted ([`Source::convert`]): given a tensor's
+/// Hugging Face name, its values as float32, little-endian, in the tensor's own shape and order, or `None` to leave it as
+/// it is.
+pub type Change<'a> = dyn Fn(&str) -> Result<Option<TensorData>> + 'a;
+
+/// A tensor whose format a plan chooses ([`Source::choices`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    /// Its GGUF name, as [`TypePlan::Each`]'s function is given it.
+    pub name: String,
+    /// The checkpoint's tensor it is made from; the first of them where several are joined (a mixture's experts, stacked
+    /// into one tensor). `None` for a tensor made some other way.
+    pub origin: Option<String>,
+    /// Its dimensions, outermost first.
+    pub shape: Vec<u64>,
+    /// The format of its values as the checkpoint has them.
+    pub stored: DTypeId,
+}
+
+/// The attribute a checkpoint's tensor carries its own name in, through the conversion to GGUF names.
+const ORIGIN: &str = "tenslib.origin";
+
+impl Source {
+    /// Opens the directory `dir` and maps its weights.
+    ///
+    /// # Errors
+    ///
+    /// As [`HfDirectory::open`] and [`HfDirectory::read_weights`].
+    pub fn open(dir: &Path) -> Result<Source> {
+        let directory = HfDirectory::open(dir)?;
+        let weights = directory.read_weights(&ReadOptions::default())?;
+        Ok(Source { directory, weights })
+    }
+
+    /// Whether `values` can stand for those of `tensor` ([`Change`]).
+    fn check_values(&self, tensor: &CanonicalTensor, values: &TensorData) -> Result<()> {
+        let refused = |detail: String| Error::Unsupported { path: self.directory.root.clone(), detail };
+        let name = &tensor.name;
+        if values.len() as u64 != tensor.element_count() * 4 {
+            return Err(refused(format!(
+                "{name} holds {} values, and {} bytes of float32 were given",
+                tensor.element_count(),
+                values.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The tensors whose format a [`TypePlan::Each`] chooses, in the file's order, with the checkpoint's tensor each is
+    /// made from: for a caller that chooses by the checkpoint's names. The others are written F32, or as the rules that
+    /// stand over any plan say, whatever a plan would choose.
+    ///
+    /// # Errors
+    ///
+    /// As [`plan_file`].
+    pub fn choices(&self) -> Result<Vec<Choice>> {
+        let mut weights = self.weights.clone();
+        for tensor in weights.files.iter_mut().flat_map(|f| &mut f.tensors) {
+            tensor.attrs.insert(ORIGIN.into(), TypedValue::String(tensor.name.clone()));
+        }
+        let checkpoint = HfCheckpoint::load_weights_shapes(&self.directory, weights)?;
+        let asked = std::sync::Mutex::new(std::collections::HashSet::new());
+        let note = |name: &str, _: &[u64], stored: DTypeId| {
+            asked.lock().unwrap_or_else(|p| p.into_inner()).insert(name.to_string());
+            stored
+        };
+        let plan = TypePlan::Each { choose: &note, file_type: None };
+        let (tensors, _, _) = prepare(&self.directory.root, &self.directory, &checkpoint, &plan)?;
+        let asked = asked.into_inner().unwrap_or_else(|p| p.into_inner());
+        let chosen = tensors.iter().filter(|t| asked.contains(&t.name));
+        Ok(chosen
+            .map(|t| Choice {
+                name: t.name.clone(),
+                origin: t.attrs.get(ORIGIN).and_then(TypedValue::as_str).map(str::to_string),
+                shape: t.shape.clone(),
+                stored: t.dtype,
+            })
+            .collect())
+    }
+
+    /// The file [`convert`](Self::convert) would write, as [`plan_file`].
+    ///
+    /// # Errors
+    ///
+    /// As [`plan_file`].
+    pub fn plan(&self, plan: &TypePlan<'_>) -> Result<PlannedFile> {
+        let checkpoint = HfCheckpoint::load_weights_shapes(&self.directory, self.weights.clone())?;
+        let (tensors, targets, metadata) = prepare(&self.directory.root, &self.directory, &checkpoint, plan)?;
+        let tensors = tensors.iter().zip(targets).map(|(t, d)| (t.name.clone(), t.shape.clone(), d)).collect();
+        Ok(PlannedFile { metadata, tensors })
+    }
+
+    /// Writes the GGUF file `out`, as [`convert_with_keys`], with `change`'s values for the tensors it gives any for.
+    ///
+    /// `change` is called once for each of the checkpoint's tensors that goes into the file, just before that tensor
+    /// (or the block's experts it is one of) is converted, and what it returns is dropped after: so a model whose every
+    /// tensor changes needs no more memory than one of them. Tensors not stored as F32, F16 or BF16 are not asked about.
+    ///
+    /// # Errors
+    ///
+    /// As [`convert_with_keys`]; `change`'s own errors, and [`Error::Unsupported`] for a number of values that is not the
+    /// tensor's.
+    pub fn convert(
+        &self,
+        out: &Path,
+        plan: &TypePlan<'_>,
+        matrix: Option<(&imatrix::ImportanceMatrix, &Path)>,
+        keys: &[(String, TypedValue)],
+        change: Option<&Change<'_>>,
+    ) -> Result<Converted> {
+        descriptive_only(out, keys)?;
+        write_file(self, out, plan, matrix, keys, change)
+    }
+
+    /// The tensors at `at` (file, index), with `change`'s values.
+    fn some(&self, at: &[(usize, usize)], change: Option<&Change<'_>>) -> Result<Vec<CanonicalTensor>> {
+        let mut tensors = Vec::with_capacity(at.len());
+        for &(f, t) in at {
+            let mut tensor = self.weights.files[f].tensors[t].clone();
+            if let Some(change) = change
+                && is_plain_float(tensor.dtype)
+                && let Some(values) = change(&tensor.name)?
+            {
+                self.check_values(&tensor, &values)?;
+                tensor.dtype = DTypeId::Float32;
+                tensor.data = values;
+            }
+            tensors.push(tensor);
+        }
+        Ok(tensors)
+    }
+
+    /// The checkpoint cut into the smallest parts that can be converted on their own, for the tensors `planned` (in
+    /// the file's order): a tensor by itself where its rules need no other, else the tensors of its block that do (a
+    /// mixture's experts, which become one tensor), else the whole block. Worked out by applying the rules to the
+    /// parts' shapes: the parts together give exactly the planned tensors, each once, or the whole checkpoint is one
+    /// part.
+    fn parts(&self, rules: &TensorRules, planned: &[&CanonicalTensor]) -> Result<Vec<Part>> {
+        let index: HashMap<&str, usize> = planned.iter().enumerate().map(|(i, t)| (t.name.as_str(), i)).collect();
+        let mut claimed = vec![false; planned.len()];
+        // What the rules give for some tensors, as places in `planned`: None where they fail or give another tensor
+        // than the plan's. A tensor another part gives already is left to it (one computed from config.json, that the
+        // rules add whatever they are given).
+        let outputs = |at: &[(usize, usize)], claimed: &[bool]| -> Result<Option<Vec<usize>>> {
+            let some: Vec<&CanonicalTensor> = at.iter().map(|&(f, t)| &self.weights.files[f].tensors[t]).collect();
+            let Ok(given) = rules.apply_shapes(&some) else { return Ok(None) };
+            let mut places = Vec::new();
+            for t in &given {
+                match index.get(t.name.as_str()) {
+                    Some(&i) if planned[i].shape == t.shape && planned[i].dtype == t.dtype => {
+                        if !claimed[i] {
+                            places.push(i);
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some(places))
+        };
+        /// A block's tensors: all of them, those not converted alone, and whether any of those needs others.
+        #[derive(Default)]
+        struct Block {
+            all: Vec<(usize, usize)>,
+            left: Vec<(usize, usize)>,
+            needs: bool,
+        }
+        let mut blocks: std::collections::BTreeMap<Option<u64>, Block> = Default::default();
+        let mut parts = Vec::new();
+        for (f, file) in self.weights.files.iter().enumerate() {
+            for (t, tensor) in file.tensors.iter().enumerate() {
+                let number = tensor.name.split('.').find_map(|p| p.parse::<u64>().ok());
+                let block = blocks.entry(number).or_default();
+                block.all.push((f, t));
+                // An expert is not tried alone: it is one row of its block's, and Inkling-2's may go without a companion.
+                let alone = if is_plain_float(tensor.dtype) && !tensor.name.contains("expert") {
+                    outputs(&[(f, t)], &claimed)?
+                } else {
+                    None
+                };
+                match alone {
+                    Some(places) if !places.is_empty() => {
+                        places.iter().for_each(|&i| claimed[i] = true);
+                        parts.push(Part { inputs: vec![(f, t)], outputs: places });
+                    }
+                    // Not in the file, but perhaps read with another tensor.
+                    Some(_) => block.left.push((f, t)),
+                    None => {
+                        block.left.push((f, t));
+                        block.needs = true;
+                    }
+                }
+            }
+        }
+        let mut whole = false;
+        for block in blocks.into_values().filter(|b| b.needs) {
+            let found = match outputs(&block.left, &claimed)? {
+                Some(places) => Some((block.left, places)),
+                None => outputs(&block.all, &claimed)?.map(|places| (block.all, places)),
+            };
+            match found {
+                Some((inputs, places)) => {
+                    places.iter().for_each(|&i| claimed[i] = true);
+                    parts.push(Part { inputs, outputs: places });
+                }
+                None => whole = true,
+            }
+        }
+        let computed = |i: usize| COMPUTED.contains(&planned[i].name.as_str());
+        if whole || (0..planned.len()).any(|i| !claimed[i] && !computed(i)) {
+            log::info!("{}: converted whole, not by parts", self.directory.root.display());
+            let inputs = self.weights.files.iter().enumerate();
+            let inputs = inputs.flat_map(|(f, file)| (0..file.tensors.len()).map(move |t| (f, t))).collect();
+            return Ok(vec![Part { inputs, outputs: (0..planned.len()).filter(|&i| !computed(i)).collect() }]);
+        }
+        parts.retain(|p| !p.outputs.is_empty());
+        Ok(parts)
+    }
+}
+
+/// Some of a checkpoint's tensors, and the places in the file's order of the tensors they give ([`Source::parts`]).
+struct Part {
+    inputs: Vec<(usize, usize)>,
+    outputs: Vec<usize>,
+}
+
+/// Whether `dtype` is one of the number formats converted from: F32, F16 and BF16.
+fn is_plain_float(dtype: DTypeId) -> bool {
+    matches!(dtype, DTypeId::Float32 | DTypeId::Float16 | DTypeId::Bfloat16)
+}
+
+/// Works out the file for `checkpoint` and writes it ([`convert_with_keys`]).
+fn write_file(
+    source: &Source,
+    out: &Path,
+    plan: &TypePlan<'_>,
+    matrix: Option<(&imatrix::ImportanceMatrix, &Path)>,
+    keys: &[(String, TypedValue)],
+    change: Option<&Change<'_>>,
+) -> Result<Converted> {
+    // The file is worked out from the tensors' shapes; the values are read part by part, as they are written.
+    let directory = &source.directory;
+    let dir = directory.root.as_path();
+    let checkpoint = HfCheckpoint::load_weights_shapes(directory, source.weights.clone())?;
+    let (tensors, targets, mut metadata) = prepare(dir, directory, &checkpoint, plan)?;
     for (key, value) in keys {
         metadata.insert(key.clone(), value.clone());
     }
@@ -197,18 +462,12 @@ pub fn convert_with_keys(
     let bytes = layout.file_size();
     let writer = GgufWriter::create(out, layout)?;
     let mut encoded = Vec::new();
-    for (i, (t, &target)) in tensors.iter().zip(&targets).enumerate() {
-        // The next tensor's pages are read from the file in the background while this one is converted.
-        // DECISION: the pages of a converted tensor are kept in the page cache (no NotNeeded hint): converting one
-        // model to several types in a row read it from disk each time when they were dropped (Qwen3-0.6B F16 a
-        // second time: 13.1 s against 7.4 s).
-        if let Some(next) = tensors.get(i + 1) {
-            next.data.advise(tensmem::mmap::AccessHint::WillNeed);
-        }
+    let mut write = |i: usize, t: &CanonicalTensor| -> Result<()> {
+        let target = targets[i];
         let source = t.data.bytes()?;
         if t.dtype == target {
             writer.write_tensor(i, source)?;
-            continue;
+            return Ok(());
         }
         encoded.clear();
         encoded.resize(writer.layout().tensor_bytes(i) as usize, 0);
@@ -218,6 +477,33 @@ pub fn convert_with_keys(
         };
         convert_rows(t, source, target, weights, &mut encoded)?;
         writer.write_tensor(i, &encoded)?;
+        Ok(())
+    };
+    // The tensors computed from config.json, which no part gives.
+    for (i, t) in tensors.iter().enumerate().filter(|(_, t)| COMPUTED.contains(&t.name.as_str())) {
+        write(i, t)?;
+    }
+    let rules = TensorRules::new(directory)?;
+    let parts = source.parts(&rules, tensors)?;
+    for (p, part) in parts.iter().enumerate() {
+        // The next part's pages are read from the file in the background while this one is converted.
+        // DECISION: the pages of a converted tensor are kept in the page cache (no NotNeeded hint): converting one
+        // model to several types in a row read it from disk each time when they were dropped (Qwen3-0.6B F16 a
+        // second time: 13.1 s against 7.4 s).
+        for &(f, t) in parts.get(p + 1).map_or(&[][..], |next| &next.inputs) {
+            source.weights.files[f].tensors[t].data.advise(tensmem::mmap::AccessHint::WillNeed);
+        }
+        let some = source.some(&part.inputs, change)?;
+        let given = rules.apply(&some.iter().collect::<Vec<_>>())?;
+        for &i in &part.outputs {
+            // The shapes were checked when the parts were made; changed values keep them.
+            let t = given.iter().find(|t| t.name == tensors[i].name && t.shape == tensors[i].shape);
+            let t = t.ok_or_else(|| Error::Unsupported {
+                path: dir.to_path_buf(),
+                detail: format!("{} was planned and not made", tensors[i].name),
+            })?;
+            write(i, t)?;
+        }
     }
     writer.finish()?;
     let mut formats: Vec<(&'static str, usize)> = Vec::new();
@@ -246,9 +532,7 @@ fn prepare<'c>(
     // checkpoint's after them in their order; tenslib's loader appends them.
     let mut tensors: Vec<&CanonicalTensor> = checkpoint.file.tensors.iter().collect();
     tensors.sort_by_key(|t| !COMPUTED.contains(&t.name.as_str()));
-    if let Some(t) =
-        tensors.iter().find(|t| !matches!(t.dtype, DTypeId::Float32 | DTypeId::Float16 | DTypeId::Bfloat16))
-    {
+    if let Some(t) = tensors.iter().find(|t| !is_plain_float(t.dtype)) {
         return Err(Error::Unsupported {
             path: dir.to_path_buf(),
             detail: format!(
@@ -297,7 +581,7 @@ fn prepare<'c>(
         }
     };
     for (t, &target) in tensors.iter().zip(&targets) {
-        if !matches!(target, DTypeId::Float32 | DTypeId::Float16 | DTypeId::Bfloat16)
+        if !is_plain_float(target)
             && !crate::quant::can_quantize(target)
             && !crate::quant::can_quantize_weighted(target)
         {
@@ -319,11 +603,7 @@ fn prepare<'c>(
 ///
 /// As [`convert`], but for writing.
 pub fn plan_file(dir: &Path, plan: &TypePlan<'_>) -> Result<PlannedFile> {
-    let directory = HfDirectory::open(dir)?;
-    let checkpoint = HfCheckpoint::load_shapes(&directory, &ReadOptions::default())?;
-    let (tensors, targets, metadata) = prepare(dir, &directory, &checkpoint, plan)?;
-    let tensors = tensors.iter().zip(targets).map(|(t, d)| (t.name.clone(), t.shape.clone(), d)).collect();
-    Ok(PlannedFile { metadata, tensors })
+    Source::open(dir)?.plan(plan)
 }
 
 /// What [`plan_file`] returns.
@@ -821,6 +1101,143 @@ mod tests {
         ] {
             assert!(Recipe::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A one-block Llama written into a new directory: BF16 weights of 64 values a row, a SentencePiece vocabulary of
+    /// 32 pieces, no rotation of the rows by the converter but the one it always makes (Q and K).
+    fn small_llama(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tenslib-convert-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = r#"{"architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_size": 64,
+            "intermediate_size": 64, "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 2,
+            "vocab_size": 32, "rms_norm_eps": 1e-5, "max_position_embeddings": 128, "rope_theta": 10000.0,
+            "tie_word_embeddings": false}"#;
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        // tokenizer.model: each piece is field 1 of the message, with its text (1), score (2) and type (3: 2 unknown,
+        // 3 control, 1 normal).
+        let mut model = Vec::new();
+        for i in 0..32u8 {
+            let text = match i {
+                0 => "<unk>".to_string(),
+                1 => "<s>".to_string(),
+                2 => "</s>".to_string(),
+                _ => char::from(b'a' + i - 3).to_string(),
+            };
+            let mut piece = vec![0x0a, text.len() as u8];
+            piece.extend(text.as_bytes());
+            piece.push(0x15);
+            piece.extend((-f32::from(i)).to_le_bytes());
+            piece.extend([0x18, [2, 3, 3].get(i as usize).copied().unwrap_or(1)]);
+            model.extend([0x0a, piece.len() as u8]);
+            model.extend(piece);
+        }
+        std::fs::write(dir.join("tokenizer.model"), model).unwrap();
+        let block = "model.layers.0";
+        let tensors: Vec<(String, Vec<usize>)> = [
+            ("model.embed_tokens".to_string(), vec![32, 64]),
+            ("lm_head".to_string(), vec![32, 64]),
+            ("model.norm".to_string(), vec![64]),
+            (format!("{block}.input_layernorm"), vec![64]),
+            (format!("{block}.post_attention_layernorm"), vec![64]),
+        ]
+        .into_iter()
+        .chain(
+            ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"]
+                .into_iter()
+                .chain(["mlp.gate_proj", "mlp.down_proj", "mlp.up_proj"])
+                .map(|n| (format!("{block}.{n}"), vec![64, 64])),
+        )
+        .collect();
+        let (mut header, mut data) = (serde_json::Map::new(), Vec::new());
+        let mut state = 1u32;
+        for (name, shape) in tensors {
+            let start = data.len();
+            for _ in 0..shape.iter().product::<usize>() {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let value = (state >> 8) as f32 / (1 << 24) as f32 - 0.5;
+                data.extend(((value.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            header.insert(
+                format!("{name}.weight"),
+                serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, data.len()]}),
+            );
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.extend(data);
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        dir
+    }
+
+    /// A tensor's values as float32 bytes, each scaled.
+    fn scaled(source: &Source, name: &str, by: f32) -> TensorData {
+        let t = source.weights.tensor(name).unwrap();
+        let mut values = Vec::new();
+        crate::dtype::to_f32(t.dtype, t.data.bytes().unwrap(), &mut values).unwrap();
+        let bytes: Vec<u8> = values.iter().flat_map(|v| (v * by).to_le_bytes()).collect();
+        TensorData::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn changed_values_are_converted_as_the_checkpoints_are() {
+        let dir = small_llama("replace");
+        let recipe = Recipe::parse("default = Q8_0\nattn_v = F16\ntoken_embd = Q4_0").unwrap();
+        let choose = |name: &str, shape: &[u64], _: DTypeId| recipe.format_for(name, shape);
+        let plan = TypePlan::Each { choose: &choose, file_type: None };
+        let file = |change: Option<&Change<'_>>, name: &str| {
+            let out = dir.join(name);
+            let done = Source::open(&dir).unwrap().convert(&out, &plan, None, &[], change);
+            done.map(|_| std::fs::read(&out).unwrap()).map_err(|e| (e.to_string(), out.exists()))
+        };
+        // Each tensor is converted alone.
+        let source = Source::open(&dir).unwrap();
+        let checkpoint = HfCheckpoint::load_weights_shapes(&source.directory, source.weights.clone()).unwrap();
+        let planned: Vec<&CanonicalTensor> = checkpoint.file.tensors.iter().collect();
+        let parts = source.parts(&TensorRules::new(&source.directory).unwrap(), &planned).unwrap();
+        assert!(parts.len() == 12 && parts.iter().all(|p| p.inputs.len() == 1 && p.outputs.len() == 1));
+        let as_it_is = file(None, "a.gguf").unwrap();
+        // Every tensor given its own values, now F32: the same file, the rows of Q and K reordered included. Each is
+        // asked for once.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let same = |name: &str| {
+            asked.borrow_mut().push(name.to_string());
+            Ok(Some(scaled(&source, name, 1.0)))
+        };
+        assert!(file(Some(&same), "b.gguf").unwrap() == as_it_is, "the same values give the same file");
+        let mut asked = asked.into_inner();
+        let mut names: Vec<String> = source.weights.tensors().map(|t| t.name.clone()).collect();
+        asked.sort();
+        names.sort();
+        assert_eq!(asked, names);
+        // One tensor doubled: a file of the same size, with other bytes.
+        let q = "model.layers.0.self_attn.q_proj.weight";
+        let doubled = |name: &str| Ok((name == q).then(|| scaled(&source, q, 2.0)));
+        let changed = file(Some(&doubled), "c.gguf").unwrap();
+        assert!(changed.len() == as_it_is.len() && changed != as_it_is);
+        // The wrong number of values, or the function's own error, ends the conversion and leaves no file.
+        let short = |_: &str| Ok(Some(TensorData::from_bytes(&[0; 4]).unwrap()));
+        let (error, left) = file(Some(&short), "d.gguf").unwrap_err();
+        assert!(error.contains("4 bytes of float32") && !left, "{error}");
+        let refuse = |_: &str| Err(Error::Unsupported { path: Default::default(), detail: "not this one".into() });
+        let (error, left) = file(Some(&refuse), "e.gguf").unwrap_err();
+        assert!(error.contains("not this one") && !left, "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_choices_name_the_checkpoints_tensors() {
+        let dir = small_llama("choices");
+        let choices = Source::open(&dir).unwrap().choices().unwrap();
+        let of = |name: &str| choices.iter().find(|c| c.name == name);
+        let v = of("blk.0.attn_v.weight").unwrap();
+        assert_eq!(v.origin.as_deref(), Some("model.layers.0.self_attn.v_proj.weight"));
+        assert_eq!((v.shape.as_slice(), v.stored), (&[64, 64][..], DTypeId::Bfloat16));
+        assert_eq!(of("token_embd.weight").unwrap().origin.as_deref(), Some("model.embed_tokens.weight"));
+        // The norms are written F32 whatever a plan says, so they are no choice.
+        assert!(of("blk.0.attn_norm.weight").is_none());
+        assert_eq!(choices.len(), 9);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -143,7 +143,7 @@ impl HfCheckpoint {
     /// - [`Error::Malformed`] when two tensors get the same GGUF name, or a Q or K tensor cannot be
     ///   split into heads.
     pub fn load(dir: &HfDirectory, options: &ReadOptions) -> Result<Self> {
-        Self::load_inner(dir, options)
+        Self::load_inner(dir, dir.read_weights(options)?)
     }
 
     /// [`load`](Self::load) for planning a conversion: every tensor's name, shape and dtype are as `load` gives them,
@@ -154,11 +154,16 @@ impl HfCheckpoint {
     ///
     /// As [`load`](Self::load).
     pub fn load_shapes(dir: &HfDirectory, options: &ReadOptions) -> Result<Self> {
-        let _shapes = tensors::ShapesOnly::set();
-        Self::load_inner(dir, options)
+        Self::load_weights_shapes(dir, dir.read_weights(options)?)
     }
 
-    fn load_inner(dir: &HfDirectory, options: &ReadOptions) -> Result<Self> {
+    /// [`load_shapes`](Self::load_shapes) with the directory's weights as the caller has them.
+    pub(crate) fn load_weights_shapes(dir: &HfDirectory, weights: ShardedWeights) -> Result<Self> {
+        let _shapes = tensors::ShapesOnly::set();
+        Self::load_inner(dir, weights)
+    }
+
+    fn load_inner(dir: &HfDirectory, weights: ShardedWeights) -> Result<Self> {
         let config_path = dir.root.join("config.json");
         let (config, converter, mut warnings) = config_dict(&dir.config, &config_path)?;
         let mut metadata = gguf_metadata(&config, &converter, &config_path)?;
@@ -190,8 +195,13 @@ impl HfCheckpoint {
                 TypedValue::String(tensors::QWEN3_RERANK_TEMPLATE.into()),
             );
         }
-        let weights = dir.read_weights(options)?;
-        let mut tensors = convert_tensors(&dir.root, &weights, &config, &converter)?;
+        let mut tensors = convert_tensors(
+            &dir.root,
+            &weights.tensors().collect::<Vec<_>>(),
+            &config,
+            &converter,
+            &Default::default(),
+        )?;
         // Some tensors of the converted file are computed from config.json rather than taken from the checkpoint.
         // LlamaModel and its subclasses add rope_freqs.weight for llama3 RoPE scaling; a checkpoint that already
         // holds a tensor of that name would give the file two, so it is refused.
@@ -249,6 +259,35 @@ impl HfCheckpoint {
         warnings.extend(weights.warnings.iter().cloned());
         let provenance = Provenance { format_id: FORMAT, version: None, source_path: dir.root.clone(), warnings };
         Ok(HfCheckpoint { file: CanonicalFile { tensors, metadata, provenance }, config, n_vocab })
+    }
+}
+
+/// The renaming and reshaping of a directory's tensors, applied to some of them at a time (`crate::convert`): the
+/// same rules as [`HfCheckpoint::load`]'s, without the tensors computed from config.json.
+pub(crate) struct TensorRules {
+    root: std::path::PathBuf,
+    config: Map<String, Value>,
+    converter: Converter,
+    kept: tensors::Kept,
+}
+
+impl TensorRules {
+    /// The rules for the directory `dir`.
+    pub(crate) fn new(dir: &HfDirectory) -> Result<Self> {
+        let (config, converter, _) = config_dict(&dir.config, &dir.root.join("config.json"))?;
+        Ok(TensorRules { root: dir.root.clone(), config, converter, kept: Default::default() })
+    }
+
+    /// The GGUF tensors `weights` gives. A tensor that needs another one of the checkpoint that is not among them (a
+    /// block's other experts, its scales) is an error.
+    pub(crate) fn apply(&self, weights: &[&CanonicalTensor]) -> Result<Vec<CanonicalTensor>> {
+        convert_tensors(&self.root, weights, &self.config, &self.converter, &self.kept)
+    }
+
+    /// The names, shapes and formats [`apply`](Self::apply) gives, without long tensors' bytes.
+    pub(crate) fn apply_shapes(&self, weights: &[&CanonicalTensor]) -> Result<Vec<CanonicalTensor>> {
+        let _shapes = tensors::ShapesOnly::set();
+        self.apply(weights)
     }
 }
 
