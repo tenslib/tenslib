@@ -230,10 +230,12 @@ impl InklingGpu for Gpu {
         if n * n_head == 0 || stride == 0 {
             return Ok(());
         }
-        let root = (d as f32).sqrt();
+        // The dot products as every family's exact order has them, a scale of 1 leaving them as they are; then the division
+        // by the root and the bias. (A kernel of its own did it all until 2026-12-28, a thread a dot product reading its
+        // key by itself: 7.2 of the 10.3 s of a 4,084-token prompt of Inkling-2-Mini on an RTX 5060 Ti.)
+        let shape = (n, n_head, n_head_kv, d);
+        super::attention_scores_into(self, (q, 0), kc, (positions, bounds_at), scores, shape, 1.0, cached, stride)?;
         let mut arguments = [
-            KernelArg::In(q),
-            KernelArg::In(kc),
             KernelArg::In(r),
             KernelArg::In(sink),
             KernelArg::In(rel_bias),
@@ -242,22 +244,19 @@ impl InklingGpu for Gpu {
             KernelArg::InAt(positions, 4 * bounds_at),
             KernelArg::Out(scores),
             KernelArg::U32(u32_of(n_head)?),
-            KernelArg::U32(u32_of(n_head_kv)?),
-            KernelArg::U32(u32_of(d)?),
             KernelArg::U32(u32_of(n_rel)?),
             KernelArg::U32(u32_of(extent)?),
-            KernelArg::F32(root),
+            KernelArg::F32((d as f32).sqrt()),
             KernelArg::U64(stride as u64),
         ];
-        // SAFETY: ink_scores(const float* q, const u16* kc, const float* r, const float* sink, const float* rel_bias,
-        // const u32* cpos, const u32* pos, const u32* range, float* scores, u32 n_head, u32 n_head_kv, u32 d, u32
-        // n_rel, u32 extent, float root, u64 stride), grid (n * n_head, ceil(stride / 128)), 128 threads: it reads
-        // n * n_head rows of d floats of q, n_rel of r and one of sink, the keys of each token's run (below `cached`,
-        // kvw halves each) and their positions, n positions and 2 * n run ends (the caller promises the runs end
-        // at or below `cached` and are at most `stride` long, and that the distances below `extent` index rel_bias),
-        // and writes each run's scores inside the n * n_head * stride floats of `scores` (all inside, checked above).
+        // SAFETY: ink_bias(const float* r, const float* sink, const float* rel_bias, const u32* cpos, const u32* pos, const
+        // u32* range, float* scores, u32 n_head, u32 n_rel, u32 extent, float root, u64 stride), grid (n * n_head,
+        // ceil(stride / 128)), 128 threads: it reads n * n_head rows of n_rel floats of r and one of sink, the positions
+        // of each token's run (below `cached`), n positions and 2 * n run ends (the caller promises the runs end at or below
+        // `cached` and are at most `stride` long, and that the distances below `extent` index rel_bias), and reads and
+        // writes each run's scores inside the n * n_head * stride floats of `scores` (all inside, checked above).
         unsafe {
-            super::kernels_of(self)?.ink_scores.launch(
+            super::kernels_of(self)?.ink_bias.launch(
                 [u32_of(n * n_head)?, u32_of(stride.div_ceil(128))?, 1],
                 [128, 1, 1],
                 &mut arguments,

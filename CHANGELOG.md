@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.2
+
+- **Inkling-2-Mini is a good deal faster on an NVIDIA GPU that does not hold all of it.** Its repeated layers' experts go to the GPU first, the
+  experts in use are kept there (as other mixtures' are), and a long prompt is read block by block. Its attention also took most of a long
+  prompt's time, and takes a tenth of that now. UD-Q4_K_M, RTX 5060 Ti with 10 GiB free, tokens a second before and after: written 18 and 35, a
+  prompt of 4,059 tokens 100 and 665. The exact mode's results are the same.
+- **gpt-oss is much faster on an NVIDIA GPU that does not hold all of it**: its experts are kept on the GPU as they are used, and copied in for a
+  prompt, as other mixtures' are. gpt-oss-20b on an RTX 5060 Ti with 9 GiB free, tokens a second before and after: written 52 and 121, a prompt of
+  3,919 tokens 413 and 3,468. The exact mode's results are the same.
+- **Nemotron 3.5 Lightning reads long prompts about twice as fast** on an NVIDIA GPU that does not hold all of it: block by block, so that the
+  experts left off the GPU are copied once and not for every part. UD-Q4_K_M on an RTX 5060 Ti 16 GB, 3,580 tokens: 488 tokens a second and
+  now 1,000. The exact mode's results are the same.
+- **Macs read prompts and check guesses much faster in many cases** (tensmath-metal 0.2.1). On an M5 or later, a few tokens at a time: giving a
+  text back with changes, gemma-4-E2B Q8_0 on an M6, 68 tokens a second and now 118, and guessing ahead no longer slows new writing. On an M1 to M4,
+  every prompt, but for Q4_K weights, was read hardly faster than a reply is written, and is now read many times as fast; there prompt lookup
+  guesses only after 12 tokens in a row that were in the conversation before. (Those Macs' figures are from an M6 with its newer matrix units
+  turned off.)
+- Docs: in the fast mode guessing ahead can change the wording of any model's reply a little, not only a mixture's.
+
 ## 0.6.1
 
 - **Pictures for Muse Glimmer** (`muse-glimmer`, 1.5 and 1.0), with its projector file or from its Hugging Face directory, on the processor, NVIDIA GPUs

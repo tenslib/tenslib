@@ -129,6 +129,21 @@ pub(super) struct ByBlock<'a> {
     stop: &'a std::sync::atomic::AtomicBool,
 }
 
+impl ByBlock<'_> {
+    /// The parts, the one that token `at` is inside cut in two there: a checkpoint's place is then between two parts, where
+    /// a family with recurrent states copies each block's as the parts before it left them.
+    fn parts_cut_at(&self, at: Option<usize>) -> Vec<(usize, usize)> {
+        let mut parts = self.parts.clone();
+        if let Some(at) = at
+            && let Some(i) = parts.iter().position(|&(first, n)| first < at && at < first + n)
+        {
+            let (first, n) = parts[i];
+            parts.splice(i..=i, [(first, at - first), (at, first + n - at)]);
+        }
+        parts
+    }
+}
+
 /// Weights on the GPU for a product: resident or copied for one use, or a copy that the parts of a prompt read block
 /// by block share (`Streaming::copy`).
 enum HeldWeights<'a> {
@@ -233,6 +248,9 @@ struct GpuExperts {
     gate_scales: Option<GpuVec>,
     up_scales: Option<GpuVec>,
     down_scales: Option<GpuVec>,
+    /// Room for the up scales of the experts copied in for a prompt, laid out as each part's experts are, where the
+    /// experts have up scales and are streamed.
+    part_scales: Option<std::sync::Mutex<GpuVec>>,
     /// gpt-oss: the router's bias, and each expert's gate, up and down biases (a value per weight row).
     router_bias: Option<GpuVec>,
     gate_bias: Option<GpuVec>,
@@ -241,6 +259,25 @@ struct GpuExperts {
     /// A store of the block's experts on the GPU, where they stay in CPU memory (`expert_cache`).
     #[cfg(feature = "cuda")]
     cache: Option<std::sync::Mutex<expert_cache::ExpertCache>>,
+}
+
+impl GpuExperts {
+    /// Whether these experts can be copied in for a prompt or kept in a store: their products read nothing by the
+    /// expert's number but the up scales, which both lay out for themselves. (gpt-oss's biases are added after the
+    /// products, by the expert's own number.)
+    fn can_stream(&self) -> bool {
+        let biases = [&self.gate_bias, &self.up_bias, &self.down_bias].map(Option::is_some);
+        self.gate_scales.is_none()
+            && biases.iter().all(|&b| b == biases[0])
+            && (self.up_scales.is_none() || self.part_scales.is_some())
+    }
+}
+
+/// [`GpuExperts::part_scales`] for experts whose up tensor is `up`: `Some(None)` where they need none, `None` where the
+/// GPU has no room.
+fn part_scales(gpu: &Gpu, up: &Linear) -> Result<Option<Option<std::sync::Mutex<GpuVec>>>> {
+    let Some(scales) = up.scale.as_ref().filter(|_| up.w.gpu_weights().is_none()) else { return Ok(Some(None)) };
+    Ok(gpu.upload_vector(scales)?.map(|v| Some(std::sync::Mutex::new(v))))
 }
 
 /// qwen35moe's shared expert on the GPU, beside the matrices its [`super::SharedExpert`] holds.
@@ -450,10 +487,7 @@ impl GpuForward {
             let copies = if room > 0 { Some(Arc::new(gpu.device().new_stream()?)) } else { None };
             move |gate: Option<&Linear>, up: &Linear, down: &Linear, fused: bool| -> Result<Option<_>> {
                 let Some(copies) = copies.as_ref().filter(|_| in_cpu_memory(up)) else { return Ok(None) };
-                // The products read a value per expert by its number (scales, gpt-oss's biases): by slot, they
-                // would read another expert's.
-                let plain = |l: &Linear| l.scale.is_none() && l.bias.is_none();
-                if !(plain(up) && gate.is_none_or(plain) && down.bias.is_none()) {
+                if !super::placement::can_be_stored(gate, up, down) {
                     return Ok(None);
                 }
                 let rows = (ff, if fused { 2 * ff } else { ff }, embd);
@@ -592,6 +626,10 @@ impl GpuForward {
                         gate_scales: fit_optional!(gate.as_ref().and_then(|g| g.scale.as_ref())),
                         up_scales: fit_optional!(&up.scale),
                         down_scales: fit_optional!(&down.scale),
+                        part_scales: match part_scales(gpu, up)? {
+                            Some(v) => v,
+                            None => return Ok(None),
+                        },
                         router_bias: fit_optional!(router_bias),
                         gate_bias: fit_optional!(gate.as_ref().and_then(|g| g.bias.as_ref())),
                         up_bias: fit_optional!(&up.bias),
@@ -605,6 +643,10 @@ impl GpuForward {
                     gate_scales: fit_optional!(ex.gate.as_ref().and_then(|g| g.scale.as_ref())),
                     up_scales: fit_optional!(&ex.up.scale),
                     down_scales: fit_optional!(&ex.down.scale),
+                    part_scales: match part_scales(gpu, &ex.up)? {
+                        Some(v) => v,
+                        None => return Ok(None),
+                    },
                     router_bias: None,
                     gate_bias: None,
                     up_bias: None,
@@ -946,8 +988,9 @@ impl Model {
                 });
             }
             #[cfg(feature = "cuda")]
-            let _call = self.begin_streaming(g, tokens.len(), None)?;
-            return Ok((self.forward_inkling_gpu(g, gi, w, tokens, start, cache, keep, hidden)?, Vec::new()));
+            let _call = self.begin_streaming(g, tokens.len(), by_block)?;
+            let rows = self.forward_inkling_gpu(g, gi, w, tokens, start, cache, keep, hidden, by_block)?;
+            return Ok((rows, Vec::new()));
         }
         // nemotron_h_moe: its own pass (`nemotron.rs`), on text tokens.
         if let (Some(w), Some(gn)) = (&self.nemotron, &g.nemotron) {
@@ -964,8 +1007,9 @@ impl Model {
                 });
             }
             #[cfg(feature = "cuda")]
-            let _call = self.begin_streaming(g, tokens.len(), None)?;
-            return Ok((self.forward_nemotron_gpu(g, gn, w, tokens, start, cache, keep, hidden)?, Vec::new()));
+            let _call = self.begin_streaming(g, tokens.len(), by_block)?;
+            let rows = self.forward_nemotron_gpu(g, gn, w, tokens, start, cache, keep, hidden, by_block)?;
+            return Ok((rows, Vec::new()));
         }
         // nemochonk: its own pass (`nemochonk.rs`), on text tokens.
         if let (Some(w), Some(gk)) = (&self.nemochonk, &g.nemochonk) {

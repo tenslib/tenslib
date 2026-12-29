@@ -306,7 +306,7 @@ impl Model {
             }
         };
 
-        let results = self.moe_results(h, n, gate, up, down, fused, act, &chosen, None)?;
+        let results = self.moe_results(h, n, gate, up, down, fused, act, &chosen, None, true)?;
 
         // Last, each token's sum over its experts in the order they were chosen, as the graph adds them:
         // `out[t] += (y * sc) * we`.
@@ -326,7 +326,8 @@ impl Model {
     /// The experts' outputs of [`Model::moe`] before its sum: `results[i]` (a row of `n_embd` values) for slot
     /// `i = t * n_expert_used + s`, token `t`'s `s`-th chosen expert (`chosen[i]`), without the down scale or the
     /// routing weight. With `only`, the slots it marks alone are computed (the others' rows stay zero): the
-    /// experts a store on the GPU does not hold (`Model::experts_cached`). Each row is the same whichever slots
+    /// experts a store on the GPU does not hold (`Model::experts_cached`, whose sum adds gpt-oss's down bias itself:
+    /// `down_bias` false). Each row is the same whichever slots
     /// are computed beside it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn moe_results(
@@ -340,6 +341,7 @@ impl Model {
         act: ExpertAct,
         chosen: &[usize],
         only: Option<&[bool]>,
+        down_bias: bool,
     ) -> Result<Vec<f32>> {
         let c = &self.config;
         let gelu = act == ExpertAct::Gelu;
@@ -395,7 +397,8 @@ impl Model {
                 let (u, l, row, rows) = list[i];
                 let scale = with_scale.then(|| sc(l, used[u]));
                 // gpt-oss's expert biases: one value per weight row, added to the expert's product.
-                let bias = l.bias.as_ref().map(|b| &b[row..row + rows]);
+                let wanted = down_bias || !std::ptr::eq(l, down);
+                let bias = l.bias.as_ref().filter(|_| wanted).map(|b| &b[row..row + rows]);
                 out[0] = kernels::linear_rows_prepared(&inputs[input_of[u]], &l.w, row, rows, bias, scale);
             });
             outs.into_iter().collect::<Result<Vec<_>>>()

@@ -27,8 +27,9 @@
 //!
 //! - Calls of more tokens than `experts_by_token` takes (a prompt): those keep their own ways (the experts copied
 //!   for the call, or the CPU).
-//! - Mixtures whose products read a value per expert by its number (gate or up scales, gpt-oss's biases): the
-//!   kernels would read them by slot. Such a block gets no store.
+//! - Mixtures whose products read a gate's scale per expert by its number: the kernels would read them by slot. Such a
+//!   block gets no store. (Up scales, Inkling-2's, are kept by slot; gpt-oss's biases are read by the expert's own number,
+//!   the down bias in the sum, so the CPU's rows come without it.)
 //! - A list of experts to start from (the store starts with the first C experts of each block).
 
 use std::sync::{Arc, Mutex};
@@ -133,6 +134,8 @@ pub(super) struct ExpertCache {
     gate: Option<Bank>,
     up: Bank,
     down: Bank,
+    /// Each slot's up scale, where the experts have one (Inkling-2's), and every expert's to take them from.
+    up_scales: Option<(crate::kernels::gpu::GpuVec, Vec<f32>)>,
     capacity: usize,
     /// Each expert's slot, or [`NONE`].
     slot_of: Vec<u32>,
@@ -206,10 +209,18 @@ impl ExpertCache {
             },
             None => None,
         };
+        let up_linear = up;
         let (Some(up), Some(down)) =
             (Bank::new(gpu, up, up_rows, capacity)?, Bank::new(gpu, down, down_rows, capacity)?)
         else {
             return Ok(None);
+        };
+        let up_scales = match &up_linear.scale {
+            Some(all) => match gpu.upload_vector(&all[..capacity])? {
+                Some(slots) => Some((slots, all.to_vec())),
+                None => return Ok(None),
+            },
+            None => None,
         };
         let mut slot_of = vec![NONE; n_expert];
         for (e, slot) in slot_of.iter_mut().take(capacity).enumerate() {
@@ -219,6 +230,7 @@ impl ExpertCache {
             gate,
             up,
             down,
+            up_scales,
             capacity,
             slot_of,
             expert_at: (0..capacity as u32).collect(),
@@ -295,6 +307,11 @@ impl ExpertCache {
     /// The store's gate, up and down slots, and how many experts each holds.
     pub(super) fn banks(&self) -> (Option<&GpuWeights>, &GpuWeights, &GpuWeights, usize) {
         (self.gate.as_ref().map(|b| &b.weights), &self.up.weights, &self.down.weights, self.capacity)
+    }
+
+    /// The up scale of each slot's expert, where the experts have one.
+    pub(super) fn up_scales(&self) -> Option<&crate::kernels::gpu::GpuVec> {
+        self.up_scales.as_ref().map(|(slots, _)| slots)
     }
 
     /// Makes the kernels queued after this wait for every copy still on its way into the store.
@@ -383,7 +400,7 @@ impl Model {
                 return Ok(());
             }
             let started = std::time::Instant::now();
-            let results = self.moe_results(&h_cpu, n, gate, up, down, fused, act, &chosen, Some(&missed))?;
+            let results = self.moe_results(&h_cpu, n, gate, up, down, fused, act, &chosen, Some(&missed), false)?;
             for (i, _) in missed.iter().enumerate().filter(|(_, m)| **m) {
                 gpu.upload_f32(&results[i * embd..(i + 1) * embd], outs, i * embd)?;
             }
@@ -397,9 +414,11 @@ impl Model {
             &cache.up.weights,
             &cache.down.weights,
             cache.capacity,
+            cache.up_scales(),
             fused,
             h,
             slot_ids.buffer(),
+            ids.buffer(),
             table.buffer(),
             o,
             n,
@@ -428,6 +447,10 @@ impl Model {
                     bank.admit(e, slot, &cache.copies)?;
                 }
                 cache.up.admit(e, slot, &cache.copies)?;
+                // In order with the kernels: those queued already read the slot as it was.
+                if let Some((slots, all)) = cache.up_scales.as_mut() {
+                    gpu.upload_f32(&all[e..=e], &mut slots.buffer, slot)?;
+                }
                 cache.down.admit(e, slot, &cache.copies)?;
                 let done = gpu.device().new_event()?;
                 cache.copies.record(&done)?;

@@ -1,6 +1,6 @@
 [package]
 name = "tenslib"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 rust-version = "1.99"
 description = "Run large language models locally on the CPU or an NVIDIA GPU: GGUF and Hugging Face models, chat, tool calls, pictures and embeddings."
@@ -26,7 +26,7 @@ hub = ["dep:ureq", "dep:rustls", "dep:sha1", "dep:serde"]
 tensmem = { version = "0.12.0" }
 # The file readers, the canonical model and the shared error type, re-exported as `formats`, `canonical` and
 # `error`.
-tensformats = { version = "0.4.0" }
+tensformats = { version = "0.4.1" }
 # The CPU arithmetic (the formats' list, decoders, dot products, packed products, the thread pool), re-exported as
 # `dtype`, `quant` and in `kernels`.
 tensmath = { version = "0.2.0" }
@@ -34,7 +34,7 @@ tensmath = { version = "0.2.0" }
 # with the feature `cuda`.
 tensmath-cuda = { version = "0.3.1", optional = true }
 # Apple GPUs (the `metal` feature). Builds on every system (it says there is no Metal device elsewhere).
-tensmath-metal = { version = "0.2.0", optional = true }
+tensmath-metal = { version = "0.2.1", optional = true }
 # GBNF grammars and the JSON-schema converter, re-exported as `grammar`.
 tensgrammar = { version = "0.2.5" }
 # The tokenizers, re-exported as `tokenizer`.

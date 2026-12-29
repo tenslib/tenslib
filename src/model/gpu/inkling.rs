@@ -11,6 +11,10 @@
 //! them before each mix. A later pass of the loop reads the bank of the pass before it, copied out of `states` before
 //! the new pass overwrites them.
 //!
+//! A long prompt whose experts are copied in is read block by block (`by_block.rs`): every part of it, each with its own
+//! streams, states and bank ([`Part`]), through a layer visit before any goes on to the next, so that a visit's copies
+//! serve all of them. A call is one part.
+//!
 //! The cache keeps every slot's keys, values and convolution history in GPU memory ([`Gpu::new_kv`] with both), and,
 //! where a speculative check opened a window, the histories after each token, to go back past refused proposals.
 
@@ -117,6 +121,10 @@ impl GpuInkling {
                         Some(s) => Some(fit!(s)),
                         None => None,
                     },
+                    part_scales: match super::part_scales(gpu, &l.gate_up)? {
+                        Some(v) => v,
+                        None => return Ok(None),
+                    },
                     router_bias: None,
                     gate_bias: None,
                     up_bias: None,
@@ -163,13 +171,29 @@ struct States {
     each: usize,
 }
 
-/// What every layer of a call shares: the tokens' positions and runs on the GPU, and tau.
-struct Call<'a> {
+/// The tokens that go through the layers together: a call's, or a part of a prompt read block by block.
+struct Part {
+    /// The first of them among the call's tokens.
+    first: usize,
+    call: Call,
+    /// The stream; none while a layer has it.
+    x: Option<crate::kernels::gpu::pool::PooledBuffer>,
+    states: States,
+    /// Where the layers loop: the stream after the prelude, and how many states were pushed by then.
+    prelude: Option<crate::kernels::gpu::pool::PooledBuffer>,
+    prelude_count: usize,
+    /// What the pass before pushed after the prelude's output, then its final state.
+    bank: Option<crate::kernels::gpu::pool::PooledBuffer>,
+    bank_count: usize,
+}
+
+/// What every layer shares for a part: the tokens' positions and runs on the GPU, and tau.
+struct Call {
     n: usize,
     start: usize,
-    tau: &'a crate::kernels::gpu::GpuBuffer,
+    tau: crate::kernels::gpu::pool::PooledBuffer,
     /// u32 bits: the cached positions, then the tokens', then the runs of full-attention layers, then of window ones.
-    positions: &'a crate::kernels::gpu::GpuBuffer,
+    positions: crate::kernels::gpu::pool::PooledBuffer,
     pos_at: usize,
     /// (bounds_at, the longest run rounded up to 4, the end of the longest run) for full and for window layers.
     full: (usize, usize, usize),
@@ -180,7 +204,8 @@ struct Call<'a> {
 
 impl Model {
     /// [`Model::forward_inkling`] on the GPU, with the cache there: the logits of the last `keep` rows, or with
-    /// `hidden` their rows after the output norm.
+    /// `hidden` their rows after the output norm. With `by_block`, its parts each through a layer visit before any goes
+    /// on to the next; no rows where it was stopped.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_inkling_gpu(
         &self,
@@ -192,6 +217,7 @@ impl Model {
         cache: &KvCache,
         keep: usize,
         hidden: bool,
+        by_block: Option<&ByBlock<'_>>,
     ) -> Result<Vec<super::super::Logits>> {
         let n = tokens.len();
         let mut kv = cache.gpu_kv().ok_or_else(|| Error::Unsupported {
@@ -214,20 +240,53 @@ impl Model {
         // the states copied, then the rest, as the two calls of a prompt cut there would run (`Session`). Where the
         // logits asked for reach before it, the call is not cut and no checkpoint is made.
         let split = kv.within.take().filter(|&p| p > start && p < start + n).map(|p| p - start);
+        if let Some(b) = by_block {
+            // The parts, one of them cut in two where the checkpoint is: every slot's histories are copied when the parts
+            // before it have been through.
+            let mut made = match split {
+                Some(_) => kv.checkpoint_buffer()?,
+                None => None,
+            };
+            let split = split.filter(|_| made.is_some());
+            let parts = b.parts_cut_at(split);
+            let copy = split.zip(made.as_mut().map(|m| &mut m.0));
+            kv.window_slot(0, usize::MAX);
+            let rows =
+                self.inkling_parts_gpu(g, gi, w, kv, tokens, start, cache, keep, hidden, &parts, Some(b), copy)?;
+            if let (Some(at), Some((copy, reservation)), false) = (split, made, rows.is_empty()) {
+                kv.made = Some((start + at, kv.saved(copy, reservation)));
+            }
+            return Ok(rows);
+        }
         if let Some(at) = split.filter(|&at| keep <= n - at) {
             // A call cut for a checkpoint keeps no window of states (it closes the window), as in `forward_gpu`.
             kv.window_slot(0, usize::MAX);
-            self.inkling_call_gpu(g, gi, w, kv, &tokens[..at], start, cache, 0, false)?;
+            let (before, rest) = tokens.split_at(at);
+            self.inkling_parts_gpu(g, gi, w, kv, before, start, cache, 0, false, &[(0, at)], None, None)?;
             kv.made = Some((start + at, kv.save_recurrent()?));
-            return self.inkling_call_gpu(g, gi, w, kv, &tokens[at..], start + at, cache, keep, hidden);
+            return self.inkling_parts_gpu(
+                g,
+                gi,
+                w,
+                kv,
+                rest,
+                start + at,
+                cache,
+                keep,
+                hidden,
+                &[(0, n - at)],
+                None,
+                None,
+            );
         }
-        self.inkling_call_gpu(g, gi, w, kv, tokens, start, cache, keep, hidden)
+        self.inkling_parts_gpu(g, gi, w, kv, tokens, start, cache, keep, hidden, &[(0, n)], None, None)
     }
 
-    /// One call of [`Model::forward_inkling_gpu`]: `tokens` at positions `start ..`, which the cache's positions hold
-    /// already.
+    /// The layers of [`Model::forward_inkling_gpu`]: `tokens` at positions `start ..`, which the cache's positions hold
+    /// already, in `parts` (first token, tokens), more than one only `by_block`. `split`: a checkpoint's place among the
+    /// tokens, where a part begins, and the buffer the histories are copied to.
     #[allow(clippy::too_many_arguments)]
-    fn inkling_call_gpu(
+    fn inkling_parts_gpu(
         &self,
         g: &GpuForward,
         gi: &GpuInkling,
@@ -238,120 +297,82 @@ impl Model {
         cache: &KvCache,
         keep: usize,
         hidden: bool,
+        parts: &[(usize, usize)],
+        by_block: Option<&ByBlock<'_>>,
+        mut split: Option<(usize, &mut crate::kernels::gpu::GpuBuffer)>,
     ) -> Result<Vec<super::super::Logits>> {
         let cpos = cache.positions();
         let taps = cache.feature_taps();
         let c = &self.config;
         let k = c.inkling.as_ref().expect("an inkling2_loop model has its hyperparameters");
         let gpu = &*g.gpu;
-        let (embd, n) = (c.n_embd, tokens.len());
-        // The token embeddings are RMS-normalised with token_embd_norm before the first layer.
-        // UPSTREAM llama.cpp f6d944f6d5d3 src/models/inkling2.cpp llama_model_inkling2::graph::build_inputs
-        let rows = kernels::rows(&self.token_embd, tokens)?;
-        let mut x = gpu.scratch(n * embd)?;
-        gpu.upload_f32(&rows, x.buffer_mut(), 0)?;
-        gpu.rms_norm_in_place(x.buffer_mut(), 0, &gi.embd_norm, n, embd, c.eps)?;
-        // tau as `forward_inkling` computes it: Python's floats, rounded once to f32.
-        let pos: Vec<usize> = (start..start + n).collect();
-        let tau: Vec<f32> = pos
-            .iter()
-            .map(|&p| {
-                let ln = crate::kernels::math::ln64(((p as f64 + 1.0) / f64::from(k.log_floor)).max(1.0));
-                (1.0 + f64::from(k.log_alpha) * ln) as f32
-            })
-            .collect();
-        let mut tau_g = gpu.scratch(n)?;
-        gpu.upload_f32(&tau, tau_g.buffer_mut(), 0)?;
-        // The positions and each token's run, full-attention layers' and window layers'.
-        let full: Vec<(usize, usize)> = super::visible_runs(cpos, pos.iter().copied(), None, None)?;
-        let window: Vec<(usize, usize)> = super::visible_runs(cpos, pos.iter().copied(), Some(c.n_swa), None)?;
-        let mut ints: Vec<u32> = cpos.iter().map(|&p| u32_bits(p)).collect::<Result<_>>()?;
-        let pos_at = ints.len();
-        ints.extend(pos.iter().map(|&p| u32_bits(p)).collect::<Result<Vec<_>>>()?);
-        let full_at = ints.len();
-        ints.extend(kernels::gpu::Gpu::attention_bounds(&full)?);
-        let window_at = ints.len();
-        ints.extend(kernels::gpu::Gpu::attention_bounds(&window)?);
-        let bits: Vec<f32> = ints.iter().map(|&v| f32::from_bits(v)).collect();
-        let mut positions = gpu.scratch(bits.len())?;
-        gpu.upload_f32(&bits, positions.buffer_mut(), 0)?;
-        let runs = |r: &[(usize, usize)], at: usize| {
-            let longest = r.iter().map(|&(lo, hi)| hi - lo).max().unwrap_or(0).max(1).next_multiple_of(4);
-            (at, longest, r.iter().map(|&(_, hi)| hi).max().unwrap_or(0))
-        };
-        let call = Call {
-            n,
-            start,
-            tau: tau_g.buffer(),
-            positions: positions.buffer(),
-            pos_at,
-            full: runs(&full, full_at),
-            window: runs(&window, window_at),
-            snap: kv.window_slot(start, n),
-        };
-
-        // Room for every block a call pushes (one per block's first layer), and the current stream.
-        let pushes = (0..k.n_layer).filter(|il| il.is_multiple_of(k.block)).count();
-        let each = n * embd;
-        let mut states = States { buffer: gpu.scratch((pushes + 1) * each)?, count: 0, each };
-        // A drafter's features (`KvCache::keep_features`), as the CPU pass keeps them: the stream as it enters the
-        // layer visits asked for, copied down.
-        let mut kept: Vec<Vec<f32>> = Vec::new();
-        let mut visit = 0usize;
-        let mut tap = |x: &crate::kernels::gpu::pool::PooledBuffer, kept: &mut Vec<Vec<f32>>| -> Result<()> {
-            if taps.as_ref().is_some_and(|(visits, _)| visits.contains(&visit)) {
-                let mut rows = vec![0.0f32; each];
-                gpu.download_f32(x.buffer(), 0, &mut rows)?;
-                kept.push(rows);
-            }
-            visit += 1;
-            Ok(())
-        };
-        // The prelude.
-        for il in 0..k.loop_start {
-            tap(&x, &mut kept)?;
-            x = self.inkling_layer_gpu(gi, w, kv, il, il, x, &mut states, &call, None)?;
+        let embd = c.n_embd;
+        let mut all: Vec<Part> = Vec::with_capacity(parts.len());
+        for &(first, n) in parts {
+            // Read block by block, no window of states is kept (the caller closed it).
+            let snap = if by_block.is_some() { None } else { kv.window_slot(start, n) };
+            all.push(self.inkling_part(g, gi, &tokens[first..first + n], first, start + first, cpos, snap)?);
         }
-        // Every pass after the first starts again from the prelude's output and its list of blocks. Its bank holds
-        // what the previous pass pushed after the prelude's output, followed by that pass's final state.
-        // UPSTREAM llama.cpp f6d944f6d5d3 src/models/inkling2-loop.cpp llama_model_inkling2_loop::graph::graph
-        let mut prelude = gpu.scratch(each)?;
-        gpu.copy_f32(x.buffer(), 0, prelude.buffer_mut(), 0, each)?;
-        let prelude_count = states.count;
-        let mut bank = if k.loop_count > 1 { Some(gpu.scratch((pushes + 1) * each)?) } else { None };
-        let mut msg = gpu.scratch(4 * each)?;
-        for pass in 0..k.loop_count {
-            let mut bank_count = 0;
-            if pass > 0 {
-                let bank = bank.as_mut().expect("a bank for every pass after the first");
-                let banked = states.count - (prelude_count + 1);
-                let from = (prelude_count + 1) * each;
-                gpu.copy_f32(states.buffer.buffer(), from, bank.buffer_mut(), 0, banked * each)?;
-                // The bank ends with the previous pass's final state, normalised as `mix` normalises.
-                gpu.rms_norm(x.buffer(), 0, bank.buffer_mut(), banked * each, gi.ones(embd), n, embd, MIX_EPS)?;
-                bank_count = banked + 1;
-                gpu.copy_f32(prelude.buffer(), 0, x.buffer_mut(), 0, each)?;
-                states.count = prelude_count;
+        let widest = parts.iter().map(|p| p.1).max().unwrap_or(0);
+        let mut msg = gpu.scratch(if k.loop_count > 1 { 4 * widest * embd } else { 1 })?;
+        // The layer visits: the prelude, the core `loop_count` times, the coda.
+        let prelude = (0..k.loop_start).map(|ip| (0, ip, ip));
+        let core = (0..k.loop_count).flat_map(|pass| (k.loop_start..k.loop_end).map(move |ip| (pass, ip)));
+        let core = core.map(|(pass, ip)| (pass, k.slot(pass, ip), ip));
+        let coda = (k.loop_end..k.n_layer).map(|ip| (0, ip, ip));
+        // A drafter's features (`KvCache::keep_features`), as the CPU pass keeps them: the stream as it enters the
+        // layer visits asked for, copied down. (A prompt whose features are kept is not read block by block.)
+        let mut kept: Vec<Vec<f32>> = Vec::new();
+        for (visit, (pass, slot, ip)) in prelude.chain(core).chain(coda).enumerate() {
+            if let Some(b) = by_block {
+                #[cfg(feature = "cuda")]
+                if let Some(s) = &g.streaming {
+                    s.keep_block(Some(b.keep));
+                }
+                if b.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(Vec::new());
+                }
             }
-            for ip in k.loop_start..k.loop_end {
+            let looped = (k.loop_start..k.loop_end).contains(&ip);
+            for part in &mut all {
+                let n = part.call.n;
+                if ip == k.loop_start && looped {
+                    self.inkling_pass_begins(gi, part, pass)?;
+                }
                 // The layer's messages: the bank mixed with loop_msg_query's four queries, four columns a token.
-                let has_msg = match (&bank, &gi.layers[ip].msg_query) {
-                    (Some(bank), Some(query)) if pass > 0 => {
-                        let q = query.buffer();
-                        gpu.ink_mix(bank.buffer(), bank_count, each, 0, n, q, 4, embd, msg.buffer_mut())?;
+                let has_msg = match (&part.bank, &gi.layers[ip].msg_query) {
+                    (Some(bank), Some(query)) if looped && pass > 0 => {
+                        let (q, each) = (query.buffer(), n * embd);
+                        gpu.ink_mix(bank.buffer(), part.bank_count, each, 0, n, q, 4, embd, msg.buffer_mut())?;
                         true
                     }
                     _ => false,
                 };
+                if let Some((at, copy)) = &mut split
+                    && *at == part.first
+                {
+                    // The histories as the parts before the checkpoint left them.
+                    let state = &kv.conv[slot];
+                    gpu.copy_f32(state, 0, copy, kv.saved_offsets().0[slot], state.len() / 4)?;
+                }
+                let x = part.x.take().expect("a part has its stream between layers");
+                if taps.as_ref().is_some_and(|(visits, _)| visits.contains(&visit)) {
+                    let mut rows = vec![0.0f32; n * embd];
+                    gpu.download_f32(x.buffer(), 0, &mut rows)?;
+                    kept.push(rows);
+                }
                 let m = has_msg.then(|| msg.buffer());
-                tap(&x, &mut kept)?;
-                x = self.inkling_layer_gpu(gi, w, kv, k.slot(pass, ip), ip, x, &mut states, &call, m)?;
+                part.x = Some(self.inkling_layer_gpu(gi, w, kv, slot, ip, x, &mut part.states, &part.call, m)?);
             }
         }
-        // The coda.
-        for il in k.loop_end..k.n_layer {
-            tap(&x, &mut kept)?;
-            x = self.inkling_layer_gpu(gi, w, kv, il, il, x, &mut states, &call, None)?;
+        // What follows reads the last part (a call's only one): the rows asked for are its last.
+        let Part { call, x, mut states, .. } = all.pop().expect("a call has tokens");
+        let (n, each, x) = (call.n, states.each, x.expect("a part has its stream between layers"));
+        if keep > n {
+            return Err(Error::Unsupported {
+                path: Default::default(),
+                detail: format!("{keep} rows asked of a prompt whose last part has {n}"),
+            });
         }
         if let Some((visits, last)) = &taps {
             let mut order: Vec<usize> = (0..visits.len()).collect();
@@ -402,6 +423,103 @@ impl Model {
         let mut values = vec![0.0f32; keep * c.n_vocab];
         gpu.download_f32(logits.buffer(), 0, &mut values)?;
         Ok(values.chunks_exact(c.n_vocab).map(|row| super::super::Logits::from_vec(row.to_vec())).collect())
+    }
+
+    /// The tokens `tokens` of a call from its token `first` on, at position `start`, before the first layer.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_part(
+        &self,
+        g: &GpuForward,
+        gi: &GpuInkling,
+        tokens: &[u32],
+        first: usize,
+        start: usize,
+        cpos: &[usize],
+        snap: Option<usize>,
+    ) -> Result<Part> {
+        let c = &self.config;
+        let k = c.inkling.as_ref().expect("an inkling2_loop model has its hyperparameters");
+        let gpu = &*g.gpu;
+        let (embd, n) = (c.n_embd, tokens.len());
+        // The token embeddings are RMS-normalised with token_embd_norm before the first layer.
+        // UPSTREAM llama.cpp f6d944f6d5d3 src/models/inkling2.cpp llama_model_inkling2::graph::build_inputs
+        let rows = kernels::rows(&self.token_embd, tokens)?;
+        let mut x = gpu.scratch(n * embd)?;
+        gpu.upload_f32(&rows, x.buffer_mut(), 0)?;
+        gpu.rms_norm_in_place(x.buffer_mut(), 0, &gi.embd_norm, n, embd, c.eps)?;
+        // tau as `forward_inkling` computes it: Python's floats, rounded once to f32.
+        let pos: Vec<usize> = (start..start + n).collect();
+        let tau: Vec<f32> = pos
+            .iter()
+            .map(|&p| {
+                let ln = crate::kernels::math::ln64(((p as f64 + 1.0) / f64::from(k.log_floor)).max(1.0));
+                (1.0 + f64::from(k.log_alpha) * ln) as f32
+            })
+            .collect();
+        let mut tau_g = gpu.scratch(n)?;
+        gpu.upload_f32(&tau, tau_g.buffer_mut(), 0)?;
+        // The positions and each token's run, full-attention layers' and window layers'.
+        let full: Vec<(usize, usize)> = super::visible_runs(cpos, pos.iter().copied(), None, None)?;
+        let window: Vec<(usize, usize)> = super::visible_runs(cpos, pos.iter().copied(), Some(c.n_swa), None)?;
+        let mut ints: Vec<u32> = cpos.iter().map(|&p| u32_bits(p)).collect::<Result<_>>()?;
+        let pos_at = ints.len();
+        ints.extend(pos.iter().map(|&p| u32_bits(p)).collect::<Result<Vec<_>>>()?);
+        let full_at = ints.len();
+        ints.extend(kernels::gpu::Gpu::attention_bounds(&full)?);
+        let window_at = ints.len();
+        ints.extend(kernels::gpu::Gpu::attention_bounds(&window)?);
+        let bits: Vec<f32> = ints.iter().map(|&v| f32::from_bits(v)).collect();
+        let mut positions = gpu.scratch(bits.len())?;
+        gpu.upload_f32(&bits, positions.buffer_mut(), 0)?;
+        let runs = |r: &[(usize, usize)], at: usize| {
+            let longest = r.iter().map(|&(lo, hi)| hi - lo).max().unwrap_or(0).max(1).next_multiple_of(4);
+            (at, longest, r.iter().map(|&(_, hi)| hi).max().unwrap_or(0))
+        };
+        let call = Call {
+            n,
+            start,
+            tau: tau_g,
+            positions,
+            pos_at,
+            full: runs(&full, full_at),
+            window: runs(&window, window_at),
+            snap,
+        };
+        // Room for every block that is pushed (one per block's first layer), and the current stream; and for the bank,
+        // those the core pushes.
+        let pushed = |from: usize, to: usize| (from..to).filter(|il| il.is_multiple_of(k.block)).count();
+        let each = n * embd;
+        let states = States { buffer: gpu.scratch((pushed(0, k.n_layer) + 1) * each)?, count: 0, each };
+        let (prelude, bank) = if k.loop_count > 1 {
+            (Some(gpu.scratch(each)?), Some(gpu.scratch((pushed(k.loop_start, k.loop_end) + 1) * each)?))
+        } else {
+            (None, None)
+        };
+        Ok(Part { first, call, x: Some(x), states, prelude, prelude_count: 0, bank, bank_count: 0 })
+    }
+
+    /// Before the core's first layer in pass `pass`: the first keeps the prelude's output; a later one goes back to it, with
+    /// what the pass before pushed after the prelude's output, followed by that pass's final state, in the bank.
+    // UPSTREAM llama.cpp f6d944f6d5d3 src/models/inkling2-loop.cpp llama_model_inkling2_loop::graph::graph
+    fn inkling_pass_begins(&self, gi: &GpuInkling, part: &mut Part, pass: usize) -> Result<()> {
+        let gpu = &*self.gpu_forward.as_deref().expect("the GPU pass is on").gpu;
+        let (embd, each) = (self.config.n_embd, part.states.each);
+        let (Some(prelude), Some(bank)) = (&mut part.prelude, &mut part.bank) else { return Ok(()) };
+        let x = part.x.as_mut().expect("a part has its stream between layers");
+        if pass == 0 {
+            gpu.copy_f32(x.buffer(), 0, prelude.buffer_mut(), 0, each)?;
+            part.prelude_count = part.states.count;
+            return Ok(());
+        }
+        let banked = part.states.count - (part.prelude_count + 1);
+        let from = (part.prelude_count + 1) * each;
+        gpu.copy_f32(part.states.buffer.buffer(), from, bank.buffer_mut(), 0, banked * each)?;
+        // The bank ends with the previous pass's final state, normalised as `mix` normalises.
+        gpu.rms_norm(x.buffer(), 0, bank.buffer_mut(), banked * each, gi.ones(embd), part.call.n, embd, MIX_EPS)?;
+        part.bank_count = banked + 1;
+        gpu.copy_f32(prelude.buffer(), 0, x.buffer_mut(), 0, each)?;
+        part.states.count = part.prelude_count;
+        Ok(())
     }
 
     /// `mix(blocks, cur, query)` for the rows `t0 .. t0 + rows` into `out` (`nq` columns of `rows` rows): the current
@@ -552,7 +670,7 @@ impl Model {
         // weight; r times attn_rel_clip, clipped by rel_clip. In full-attention layers q and r are then multiplied
         // by tau.
         // UPSTREAM llama.cpp f6d944f6d5d3 src/models/inkling2.cpp llama_model_inkling2::graph::clip
-        let tau = (!l.swa).then_some(call.tau);
+        let tau = (!l.swa).then_some(call.tau.buffer());
         gpu.ink_clip(q.buffer_mut(), 0, Some(gl.q_clip.buffer()), tau, n, nh, dh, k.qk_clip)?;
         gpu.ink_clip(key.buffer_mut(), 0, None, None, n, nkv, dh, k.qk_clip)?;
         gpu.rms_norm_in_place(value.buffer_mut(), 0, gi.ones(dh), n * nkv, dh, c.eps)?;
@@ -570,7 +688,7 @@ impl Model {
             r.buffer(),
             sink.buffer(),
             gl.rel_bias.buffer(),
-            call.positions,
+            call.positions.buffer(),
             cpos_at,
             call.pos_at,
             bounds_at,
@@ -582,7 +700,7 @@ impl Model {
         let shape = (n, nh, nkv, dh);
         let zeros = Some(&gi.zeros);
         gpu.attention_weigh(
-            call.positions,
+            call.positions.buffer(),
             bounds_at,
             &mut scores,
             stride,

@@ -34,11 +34,17 @@ impl Model {
         let mut sources = Vec::new();
         let mut experts = false;
         let sets = self.expert_sets(self.gpu_forward.as_deref());
-        for (gate, up, down, extra) in sets.into_iter().filter(|(_, up, ..)| up.w.streamed_to().is_some()) {
+        // Where each set's copies begin in `sources`, for layers that run more than once.
+        let mut begins = Vec::with_capacity(sets.len());
+        for (gate, up, down, extra) in sets {
+            begins.push(sources.len());
+            if up.w.streamed_to().is_none() {
+                continue;
+            }
             let tensors: Vec<&kernels::Matrix> = gate.into_iter().chain([up, down]).map(|l| &l.w).collect();
             experts = true;
-            // Experts with a gate or up scale or a gate bias are computed where they are (`Model::experts_on_gpu`).
-            if up.scale.is_some() || gate.is_some_and(|g| g.scale.is_some() || g.bias.is_some()) {
+            // Experts with a gate scale are computed where they are (`Model::experts_on_gpu`).
+            if gate.is_some_and(|g| g.scale.is_some()) {
                 continue;
             }
             // The parts copied for the call: the tensors' slices, or with a store of the block's experts on
@@ -61,6 +67,14 @@ impl Model {
             }
         }
         if experts {
+            // inkling2_loop's core runs `loop_count` times, and each pass takes its copies anew.
+            if let Some(k) = self.config.inkling.as_ref().filter(|k| k.loop_count > 1) {
+                begins.push(sources.len());
+                let (from, to) = (begins[k.loop_start], begins[k.loop_end]);
+                let again: Vec<Source> =
+                    sources[from..to].iter().cycle().take((k.loop_count - 1) * (to - from)).cloned().collect();
+                sources.splice(to..to, again);
+            }
             return Ok(sources);
         }
         Ok(self
@@ -209,7 +223,7 @@ impl Switch {
 /// One copy to make: where its bytes are (`data`: runs of a tensor's rows, laid one after another on the GPU; a
 /// whole matrix is one run), and `key`, the address of its [`kernels::Matrix`] in the model, by which
 /// [`Model::weights`] finds it (compared, never followed), or a part's key ([`part_key`]).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Source {
     pub(super) key: usize,
     pub(super) dtype: crate::dtype::DTypeId,
@@ -516,6 +530,11 @@ impl Streaming {
             other => other?,
         }
         Ok(Some(kernels::cuda::Prefetched { weights, copies: Arc::clone(&self.copies) }))
+    }
+
+    /// Whether a prompt's call or pass is under way, whose copies were planned when it began.
+    pub(super) fn in_call(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Ends a forward call's copies: waits for those still queued, then frees them.

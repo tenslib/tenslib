@@ -750,9 +750,9 @@ dependencies = [
 
 [[package]]
 name = "tensformats"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5b05a82f364be0b947619af985fa0264f3ca71c77ff37932bb80aa45f176493"
+checksum = "5ac0f1c35c964494e62a78f1e18fc52f6cf46290e02d6c198892b8520ef78f61"
 dependencies = [
  "serde",
  "serde_json",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "tenslib"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "fancy-regex",
  "half",
@@ -823,9 +823,9 @@ dependencies = [
 
 [[package]]
 name = "tensmath-metal"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5833c3e7d8b132fbcf7d9d0d6d04f2553589e33103ec89efa05bb7ca9dd029c9"
+checksum = "493a3cd64f3b52984a5b77cca65ec19db6f50edd20a9f284722c6c3e7a988ef6"
 dependencies = [
  "objc2",
  "objc2-foundation",

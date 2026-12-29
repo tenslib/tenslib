@@ -116,9 +116,14 @@ pub(super) struct InklingWeights {
 
 impl InklingWeights {
     /// Every matrix of a product, the experts' in a group per layer (as `Model::matrices_split_mut`).
+    ///
+    /// The core's groups come before the other layers': the GPU is given the experts in this order as far as they fit
+    /// (`Model::place`), and the core's run `loop_count` times a token.
     pub(super) fn matrices_split_mut(&mut self) -> (Vec<&mut Matrix>, Vec<Vec<&mut Matrix>>) {
-        let (mut all, mut experts) = (Vec::new(), Vec::new());
+        let mut all = Vec::new();
+        let mut experts: Vec<(bool, Vec<&mut Matrix>)> = Vec::new();
         for l in &mut self.layers {
+            let once = l.looped.is_none();
             all.extend([&mut l.q.w, &mut l.k.w, &mut l.v.w, &mut l.rel.w, &mut l.sink.w, &mut l.gate.w, &mut l.out.w]);
             all.extend(l.k_taps.iter_mut().chain(l.v_taps.iter_mut()).map(|t| &mut t.w));
             if let Some(lp) = &mut l.looped {
@@ -127,9 +132,11 @@ impl InklingWeights {
                 }
             }
             all.push(&mut l.router);
-            experts.push(vec![&mut l.gate_up.w, &mut l.down.w]);
+            experts.push((once, vec![&mut l.gate_up.w, &mut l.down.w]));
         }
-        (all, experts)
+        // A stable sort: the core's in their order, then the others in theirs.
+        experts.sort_by_key(|(once, _)| *once);
+        (all, experts.into_iter().map(|(_, e)| e).collect())
     }
 }
 
@@ -751,11 +758,12 @@ mod gpu_tests {
     #[test]
     fn attention_with_the_relative_bias_gives_the_bits_of_the_cpu() {
         let Some((gpu, _guard)) = crate::kernels::gpu::testing::gpu() else { return };
-        let (nh, nkv, d, nr) = (8, 2, 64, 16);
-        let kvw = nkv * d;
-        for (window, extent) in [(None, 12), (Some(9), 9)] {
-            // Twenty cached tokens, the last six of them this call's.
-            let (cached, n) = (20, 6);
+        let (nh, nkv, nr) = (8, 2, 16);
+        // The cached tokens, the last `n` of them this call's: a few, and as many as a prompt's kernels take.
+        for (d, cached, n, window, extent) in
+            [(64, 20, 6, None, 12), (64, 20, 6, Some(9), 9), (128, 150, 40, None, 100), (128, 150, 40, Some(70), 70)]
+        {
+            let kvw = nkv * d;
             let mut cache = KvCache::new(vec![kvw], cached);
             let positions: Vec<usize> = (0..cached).collect();
             cache.push_positions(&positions);

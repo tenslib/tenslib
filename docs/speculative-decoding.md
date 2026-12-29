@@ -69,7 +69,7 @@ It's off by default in the library (tensrun turns it on). It isn't used in the s
 ## Is it really the same reply?
 
 - **In exact mode, always.**
-- **In fast mode, yes for ordinary models.** An MoE model's results change very slightly with how many tokens are worked out
-  together, so its reply can change now and then.
+- **In fast mode, not always.** The results can change very slightly with how many tokens are worked out together, so the wording can
+  come out a little different where two words were about as likely as each other.
 - **A model too big for the card** has less room when there's a draft model beside it, so a bit more of it runs on the processor,
   which rounds differently. Give both runs the same `gpu_weight_bytes` if you want to compare them.

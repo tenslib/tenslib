@@ -2959,25 +2959,6 @@ static __device__ __forceinline__ float thread_dot(const float* a, const float* 
     return sum;
 }
 
-static __device__ __forceinline__ float thread_dot_half(const float* a, const u16* b, u32 n) {
-    float acc[32];
-#pragma unroll
-    for (u32 k = 0; k < 32; k++) acc[k] = 0.0f;
-    u32 whole = n - n % 32;
-    for (u32 c = 0; c < whole; c += 32) {
-#pragma unroll
-        for (u32 k = 0; k < 32; k++) acc[k] = fmaf(a[c + k], from_half(b[c + k]), acc[k]);
-    }
-    float s8[8], s4[4];
-#pragma unroll
-    for (u32 k = 0; k < 8; k++) s8[k] = (acc[k] + acc[8 + k]) + (acc[16 + k] + acc[24 + k]);
-#pragma unroll
-    for (u32 k = 0; k < 4; k++) s4[k] = s8[k] + s8[k + 4];
-    float sum = (s4[0] + s4[2]) + (s4[1] + s4[3]);
-    for (u32 i = whole; i < n; i++) sum = fmaf(a[i], from_half(b[i]), sum);
-    return sum;
-}
-
 // The most states `ink_mix` takes (the blocks of a pass and the current state).
 #define INK_MIX_MAX 64
 
@@ -3086,23 +3067,21 @@ extern "C" __global__ void ink_control(float* forget, const float* cur, const fl
     forget[i] = c - f * c + g * msg[i];
 }
 
-// inkling.rs `attend`'s scores: for token t, query head h and cached token j = lo + m of its run, dot(q, k_j) /
-// root + bias, the bias r . rel_bias[e] - sink for the distance e = pos[t] - cpos[j] below `extent`, and 0 - sink at
-// or past it. Each dot product one thread's (dot.rs's definition). Grid (n * n_head, ceil(longest run / 128)),
-// 128 threads; writes the scores of each (token, head) `stride` apart, as `attention_softmax` reads them.
-extern "C" __global__ void ink_scores(const float* q, const u16* kc, const float* r, const float* sink,
-                                      const float* rel_bias, const u32* cpos, const u32* pos, const u32* range,
-                                      float* scores, u32 n_head, u32 n_head_kv, u32 d, u32 n_rel, u32 extent,
-                                      float root, u64 stride) {
-    u32 unit = blockIdx.x, t = unit / n_head, h = unit % n_head;
+// The rest of inkling.rs `attend`'s scores, in place: for token t, query head h and cached token j = lo + m of its run,
+// `scores` holds dot(q, k_j) (`attention_scores` and its kin with a scale of 1) and becomes dot / root + bias, the bias
+// r . rel_bias[e] - sink for the distance e = pos[t] - cpos[j] below `extent`, and 0 - sink at or past it. Grid
+// (n * n_head, ceil(longest run / 128)), 128 threads.
+extern "C" __global__ void ink_bias(const float* r, const float* sink, const float* rel_bias, const u32* cpos,
+                                    const u32* pos, const u32* range, float* scores, u32 n_head, u32 n_rel, u32 extent,
+                                    float root, u64 stride) {
+    u32 unit = blockIdx.x, t = unit / n_head;
     u32 lo = range[2 * t], hi = range[2 * t + 1], m = blockIdx.y * blockDim.x + threadIdx.x;
     if (m >= hi - lo) return;
-    u32 j = lo + m, kv = h / (n_head / n_head_kv);
-    float s = thread_dot_half(q + (u64)unit * d, kc + ((u64)j * n_head_kv + kv) * d, d);
-    u32 e = min(pos[t] - cpos[j], extent);
+    u32 e = min(pos[t] - cpos[lo + m], extent);
     float sk = sink[unit];
     float bias = e < extent ? thread_dot(r + (u64)unit * n_rel, rel_bias + (u64)e * n_rel, n_rel) - sk : 0.0f - sk;
-    scores[(u64)unit * stride + m] = s / root + bias;
+    float* s = scores + (u64)unit * stride + m;
+    *s = *s / root + bias;
 }
 
 // ---- nemochonk (model/nemochonk.rs) ---------------------------------------------------------------------------

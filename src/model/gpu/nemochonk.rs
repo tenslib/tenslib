@@ -129,6 +129,10 @@ impl GpuChonk {
                             gate_scales: None,
                             up_scales,
                             down_scales,
+                            part_scales: match super::part_scales(gpu, &e.up_exps)? {
+                                Some(v) => v,
+                                None => return Ok(None),
+                            },
                             router_bias: None,
                             gate_bias: None,
                             up_bias: None,

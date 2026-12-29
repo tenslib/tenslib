@@ -331,11 +331,11 @@ impl Model {
         // Nothing streams to an Apple GPU.
         #[cfg(not(feature = "cuda"))]
         let streamed = false;
-        // Slices of streamed experts carry no per-expert gate or up scales and no biases (`Model::experts_on_gpu`):
-        // the products read those by the expert's number, which a slice counts from 0. Down scales come in the sum
-        // (`moe_combine`, from the routing table), for streamed experts as for the others (gemma4's).
-        let streamed = streamed
-            && extra.is_some_and(|x| x.gate_scales.is_none() && x.up_scales.is_none() && x.gate_bias.is_none());
+        // Slices of streamed experts carry no per-expert gate scales: the products read those by the expert's number, which
+        // a slice counts from 0. Up scales are laid out for each part as its experts are (`GpuExperts::part_scales`:
+        // Inkling-2's). Down scales come in the sum (`moe_combine`, from the routing table), for streamed experts as for
+        // the others (gemma4's); gpt-oss's biases in the activation and the sum, by the expert's own number.
+        let streamed = streamed && extra.is_some_and(GpuExperts::can_stream);
         fn weights(l: &Linear) -> &kernels::gpu::GpuWeights {
             l.w.gpu_weights().expect("the experts are on the GPU")
         }
@@ -351,6 +351,9 @@ impl Model {
             if let Some(x) = extra
                 && let Some(cache) = &x.cache
                 && !streamed
+                // A few tokens of a prompt read block by block (a part cut at a checkpoint): the other parts count on the
+                // store holding what it held when the pass began (`ExpertCache::plan_prompt`), so the CPU has these.
+                && !self.gpu_forward.as_deref().and_then(|g| g.streaming.as_ref()).is_some_and(Streaming::in_call)
                 && n <= if self.precision == crate::model::Precision::Fast { BY_TOKEN_FAST } else { BY_TOKEN_EXACT }
                 && router.gpu_weights().is_some_and(|w| std::ptr::eq(&**w.gpu(), gpu))
             {
@@ -524,6 +527,18 @@ impl Model {
             let mut x = MoeInput::new(hx.buffer(), total, embd, fast, fp4);
             let table = table_gpu.buffer();
             let (n_e, gs, us) = (n_expert, extra.gate_scales.as_ref(), extra.up_scales.as_ref());
+            // gpt-oss: each row's expert, and the gate, up and down biases, read by it.
+            let biases = match (&extra.gate_bias, &extra.up_bias, &extra.down_bias) {
+                (Some(gb), Some(ub), Some(db)) => {
+                    let row_ids: Vec<f32> =
+                        runs.iter().flat_map(|&(e, _, m)| std::iter::repeat_n(f32::from_bits(e as u32), m)).collect();
+                    let mut ids = gpu.scratch(total)?;
+                    gpu.upload_f32(&row_ids, ids.buffer_mut(), 0)?;
+                    Some((ids, [gb, ub, db]))
+                }
+                _ => None,
+            };
+            let biased = biases.is_some();
             if streamed {
                 // Streamed experts, a part at a time: gate and up of every part, the activation of all rows, then
                 // down of every part. A part is a slice of the tensors, copied in for the call; where the block has
@@ -578,19 +593,20 @@ impl Model {
                     let mut first = |g_w: Option<&kernels::gpu::GpuWeights>,
                                      u_w: &kernels::gpu::GpuWeights,
                                      n_s: usize,
-                                     j: usize|
+                                     j: usize,
+                                     us: Option<&GpuVec>|
                      -> Result<()> {
                         let (r, at, a4) = (&part_r[j][..], at[j], up.w.a4());
                         if fused {
-                            x.product(gpu, u_w, a4, n_s, 2 * ff, 0, ff, r, t, at, g_buf.buffer_mut(), None, true)?;
-                            x.product(gpu, u_w, a4, n_s, 2 * ff, ff, ff, r, t, at, u_buf.buffer_mut(), None, true)?;
+                            x.product(gpu, u_w, a4, n_s, 2 * ff, 0, ff, r, t, at, g_buf.buffer_mut(), us, true)?;
+                            x.product(gpu, u_w, a4, n_s, 2 * ff, ff, ff, r, t, at, u_buf.buffer_mut(), us, true)?;
                         } else if let Some(g_w) = g_w {
                             let g4 = gate.is_some_and(|g| g.w.a4());
-                            x.product(gpu, g_w, g4, n_s, ff, 0, ff, r, t, at, g_buf.buffer_mut(), None, true)?;
-                            x.product(gpu, u_w, a4, n_s, ff, 0, ff, r, t, at, u_buf.buffer_mut(), None, true)?;
+                            x.product(gpu, g_w, g4, n_s, ff, 0, ff, r, t, at, g_buf.buffer_mut(), None, !biased)?;
+                            x.product(gpu, u_w, a4, n_s, ff, 0, ff, r, t, at, u_buf.buffer_mut(), us, !biased)?;
                         } else {
                             // Experts without a gate (nemotron_h_moe): up alone, where the activation reads it.
-                            x.product(gpu, u_w, a4, n_s, ff, 0, ff, r, t, at, g_buf.buffer_mut(), None, true)?;
+                            x.product(gpu, u_w, a4, n_s, ff, 0, ff, r, t, at, g_buf.buffer_mut(), us, true)?;
                         }
                         Ok(())
                     };
@@ -603,15 +619,29 @@ impl Model {
                         if part_r[j].is_empty() {
                             continue;
                         }
-                        first(g_w.as_deref(), &u_w, experts_of(part), j)?;
+                        // The part's up scales, written in order with the kernels of the part before.
+                        let mut scales =
+                            extra.part_scales.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+                        if let (Some(v), Some(all)) = (scales.as_deref_mut(), &up.scale) {
+                            let own: Vec<f32> =
+                                part.iter().flat_map(|&(lo, take)| all[lo..lo + take].iter().copied()).collect();
+                            gpu.upload_f32(&own, &mut v.buffer, 0)?;
+                        }
+                        first(g_w.as_deref(), &u_w, experts_of(part), j, scales.as_deref())?;
                     }
                     #[cfg(feature = "cuda")]
                     if let Some(store) = store.as_ref().filter(|_| !part_r[in_store].is_empty()) {
                         let (g_w, u_w, _, held) = store.banks();
-                        first(g_w, u_w, held, in_store)?;
+                        first(g_w, u_w, held, in_store, store.up_scales())?;
                     }
                 }
-                self.expert_gate(gpu, g_buf.buffer_mut(), u_buf.buffer(), total * ff, gelu_k)?;
+                match &biases {
+                    Some((ids, [gb, ub, _])) => {
+                        let bias = Some((ids.buffer(), *gb, *ub, ff));
+                        gpu.swiglu_oai(g_buf.buffer_mut(), u_buf.buffer(), total * ff, bias)?;
+                    }
+                    None => self.expert_gate(gpu, g_buf.buffer_mut(), u_buf.buffer(), total * ff, gelu_k)?,
+                }
                 let mut a = MoeInput::new(g_buf.buffer(), total, ff, fast, fp4);
                 // Down of part `j`.
                 let mut last = |d_w: &kernels::gpu::GpuWeights, n_s: usize, j: usize| -> Result<()> {
@@ -630,19 +660,13 @@ impl Model {
                     let (_, _, d_w, held) = store.banks();
                     last(d_w, held, in_store)?;
                 }
-                return gpu.moe_combine(o, outs.buffer(), table, rows_at, weights_at, n, k, embd, None);
+                let db = biases.as_ref().map(|(ids, [_, _, db])| (ids.buffer(), *db));
+                return gpu.moe_combine(o, outs.buffer(), table, rows_at, weights_at, n, k, embd, db);
             }
-            if biased {
+            if let Some((ids, [gb, ub, db])) = &biases {
                 // gpt-oss: each product without its affine step, then its expert's bias (`v * 1 + b`), the
                 // activation, down and its bias. The rows of each run belong to the run's expert.
                 let g = weights(gate.expect("gpt-oss's experts have a gate"));
-                let row_ids: Vec<f32> =
-                    runs.iter().flat_map(|&(e, _, m)| std::iter::repeat_n(f32::from_bits(e as u32), m)).collect();
-                let mut ids = gpu.scratch(total)?;
-                gpu.upload_f32(&row_ids, ids.buffer_mut(), 0)?;
-                fn bias(b: &Option<GpuVec>) -> &GpuVec {
-                    b.as_ref().expect("gpt-oss's experts have every bias")
-                }
                 x.product(
                     gpu,
                     g,
@@ -675,7 +699,6 @@ impl Model {
                 )?;
                 // The gate and up biases in the activation, the down bias in the sum: the same values as adding
                 // each in a pass of its own, which took 7% of a 4,000-token prompt.
-                let (gb, ub) = (bias(&extra.gate_bias), bias(&extra.up_bias));
                 gpu.swiglu_oai(g_buf.buffer_mut(), u_buf.buffer(), total * ff, Some((ids.buffer(), gb, ub, ff)))?;
                 let mut a = MoeInput::new(g_buf.buffer(), total, ff, fast, fp4);
                 a.product(
@@ -693,7 +716,7 @@ impl Model {
                     None,
                     false,
                 )?;
-                let db = Some((ids.buffer(), bias(&extra.down_bias)));
+                let db = Some((ids.buffer(), *db));
                 return gpu.moe_combine(o, outs.buffer(), table, rows_at, weights_at, n, k, embd, db);
             }
             if fused {
@@ -942,8 +965,10 @@ impl Model {
             weights(up),
             weights(down),
             c.n_expert,
+            extra.up_scales.as_ref(),
             fused,
             h,
+            ids.buffer(),
             ids.buffer(),
             table.buffer(),
             o,
@@ -956,7 +981,7 @@ impl Model {
     /// [`Model::experts_by_token`] from the routing on: the products of each slot's expert, the activation, and
     /// `moe_combine` with `table` (as `moe_route` wrote it). `ids` holds each slot's expert as its number among
     /// the `n_expert` experts that `gate`, `up` and `down` hold: the model's own tensors and numbers, or a store's
-    /// slots (`Model::experts_cached`). `before_sum` is given the slots' rows after the last product is queued:
+    /// slots (`Model::experts_cached`); `experts` the model's own numbers, by which gpt-oss's biases are read. `before_sum` is given the slots' rows after the last product is queued:
     /// the store puts there the rows it computed elsewhere.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn experts_from_ids(
@@ -967,9 +992,11 @@ impl Model {
         up: &kernels::gpu::GpuWeights,
         down: &kernels::gpu::GpuWeights,
         n_expert: usize,
+        up_scales: Option<&GpuVec>,
         fused: bool,
         h: &crate::kernels::gpu::GpuBuffer,
         ids: &crate::kernels::gpu::GpuBuffer,
+        experts: &crate::kernels::gpu::GpuBuffer,
         table: &crate::kernels::gpu::GpuBuffer,
         o: &mut crate::kernels::gpu::GpuBuffer,
         n: usize,
@@ -1082,7 +1109,7 @@ impl Model {
         // fused tensor's two halves both take the up tensor's scale, as in the general path.
         let second = if fused || gate.is_some() { slots * ff } else { 1 };
         let (mut g_buf, mut u_buf) = (gpu.scratch(slots * ff)?, gpu.scratch(second)?);
-        let (gate_scales, up_scales) = (extra.gate_scales.as_ref(), extra.up_scales.as_ref());
+        let gate_scales = extra.gate_scales.as_ref();
         let mut outs = gpu.scratch(slots * embd)?;
         if let (Some(gb), Some(ub), Some(db)) = (&extra.gate_bias, &extra.up_bias, &extra.down_bias) {
             // gpt-oss: as the general path, each product without its affine step, then its expert's bias; the
@@ -1091,10 +1118,10 @@ impl Model {
             product(g, ff, 0, ff, h, false, g_buf.buffer_mut(), None, false)?;
             product(up, ff, 0, ff, h, false, u_buf.buffer_mut(), None, false)?;
             // The biases in the activation and the sum, as in the general path.
-            gpu.swiglu_oai(g_buf.buffer_mut(), u_buf.buffer(), slots * ff, Some((ids, gb, ub, ff)))?;
+            gpu.swiglu_oai(g_buf.buffer_mut(), u_buf.buffer(), slots * ff, Some((experts, gb, ub, ff)))?;
             product(down, embd, 0, embd, g_buf.buffer(), true, outs.buffer_mut(), None, false)?;
             before_sum(outs.buffer_mut())?;
-            return gpu.moe_combine(o, outs.buffer(), table, 0, slots, n, k, embd, Some((ids, db)));
+            return gpu.moe_combine(o, outs.buffer(), table, 0, slots, n, k, embd, Some((experts, db)));
         }
         if fused {
             let w = up;

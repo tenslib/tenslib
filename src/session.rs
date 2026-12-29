@@ -342,11 +342,9 @@ impl Loading<'_> {
 /// would without a draft, keeping proposals while they are what it draws. So the reply is the one the model
 /// gives alone, token for token, in the exact mode (whose logits do not depend on the tokens run together,
 /// `Model::forward_logits_last`), whatever the sampling settings; only the time differs. In the fast mode the
-/// reply is the same too where the few-token products give each token its own bits (as on dense models; a
-/// mixture's expert products differ a little with the tokens run together, as a prompt's do), and
-/// where the model is placed as it would be without the draft: a model larger than the GPU has less room beside
-/// the draft, a few more of its matrices are computed by the CPU, and the fast mode's products round differently
-/// there (the same [`SessionOptions::gpu_weight_bytes`] for both places them alike).
+/// products can differ a little with the tokens run together, so a reply can part from the one without a draft where two tokens
+/// are nearly tied. A model larger than the GPU also has less room beside the draft: a few more of its matrices are computed by
+/// the CPU, which rounds differently (the same [`SessionOptions::gpu_weight_bytes`] for both places them alike).
 ///
 /// A model or draft with a recurrent state (Qwen3.5, LFM2) keeps its states after each token of a check in GPU
 /// memory, and goes back to the state after the tokens kept (`KvCache::rewind`).
@@ -1153,6 +1151,9 @@ pub struct Session {
     lookup: usize,
     /// How many it proposes now: doubled after a check that kept them all, back to the start after one that did not.
     lookup_run: usize,
+    /// Whether a check of a few tokens costs several times one token's pass here ([`checks_cost_more`]): then prompt lookup
+    /// proposes after a long match alone, and the draft tables nothing.
+    checks_cost_more: bool,
     /// [`SessionOptions::grammar_drafts`].
     grammar_drafts: bool,
     /// The draft table, where one is used ([`SessionOptions::draft_tables`]).
@@ -2651,6 +2652,7 @@ impl Session {
                 lookup = 0;
             }
         }
+        let checks_cost_more = checks_cost_more(&model);
         let release = GpuRelease::for_session(options.device, &device);
         release.hold_working_memory();
         let prompt_disk = match &options.prompt_cache_dir {
@@ -2704,6 +2706,7 @@ impl Session {
             mtp,
             lookup,
             lookup_run: 0,
+            checks_cost_more,
             // TENSLIB_GRAMMAR_DRAFTS=0 turns them off whatever the options say, to compare.
             draft_table: None,
             learner: None,
@@ -3523,10 +3526,14 @@ impl Session {
         let n_vocab = self.model.config().n_vocab;
         let Some(draft) = self.draft.as_mut() else {
             let context: Vec<u32> = self.cached.iter().copied().chain([last]).collect();
-            let found = lookup_proposals(&context, count.min(self.lookup_run), count.min(self.lookup));
+            let short = if self.checks_cost_more { 0 } else { count.min(self.lookup_run) };
+            let found = lookup_proposals(&context, short, count.min(self.lookup));
             if !found.is_empty() {
                 // A long match's run stands for those that would have led up to it.
                 self.lookup_run = self.lookup_run.max(found.len());
+                return Ok(found);
+            }
+            if self.checks_cost_more {
                 return Ok(found);
             }
             let (most, share, product) = draft_table_settings();
@@ -4859,6 +4866,21 @@ impl crate::embedding::Embedder for Session {
     fn set_pooling(&mut self, pooling: crate::embedding::Pooling) {
         self.pooling_override = Some(pooling);
     }
+}
+
+/// Whether a check of a few guessed tokens costs several times one token's pass: on an Apple GPU without the tensor operations
+/// (M1 to M4).
+///
+/// DECISION: there prompt lookup proposes after a match of [`LOOKUP_LONG`] tokens alone. A pass of 2 to 32 tokens took 2.6 times one
+/// token's on gemma-4-E2B Q8_0 and up to 5 on Llama-3.1-8B Q4_K_M (an M6 with its tensors turned off; 1.4 and 2 with them), and
+/// proposing after short matches too made new writing 3 to 13% slower.
+fn checks_cost_more(model: &Model) -> bool {
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    if let Some(gpu) = model.pass_gpu() {
+        return gpu.tensor_kernels().is_err();
+    }
+    let _ = model;
+    false
 }
 
 /// How many tokens before `at` in `context` are the ones before its end, in the same order, counted up to `most`.

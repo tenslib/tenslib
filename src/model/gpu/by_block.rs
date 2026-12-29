@@ -286,6 +286,11 @@ impl Model {
         if self.config.nemochonk.is_some() {
             // Three streams of 3,072 values: 2,048 tokens take 72 MiB, and 4,096, the prompt placement leaves room for, 144.
             &[9 * STATE_BYTES / 4, 9 * STATE_BYTES / 8]
+        } else if self.config.inkling.is_some() {
+            // Ten rows of 2,304 values (`Model::residual_width`): 4,096 tokens of Inkling-2-Mini take 360 MiB, 2,048 half that.
+            // DECISION: half as much tried first read 4,059 tokens at 345 tokens/s with 8 GiB free, against 594, for the same
+            // writing speed (26.9 and 26.0).
+            &[6 * STATE_BYTES, 3 * STATE_BYTES]
         } else if self.residual_width() > self.config.n_embd {
             &[2 * STATE_BYTES, STATE_BYTES]
         } else {
@@ -293,21 +298,23 @@ impl Model {
         }
     }
 
-    /// The values of a token's x between blocks: qwen4exp's and nemochonk's residual is several streams.
+    /// The values of a token's x between blocks: qwen4exp's and nemochonk's residual is several streams, and
+    /// inkling2_loop's comes with the states its depth mixes read, the prelude's output and the bank (`gpu::inkling`).
     fn residual_width(&self) -> usize {
         let c = &self.config;
+        if let Some(k) = &c.inkling {
+            let pushed = |from: usize, to: usize| (from..to).filter(|il| il.is_multiple_of(k.block)).count();
+            let looped = if k.loop_count > 1 { 1 + pushed(k.loop_start, k.loop_end) + 1 } else { 0 };
+            return c.n_embd * (1 + pushed(0, k.n_layer) + 1 + looped);
+        }
         c.n_embd * c.hyper.as_ref().map(|h| h.streams).or(c.nemochonk.as_ref().map(|ck| ck.streams)).unwrap_or(1)
     }
 
-    /// Whether this model's pass can be run block by block: the pass of `Model::forward_gpu` itself (some families have
-    /// their own), for blocks that take nothing but the token's x from the blocks before them, with weights copied in
-    /// for a prompt.
+    /// Whether this model's pass can be run block by block: the pass of `Model::forward_gpu` itself, or a family's own
+    /// (nemochonk's, inkling2_loop's, nemotron_h_moe's), for blocks that take nothing but the token's x from the blocks before them, with weights copied
+    /// in for a prompt.
     fn reads_by_block(&self) -> bool {
-        self.inkling.is_none()
-            && self.nemotron.is_none()
-            && self.per_layer_input.is_none()
-            && self.config.last_token_from().is_none()
-            && !self.config.reads_only()
+        self.per_layer_input.is_none() && self.config.last_token_from().is_none() && !self.config.reads_only()
     }
 
     /// The most GPU memory that a prompt's copies for one block take: its streamed matrices, less the experts a store
@@ -318,7 +325,7 @@ impl Model {
         };
         let copied = |streamed: u64, experts: Option<&GpuExperts>| match experts {
             None => streamed,
-            Some(x) if x.gate_scales.is_some() || x.up_scales.is_some() || x.gate_bias.is_some() => 0,
+            Some(x) if !x.can_stream() => 0,
             Some(x) => {
                 let held = x.cache.as_ref().map_or(0, |store| {
                     store.lock().unwrap_or_else(|e| e.into_inner()).banks().3.min(self.config.n_expert)
@@ -327,7 +334,7 @@ impl Model {
                 streamed / n_expert as u64 * (n_expert - held) as u64
             }
         };
-        let most = if self.nemochonk.is_some() {
+        let most = if self.nemochonk.is_some() || self.inkling.is_some() || self.nemotron.is_some() {
             let sets = self.expert_sets(Some(g));
             sets.iter().map(|(_, up, down, extra)| copied(streamed(&[&up.w, &down.w]), *extra)).max()
         } else {

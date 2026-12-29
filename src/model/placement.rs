@@ -157,23 +157,19 @@ impl Model {
 
     /// What stores of experts on the GPU (`gpu::expert_cache`) would hold for this model: the blocks with experts,
     /// the bytes of one block's experts and of one expert. `None` for a model without experts, or whose products
-    /// read a value per expert by its number (scales, gpt-oss's biases), which a store cannot serve.
+    /// read a value per expert by its number that a store cannot serve ([`can_be_stored`]).
     #[cfg(feature = "cuda")]
     pub(crate) fn expert_store_shape(&mut self) -> Option<(usize, u64, u64)> {
         let n_expert = self.config.n_expert as u64;
-        let plain = |l: &Linear| l.scale.is_none() && l.bias.is_none();
         let served = self.blocks.iter().all(|b| match (&b.ffn, &b.experts) {
-            (Ffn::Experts { gate, up, down, .. }, _) => {
-                plain(up) && gate.as_ref().is_none_or(plain) && down.bias.is_none()
-            }
-            (_, Some(ex)) => plain(&ex.up) && ex.gate.as_ref().is_none_or(plain) && ex.down.bias.is_none(),
+            (Ffn::Experts { gate, up, down, .. }, _) => can_be_stored(gate.as_ref(), up, down),
+            (_, Some(ex)) => can_be_stored(ex.gate.as_ref(), &ex.up, &ex.down),
             _ => true,
         });
-        // The families whose blocks are their own. DECISION: every block or none. Four of Inkling-2-Mini's 24 layers have
-        // experts without scales; with room left for a store of each, those four had one and the rest of the GPU stood
-        // empty (10 GiB for it, UD-Q4_K_M: 12.7 tokens/s, 21.3 with whole blocks). Not looked at here at all, as it was
-        // from 0.4.0 to 0.5.0, Nemotron 3.5 Lightning had 12.8 GiB set aside for stores that were never made.
-        let served = served && self.own_experts().iter().all(|(up, down)| plain(up) && down.bias.is_none());
+        // The families whose blocks are their own. DECISION: every block or none. While stores could not serve scales, four
+        // of Inkling-2-Mini's 24 layers, those without them, had a store each and the rest of the GPU stood empty (10 GiB for
+        // it, UD-Q4_K_M: 12.7 tokens/s, 21.3 with whole blocks).
+        let served = served && self.own_experts().iter().all(|(up, down)| can_be_stored(None, up, down));
         let blocks: Vec<u64> =
             self.matrices_split_mut().1.iter().map(|b| b.iter().map(|m| m.byte_len() as u64).sum()).collect();
         let largest = blocks.iter().copied().max().filter(|&b| b > 0 && n_expert > 0 && served)?;
@@ -893,6 +889,17 @@ impl Drop for ReadAhead {
             let _ = thread.join();
         }
     }
+}
+
+/// Whether a store of experts (`gpu::expert_cache`) can serve experts of these tensors: their products read a gate's scale by
+/// the expert's number, and the store numbers them by slot. Biases it can serve where the gate, up and down all have one
+/// (gpt-oss's: they are added by the expert's own number).
+#[cfg(feature = "cuda")]
+pub(super) fn can_be_stored(gate: Option<&Linear>, up: &Linear, down: &Linear) -> bool {
+    let biased = up.bias.is_some();
+    gate.is_none_or(|g| g.scale.is_none() && g.bias.is_some() == biased)
+        && down.bias.is_some() == biased
+        && (gate.is_some() || !biased)
 }
 
 /// [`Model::left_of_experts_room`] for blocks whose experts are `blocks` bytes each.

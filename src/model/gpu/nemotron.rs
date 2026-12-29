@@ -126,6 +126,10 @@ impl GpuNemotron {
                         gate_scales: None,
                         up_scales: fit_optional!(&e.up_exps.scale),
                         down_scales: fit_optional!(&e.down_exps.scale),
+                        part_scales: match super::part_scales(gpu, &e.up_exps)? {
+                            Some(v) => v,
+                            None => return Ok(None),
+                        },
                         router_bias: None,
                         gate_bias: None,
                         up_bias: None,
@@ -155,7 +159,8 @@ impl GpuNemotron {
 
 impl Model {
     /// [`Model::forward_nemotron`] on the GPU, with the cache there: the logits of the last `keep` rows, or with
-    /// `hidden` their rows after the output norm.
+    /// `hidden` their rows after the output norm. With `by_block`, its parts each through a block before any goes on to the
+    /// next (`by_block.rs`); no rows where it was stopped.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_nemotron_gpu(
         &self,
@@ -167,6 +172,7 @@ impl Model {
         cache: &KvCache,
         keep: usize,
         hidden: bool,
+        by_block: Option<&ByBlock<'_>>,
     ) -> Result<Vec<super::super::Logits>> {
         let n = tokens.len();
         let mut kv = cache.gpu_kv().ok_or_else(|| Error::Unsupported {
@@ -183,20 +189,39 @@ impl Model {
         // the states copied, then the rest, as the two calls of a prompt cut there would run (`Session`). Where the
         // logits asked for reach before it, the call is not cut and no checkpoint is made.
         let split = kv.within.take().filter(|&p| p > start && p < start + n).map(|p| p - start);
+        if let Some(b) = by_block {
+            let mut made = match split {
+                Some(_) => kv.checkpoint_buffer()?,
+                None => None,
+            };
+            let split = split.filter(|_| made.is_some());
+            let parts = b.parts_cut_at(split);
+            let copy = split.zip(made.as_mut().map(|m| &mut m.0));
+            kv.window_slot(0, usize::MAX);
+            let rows =
+                self.nemotron_parts_gpu(g, gn, w, kv, tokens, start, cache, keep, hidden, &parts, Some(b), copy)?;
+            if let (Some(at), Some((copy, reservation)), false) = (split, made, rows.is_empty()) {
+                kv.made = Some((start + at, kv.saved(copy, reservation)));
+            }
+            return Ok(rows);
+        }
         if let Some(at) = split.filter(|&at| keep <= n - at) {
             // A call cut for a checkpoint keeps no window of states (it closes the window), as in `forward_gpu`.
             kv.window_slot(0, usize::MAX);
-            self.nemotron_call_gpu(g, gn, w, kv, &tokens[..at], start, cache, 0, false)?;
+            let (before, rest) = tokens.split_at(at);
+            self.nemotron_parts_gpu(g, gn, w, kv, before, start, cache, 0, false, &[(0, at)], None, None)?;
             kv.made = Some((start + at, kv.save_recurrent()?));
-            return self.nemotron_call_gpu(g, gn, w, kv, &tokens[at..], start + at, cache, keep, hidden);
+            let parts = [(0, n - at)];
+            return self.nemotron_parts_gpu(g, gn, w, kv, rest, start + at, cache, keep, hidden, &parts, None, None);
         }
-        self.nemotron_call_gpu(g, gn, w, kv, tokens, start, cache, keep, hidden)
+        self.nemotron_parts_gpu(g, gn, w, kv, tokens, start, cache, keep, hidden, &[(0, n)], None, None)
     }
 
-    /// One call of [`Model::forward_nemotron_gpu`]: `tokens` at positions `start ..`, which the cache's positions
-    /// hold already.
+    /// The blocks of [`Model::forward_nemotron_gpu`]: `tokens` at positions `start ..`, which the cache's positions
+    /// hold already, in `parts` (first token, tokens), more than one only `by_block`. `split`: a checkpoint's place among
+    /// the tokens, where a part begins, and the buffer the states are copied to.
     #[allow(clippy::too_many_arguments)]
-    fn nemotron_call_gpu(
+    fn nemotron_parts_gpu(
         &self,
         g: &GpuForward,
         gn: &GpuNemotron,
@@ -207,157 +232,198 @@ impl Model {
         cache: &KvCache,
         keep: usize,
         hidden: bool,
+        parts: &[(usize, usize)],
+        by_block: Option<&ByBlock<'_>>,
+        mut split: Option<(usize, &mut crate::kernels::gpu::GpuBuffer)>,
     ) -> Result<Vec<super::super::Logits>> {
         let c = &self.config;
         let gpu = &*g.gpu;
-        let (embd, n) = (c.n_embd, tokens.len());
-        let mut x = gpu.scratch(n * embd)?;
-        gpu.decode_rows(&self.token_embd, tokens, x.buffer_mut(), 0)?;
-        // The attention blocks' runs of cached positions, as in `forward_gpu`.
-        let cpos = cache.positions();
-        let ranges: Vec<(usize, usize)> = super::visible_runs(cpos, start..start + n, None, None)?;
-        let bounds: Vec<f32> = Gpu::attention_bounds(&ranges)?.into_iter().map(f32::from_bits).collect();
-        let mut cs = gpu.scratch(bounds.len().max(1))?;
-        gpu.upload_f32(&bounds, cs.buffer_mut(), 0)?;
-        // Where a speculative check keeps the states after each token: the first slot of this call's.
-        let snap = kv.window_slot(start, n);
-        let (mut h, mut f) = (gpu.scratch(n * embd)?, gpu.scratch(n * embd)?);
+        let embd = c.n_embd;
+        // Each part's x, and its attention blocks' runs of cached positions with their bounds, as in `forward_gpu`.
+        let mut all = Vec::with_capacity(parts.len());
+        for &(first, n) in parts {
+            let mut x = gpu.scratch(n * embd)?;
+            gpu.decode_rows(&self.token_embd, &tokens[first..first + n], x.buffer_mut(), 0)?;
+            let at = start + first;
+            let ranges: Vec<(usize, usize)> = super::visible_runs(cache.positions(), at..at + n, None, None)?;
+            let bounds: Vec<f32> = Gpu::attention_bounds(&ranges)?.into_iter().map(f32::from_bits).collect();
+            let mut cs = gpu.scratch(bounds.len().max(1))?;
+            gpu.upload_f32(&bounds, cs.buffer_mut(), 0)?;
+            all.push((first, n, x, ranges, cs));
+        }
+        // Where a speculative check keeps the states after each token: the first slot of this call's (none of a prompt read
+        // block by block, for which the caller closed the window).
+        let snap = if by_block.is_some() { None } else { kv.window_slot(start, tokens.len()) };
+        let widest = parts.iter().map(|p| p.1).max().unwrap_or(0);
+        let (mut h, mut f) = (gpu.scratch(widest * embd)?, gpu.scratch(widest * embd)?);
         for (il, (b, gb)) in w.blocks.iter().zip(&gn.blocks).enumerate() {
-            gpu.rms_norm(x.buffer(), 0, h.buffer_mut(), 0, &gb.norm, n, embd, c.eps)?;
-            match (&b.layer, &gb.layer) {
-                (NemotronLayer::Mamba(m), GpuLayer::Mamba(gm)) => {
-                    self.nemotron_mamba_gpu(gpu, m, gm, h.buffer(), f.buffer_mut(), n, il, kv, snap)?;
+            if let Some(b) = by_block {
+                #[cfg(feature = "cuda")]
+                if let Some(s) = &g.streaming {
+                    s.keep_block(Some(b.keep));
                 }
-                (NemotronLayer::Attention(a), GpuLayer::Attention(gl)) => {
-                    let shape = c.layers[il];
-                    let (qw, kvw) = (shape.q_width(), shape.kv_width());
-                    let (mut q, mut k, mut v) = (gpu.scratch(n * qw)?, gpu.scratch(n * kvw)?, gpu.scratch(n * kvw)?);
-                    match &a.qkv {
-                        NemotronQkv::Separate(qkv) => {
-                            self.linear_on_gpu(gpu, &qkv[0], &gl[0], h.buffer(), n, q.buffer_mut(), 0, 0)?;
-                            self.linear_on_gpu(gpu, &qkv[1], &gl[1], h.buffer(), n, k.buffer_mut(), 0, 0)?;
-                            self.linear_on_gpu(gpu, &qkv[2], &gl[2], h.buffer(), n, v.buffer_mut(), 0, 0)?;
-                        }
-                        NemotronQkv::Fused(l) => {
-                            let width = qw + 2 * kvw;
-                            let mut all = gpu.scratch(n * width)?;
-                            self.linear_on_gpu(gpu, l, &gl[0], h.buffer(), n, all.buffer_mut(), 0, 0)?;
-                            gpu.copy_cols(all.buffer(), width, 0, 1, q.buffer_mut(), qw, 0, qw, n, false)?;
-                            gpu.copy_cols(all.buffer(), width, qw, 1, k.buffer_mut(), kvw, 0, kvw, n, false)?;
-                            gpu.copy_cols(all.buffer(), width, qw + kvw, 1, v.buffer_mut(), kvw, 0, kvw, n, false)?;
+                if b.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(Vec::new());
+                }
+            }
+            for (first, n, x, ranges, cs) in &mut all {
+                let (n, start) = (*n, start + *first);
+                if let Some((at, copy)) = &mut split
+                    && *at == *first
+                {
+                    // The states as the parts before the checkpoint left them.
+                    let (conv_at, matrices_at) = kv.saved_offsets();
+                    for (state, to) in [(&kv.conv[il], conv_at[il]), (&kv.matrices[il], matrices_at[il])] {
+                        if !state.is_empty() {
+                            gpu.copy_f32(state, 0, copy, to, state.len() / 4)?;
                         }
                     }
-                    // A quantised cache as in `forward_gpu`: Q and K rotated (a Hadamard transform of each head's
-                    // chunks), V before it is stored and the output back; stored as blocks of 32, read back as F16
-                    // for the attention unless the decode kernels read the blocks themselves.
-                    // UPSTREAM llama.cpp a9d9b7e28652 src/llama-graph.cpp llm_graph_context::build_attn
-                    let d = shape.d;
-                    let (kt, vt) = kv.types;
-                    let (rot_k, rot_v) = (kt.rotation(d, true), vt.rotation(d, false));
-                    if rot_k > 0 {
-                        gpu.fwht(q.buffer_mut(), 0, n * qw, rot_k)?;
-                        gpu.fwht(k.buffer_mut(), 0, n * kvw, rot_k)?;
+                }
+                gpu.rms_norm(x.buffer(), 0, h.buffer_mut(), 0, &gb.norm, n, embd, c.eps)?;
+                match (&b.layer, &gb.layer) {
+                    (NemotronLayer::Mamba(m), GpuLayer::Mamba(gm)) => {
+                        self.nemotron_mamba_gpu(gpu, m, gm, h.buffer(), f.buffer_mut(), n, il, kv, snap)?;
                     }
-                    if rot_v > 0 {
-                        gpu.fwht(v.buffer_mut(), 0, n * kvw, rot_v)?;
-                    }
-                    let (kd, vd) = (&mut kv.k[il], &mut kv.v[il]);
-                    if kt.is_quantised() || vt.is_quantised() {
-                        for (x, dst, ty) in [(k.buffer(), kd, kt), (v.buffer(), vd, vt)] {
-                            if ty.is_quantised() {
-                                gpu.kv_store_quant(x, dst, start, n, kvw, ty)?;
-                            } else {
-                                gpu.kv_store(x, 0, dst, start * kvw, n * kvw)?;
+                    (NemotronLayer::Attention(a), GpuLayer::Attention(gl)) => {
+                        let shape = c.layers[il];
+                        let (qw, kvw) = (shape.q_width(), shape.kv_width());
+                        let (mut q, mut k, mut v) =
+                            (gpu.scratch(n * qw)?, gpu.scratch(n * kvw)?, gpu.scratch(n * kvw)?);
+                        match &a.qkv {
+                            NemotronQkv::Separate(qkv) => {
+                                self.linear_on_gpu(gpu, &qkv[0], &gl[0], h.buffer(), n, q.buffer_mut(), 0, 0)?;
+                                self.linear_on_gpu(gpu, &qkv[1], &gl[1], h.buffer(), n, k.buffer_mut(), 0, 0)?;
+                                self.linear_on_gpu(gpu, &qkv[2], &gl[2], h.buffer(), n, v.buffer_mut(), 0, 0)?;
+                            }
+                            NemotronQkv::Fused(l) => {
+                                let width = qw + 2 * kvw;
+                                let mut all = gpu.scratch(n * width)?;
+                                self.linear_on_gpu(gpu, l, &gl[0], h.buffer(), n, all.buffer_mut(), 0, 0)?;
+                                gpu.copy_cols(all.buffer(), width, 0, 1, q.buffer_mut(), qw, 0, qw, n, false)?;
+                                gpu.copy_cols(all.buffer(), width, qw, 1, k.buffer_mut(), kvw, 0, kvw, n, false)?;
+                                gpu.copy_cols(all.buffer(), width, qw + kvw, 1, v.buffer_mut(), kvw, 0, kvw, n, false)?;
                             }
                         }
-                    } else {
-                        gpu.kv_store2(k.buffer(), v.buffer(), kd, vd, start * kvw, n * kvw)?;
+                        // A quantised cache as in `forward_gpu`: Q and K rotated (a Hadamard transform of each head's
+                        // chunks), V before it is stored and the output back; stored as blocks of 32, read back as F16
+                        // for the attention unless the decode kernels read the blocks themselves.
+                        // UPSTREAM llama.cpp a9d9b7e28652 src/llama-graph.cpp llm_graph_context::build_attn
+                        let d = shape.d;
+                        let (kt, vt) = kv.types;
+                        let (rot_k, rot_v) = (kt.rotation(d, true), vt.rotation(d, false));
+                        if rot_k > 0 {
+                            gpu.fwht(q.buffer_mut(), 0, n * qw, rot_k)?;
+                            gpu.fwht(k.buffer_mut(), 0, n * kvw, rot_k)?;
+                        }
+                        if rot_v > 0 {
+                            gpu.fwht(v.buffer_mut(), 0, n * kvw, rot_v)?;
+                        }
+                        let (kd, vd) = (&mut kv.k[il], &mut kv.v[il]);
+                        if kt.is_quantised() || vt.is_quantised() {
+                            for (x, dst, ty) in [(k.buffer(), kd, kt), (v.buffer(), vd, vt)] {
+                                if ty.is_quantised() {
+                                    gpu.kv_store_quant(x, dst, start, n, kvw, ty)?;
+                                } else {
+                                    gpu.kv_store(x, 0, dst, start * kvw, n * kvw)?;
+                                }
+                            }
+                        } else {
+                            gpu.kv_store2(k.buffer(), v.buffer(), kd, vd, start * kvw, n * kvw)?;
+                        }
+                        let kq_scale =
+                            if c.attention_scale != 0.0 { c.attention_scale } else { 1.0 / (d as f64).sqrt() as f32 };
+                        let cached = ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
+                        // Only the rows from the least start of the runs on are converted (`kv_dequant_half`).
+                        let first = ranges.iter().filter(|&&(lo, hi)| lo < hi).map(|&(lo, _)| lo).min().unwrap_or(0);
+                        let fast = self.precision == crate::model::Precision::Fast;
+                        let group = shape.n_head / shape.n_head_kv.max(1);
+                        let direct = kt.is_quantised() && kt == vt && Gpu::reads_quantised(fast, n, d, group);
+                        let k_half = if kt.is_quantised() && !direct {
+                            Some(gpu.kv_dequant_half(&kv.k[il], first, cached, kvw, kt)?)
+                        } else {
+                            None
+                        };
+                        let v_half = if vt.is_quantised() && !direct {
+                            Some(gpu.kv_dequant_half(&kv.v[il], first, cached, kvw, vt)?)
+                        } else {
+                            None
+                        };
+                        let mut att = gpu.scratch(n * qw)?;
+                        gpu.attention(
+                            q.buffer(),
+                            0,
+                            k_half.as_ref().map_or(&kv.k[il], |b| b.buffer()),
+                            v_half.as_ref().map_or(&kv.v[il], |b| b.buffer()),
+                            ranges,
+                            cs.buffer(),
+                            0,
+                            att.buffer_mut(),
+                            0,
+                            shape.n_head,
+                            shape.n_head_kv,
+                            d,
+                            kq_scale,
+                            fast,
+                            None,
+                            if direct { kt } else { Default::default() },
+                        )?;
+                        if rot_v > 0 {
+                            gpu.fwht(att.buffer_mut(), 0, n * qw, rot_v)?;
+                        }
+                        let out = gl.last().expect("an attention block's output projection");
+                        self.linear_on_gpu(gpu, &a.out, out, att.buffer(), n, f.buffer_mut(), 0, 0)?;
                     }
-                    let kq_scale =
-                        if c.attention_scale != 0.0 { c.attention_scale } else { 1.0 / (d as f64).sqrt() as f32 };
-                    let cached = ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
-                    // Only the rows from the least start of the runs on are converted (`kv_dequant_half`).
-                    let first = ranges.iter().filter(|&&(lo, hi)| lo < hi).map(|&(lo, _)| lo).min().unwrap_or(0);
-                    let fast = self.precision == crate::model::Precision::Fast;
-                    let group = shape.n_head / shape.n_head_kv.max(1);
-                    let direct = kt.is_quantised() && kt == vt && Gpu::reads_quantised(fast, n, d, group);
-                    let k_half = if kt.is_quantised() && !direct {
-                        Some(gpu.kv_dequant_half(&kv.k[il], first, cached, kvw, kt)?)
-                    } else {
-                        None
-                    };
-                    let v_half = if vt.is_quantised() && !direct {
-                        Some(gpu.kv_dequant_half(&kv.v[il], first, cached, kvw, vt)?)
-                    } else {
-                        None
-                    };
-                    let mut att = gpu.scratch(n * qw)?;
-                    gpu.attention(
-                        q.buffer(),
-                        0,
-                        k_half.as_ref().map_or(&kv.k[il], |b| b.buffer()),
-                        v_half.as_ref().map_or(&kv.v[il], |b| b.buffer()),
-                        &ranges,
-                        cs.buffer(),
-                        0,
-                        att.buffer_mut(),
-                        0,
-                        shape.n_head,
-                        shape.n_head_kv,
-                        d,
-                        kq_scale,
-                        fast,
-                        None,
-                        if direct { kt } else { Default::default() },
-                    )?;
-                    if rot_v > 0 {
-                        gpu.fwht(att.buffer_mut(), 0, n * qw, rot_v)?;
+                    (NemotronLayer::Experts(e), GpuLayer::Experts(ge)) => {
+                        let GpuExpertsBlock { experts, up_shexp, down_shexp } = &**ge;
+                        self.experts_on_gpu(
+                            gpu,
+                            &e.router.w,
+                            None,
+                            None,
+                            &e.up_exps,
+                            &e.down_exps,
+                            false,
+                            Some(&e.selection_bias),
+                            h.buffer(),
+                            None,
+                            f.buffer_mut(),
+                            n,
+                            false,
+                            Some(experts),
+                            &mut || Ok(()),
+                        )?;
+                        // The shared expert, added after the routed experts' sum, as `Model::nemotron_ffn`.
+                        let sh = c.n_ff_shexp;
+                        let mut u = gpu.scratch(n * sh)?;
+                        self.linear_on_gpu(gpu, &e.up_shexp, up_shexp, h.buffer(), n, u.buffer_mut(), 0, 0)?;
+                        gpu.relu_sqr(u.buffer_mut(), n * sh)?;
+                        let mut s = gpu.scratch(n * embd)?;
+                        self.linear_on_gpu(gpu, &e.down_shexp, down_shexp, u.buffer(), n, s.buffer_mut(), 0, 0)?;
+                        gpu.add(f.buffer_mut(), 0, s.buffer(), 0, n * embd)?;
                     }
-                    let out = gl.last().expect("an attention block's output projection");
-                    self.linear_on_gpu(gpu, &a.out, out, att.buffer(), n, f.buffer_mut(), 0, 0)?;
+                    (NemotronLayer::Dense(ud), GpuLayer::Dense([gu, gd])) => {
+                        let ff = c.layers[il].n_ff;
+                        let mut u = gpu.scratch(n * ff)?;
+                        self.linear_on_gpu(gpu, &ud[0], gu, h.buffer(), n, u.buffer_mut(), 0, 0)?;
+                        gpu.relu_sqr(u.buffer_mut(), n * ff)?;
+                        self.linear_on_gpu(gpu, &ud[1], gd, u.buffer(), n, f.buffer_mut(), 0, 0)?;
+                    }
+                    _ => unreachable!("GpuNemotron::new copies each block as the weights have it"),
                 }
-                (NemotronLayer::Experts(e), GpuLayer::Experts(ge)) => {
-                    let GpuExpertsBlock { experts, up_shexp, down_shexp } = &**ge;
-                    self.experts_on_gpu(
-                        gpu,
-                        &e.router.w,
-                        None,
-                        None,
-                        &e.up_exps,
-                        &e.down_exps,
-                        false,
-                        Some(&e.selection_bias),
-                        h.buffer(),
-                        None,
-                        f.buffer_mut(),
-                        n,
-                        false,
-                        Some(experts),
-                        &mut || Ok(()),
-                    )?;
-                    // The shared expert, added after the routed experts' sum, as `Model::nemotron_ffn`.
-                    let sh = c.n_ff_shexp;
-                    let mut u = gpu.scratch(n * sh)?;
-                    self.linear_on_gpu(gpu, &e.up_shexp, up_shexp, h.buffer(), n, u.buffer_mut(), 0, 0)?;
-                    gpu.relu_sqr(u.buffer_mut(), n * sh)?;
-                    let mut s = gpu.scratch(n * embd)?;
-                    self.linear_on_gpu(gpu, &e.down_shexp, down_shexp, u.buffer(), n, s.buffer_mut(), 0, 0)?;
-                    gpu.add(f.buffer_mut(), 0, s.buffer(), 0, n * embd)?;
-                }
-                (NemotronLayer::Dense(ud), GpuLayer::Dense([gu, gd])) => {
-                    let ff = c.layers[il].n_ff;
-                    let mut u = gpu.scratch(n * ff)?;
-                    self.linear_on_gpu(gpu, &ud[0], gu, h.buffer(), n, u.buffer_mut(), 0, 0)?;
-                    gpu.relu_sqr(u.buffer_mut(), n * ff)?;
-                    self.linear_on_gpu(gpu, &ud[1], gd, u.buffer(), n, f.buffer_mut(), 0, 0)?;
-                }
-                _ => unreachable!("GpuNemotron::new copies each block as the weights have it"),
+                gpu.add(x.buffer_mut(), 0, f.buffer(), 0, n * embd)?;
             }
-            gpu.add(x.buffer_mut(), 0, f.buffer(), 0, n * embd)?;
         }
         // No rows asked for (the first part of a call cut for a checkpoint): nothing more to compute.
         if keep == 0 {
             return Ok(Vec::new());
+        }
+        // The rows asked for are the last part's (a session asks a prompt's last row alone).
+        let (_, n, x, ..) = all.pop().expect("a call has tokens");
+        if keep > n {
+            return Err(Error::Unsupported {
+                path: Default::default(),
+                detail: format!("{keep} rows asked of a prompt whose last part has {n}"),
+            });
         }
         let first = n - keep;
         let mut y = gpu.scratch(keep * embd)?;

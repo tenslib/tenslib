@@ -469,7 +469,7 @@ pub(crate) struct GraphKernels {
     pub(crate) ink_clip: Function,
     pub(crate) ink_conv: Function,
     pub(crate) ink_control: Function,
-    pub(crate) ink_scores: Function,
+    pub(crate) ink_bias: Function,
     pub(crate) top_maxima: Function,
     pub(crate) top_select: Function,
     pub(crate) top_collect: Function,
@@ -630,7 +630,7 @@ impl GraphKernels {
             ink_clip: f("ink_clip")?,
             ink_conv: f("ink_conv")?,
             ink_control: f("ink_control")?,
-            ink_scores: f("ink_scores")?,
+            ink_bias: f("ink_bias")?,
             top_maxima: f("top_maxima")?,
             top_select: f("top_select")?,
             top_collect: f("top_collect")?,
@@ -719,6 +719,229 @@ impl GraphKernels {
             gated_delta_128_shared: f("gated_delta_128_shared")?,
         })
     }
+}
+
+/// The exact order's scores: `kq_scale * dot(q, k)` of every token's heads with the cached tokens of its run, `stride`
+/// apart, as `attention_softmax` reads them: each dot product dot.rs's, whichever kernel computes it. `cached` is the end
+/// of the longest run, and `bounds` holds each token's (lo, hi).
+#[allow(clippy::too_many_arguments)]
+fn attention_scores_into(
+    gpu: &Gpu,
+    (q, q_at): (&GpuBuffer, usize),
+    kc: &GpuBuffer,
+    (bounds, bounds_at): (&GpuBuffer, usize),
+    scores: &mut GpuBuffer,
+    (n, n_head, n_head_kv, d): (usize, usize, usize, usize),
+    kq_scale: f32,
+    cached: usize,
+    stride: usize,
+) -> Result<()> {
+    // Prompts: the scores in tiles of tokens by cached tokens (`attention_scores_tiled`).
+    let group = n_head / n_head_kv;
+    const TILED_FROM: usize = 16;
+    const SCORE_TILE_Q: usize = 16;
+    const SCORE_TILE_K: usize = 32;
+    #[cfg(test)]
+    let exact_off = tests::SCORES_EXACT_OFF.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    let exact_off = false;
+    if let Some(exact) = gpu.exact().filter(|_| n >= TILED_FROM && d.is_multiple_of(32) && !exact_off) {
+        // As products of exact.cu: the queries and keys first in lane order, grouped by KV head. Heads of
+        // at most 128 values go to `attention_scores_stream` (lane order 8, no padding); longer ones to
+        // `attention_scores_exact` (lane order 4), padded to whole groups of 128 (forward.cu says why the
+        // padding changes no sum).
+        let streamed = d <= 128;
+        let order: usize = if streamed { 8 } else { 4 };
+        let dp = if streamed { d } else { d.next_multiple_of(128) };
+        let mut ql = gpu.scratch(n * n_head * dp)?;
+        let mut kl = gpu.scratch(cached * n_head_kv * dp)?;
+        let mut arguments = [
+            KernelArg::InAt(q, 4 * q_at),
+            KernelArg::Out(ql.buffer_mut()),
+            KernelArg::U32(u32_of(n)?),
+            KernelArg::U32(u32_of(n_head)?),
+            KernelArg::U32(u32_of(n_head_kv)?),
+            KernelArg::U32(u32_of(d)?),
+            KernelArg::U32(u32_of(dp)?),
+            KernelArg::U32(u32_of(order)?),
+        ];
+        // SAFETY: attention_lanes_queries(const float* q, float* out, u32 n, u32 n_head, u32 n_head_kv, u32 d,
+        // u32 dp, u32 order), a thread per value of out: it reads n tokens of n_head heads of d floats of q
+        // (inside, checked above) and writes n * n_head * dp floats, which `ql` holds.
+        unsafe {
+            kernels_of(gpu)?.attention_lanes_queries.launch(grid(n * n_head * dp)?, [BLOCK, 1, 1], &mut arguments)
+        }?;
+        let mut arguments = [
+            KernelArg::In(kc),
+            KernelArg::Out(kl.buffer_mut()),
+            KernelArg::U32(u32_of(cached)?),
+            KernelArg::U32(u32_of(n_head_kv)?),
+            KernelArg::U32(u32_of(d)?),
+            KernelArg::U32(u32_of(dp)?),
+            KernelArg::U32(u32_of(order)?),
+        ];
+        // SAFETY: attention_lanes_keys(const u16* kc, float* out, u32 keys, u32 n_head_kv, u32 d, u32 dp, u32
+        // order), a thread per value of out: it reads `cached` keys of kvw halves of kc (inside, checked above)
+        // and writes cached * n_head_kv * dp floats, which `kl` holds.
+        unsafe {
+            kernels_of(gpu)?.attention_lanes_keys.launch(grid(cached * n_head_kv * dp)?, [BLOCK, 1, 1], &mut arguments)
+        }?;
+        let mut arguments = [
+            KernelArg::In(kl.buffer()),
+            KernelArg::In(ql.buffer()),
+            KernelArg::InAt(bounds, 4 * bounds_at),
+            KernelArg::Out(scores),
+            KernelArg::U32(u32_of(dp)?),
+            KernelArg::U32(u32_of(cached)?),
+            KernelArg::U32(u32_of(n)?),
+            KernelArg::U32(u32_of(group)?),
+            KernelArg::U32(u32_of(n_head)?),
+            KernelArg::F32(kq_scale),
+            KernelArg::U64(stride as u64),
+        ];
+        if streamed {
+            let grid = [
+                u32_of((n * group).div_ceil(32))?,
+                u32_of(cached.div_ceil(tensmath_cuda::STREAM_KEY_SPAN))?,
+                u32_of(n_head_kv)?,
+            ];
+            let kernel = &exact.attention_stream;
+            // SAFETY: attention_scores_stream(the arguments of attention_scores_exact, with dp = d, a multiple
+            // of 32, at most 128), blocks of 256 threads, STREAM_SHARED_BYTES of dynamic shared
+            // memory (allowed when the module was loaded), grid (ceil(n * g / 32), ceil(keys / KEY_SPAN),
+            // n_head_kv): it reads and writes what attention_scores_exact does (below); its 16-byte copies
+            // start at multiples of 4 floats (d is a multiple of 32) of buffers the driver aligned.
+            unsafe {
+                kernel.launch_with_shared(grid, [256, 1, 1], tensmath_cuda::STREAM_SHARED_BYTES, &mut arguments)
+            }?;
+        } else {
+            let tiles = tensmath_cuda::EXACT_WIDE;
+            let grid =
+                [u32_of((n * group).div_ceil(tiles.tokens))?, u32_of(cached.div_ceil(tiles.rows))?, u32_of(n_head_kv)?];
+            // SAFETY: attention_scores_exact(const float* kl, const float* ql, const u32* range, float* scores,
+            // u32 dp, u32 keys, u32 n, u32 g, u32 n_head, float kq_scale, u64 stride), the shape of
+            // linear_exact_f32_wide (EXACT_WIDE: blocks of its threads, its shared memory, allowed when the
+            // module was loaded), grid (ceil(n * g / 32), ceil(keys / 32), n_head_kv): block z reads `keys`
+            // rows of dp floats of kl and n * g of ql from KV head z's part (both written above, 16-byte
+            // aligned starts: dp is a multiple of 128), 2 * n u32 of range (the caller promises that `bounds`
+            // holds `ranges`), and writes, for lo <= key < hi, the score of (token, head) at key - lo <
+            // stride, inside the n * n_head * stride floats of `scores`.
+            unsafe {
+                exact.attention.launch_with_shared(grid, [tiles.threads, 1, 1], tiles.shared_bytes(), &mut arguments)
+            }?;
+        }
+    } else if n >= TILED_FROM && d.is_multiple_of(8) {
+        let mut score_arguments = [
+            KernelArg::InAt(q, 4 * q_at),
+            KernelArg::In(kc),
+            KernelArg::InAt(bounds, 4 * bounds_at),
+            KernelArg::Out(scores),
+            KernelArg::U32(u32_of(n)?),
+            KernelArg::U32(u32_of(n_head)?),
+            KernelArg::U32(u32_of(n_head_kv)?),
+            KernelArg::U32(u32_of(d)?),
+            KernelArg::F32(kq_scale),
+            KernelArg::U64(stride as u64),
+        ];
+        // SAFETY: attention_scores_tiled(const float* q, const u16* kc, const u32* range, float* scores, u32
+        // n, u32 n_head, u32 n_head_kv, u32 d, float kq_scale, u64 stride), blocks of 128 threads, grid
+        // (ceil(n / 16), n_head, ceil(cached / 32)): it reads n tokens of n_head heads of d floats of q,
+        // cached tokens below the largest hi of kc, kvw halves each (both inside, checked above; 16-byte
+        // pieces, aligned since d is a multiple of 8), and 2 * n u32 of range (the caller promises that
+        // `bounds` holds `ranges`), and writes the hi - lo <= stride scores of each (token, head), stride
+        // apart, inside the n * n_head * stride floats of `scores`.
+        unsafe {
+            kernels_of(gpu)?.attention_scores_tiled.launch(
+                [u32_of(n.div_ceil(SCORE_TILE_Q))?, u32_of(n_head)?, u32_of(cached.div_ceil(SCORE_TILE_K))?],
+                [128, 1, 1],
+                &mut score_arguments,
+            )
+        }?;
+    } else if d.is_multiple_of(32) && d > 128 {
+        // The scores of a few tokens, a warp per cached key (`attention_scores_keys_<hg>`), each for hg of the
+        // group's query heads: four where the group divides by four, else two or one.
+        // DECISION: for heads of more than 128 values, where a thread per key left the GPU waiting on long dot
+        // products: a warp per key takes the scores of latent attention's heads of 576 about a quarter faster
+        // and generation a few percent; heads of 192 generate about 10% faster after 4,000 tokens, and heads of
+        // 256 the same. For smaller heads a thread per key is as fast or faster (a warp's shuffles cost more than
+        // a short dot product): the same for heads of 128, about 20% faster for heads of 64.
+        const KEY_WARPS: usize = 4;
+        const KEYS_PER_WARP: usize = 2;
+        let hg = [4, 2, 1].into_iter().find(|&h| group.is_multiple_of(h)).unwrap_or(1);
+        let mut score_arguments = [
+            KernelArg::InAt(q, 4 * q_at),
+            KernelArg::In(kc),
+            KernelArg::InAt(bounds, 4 * bounds_at),
+            KernelArg::Out(scores),
+            KernelArg::U32(u32_of(n_head)?),
+            KernelArg::U32(u32_of(n_head_kv)?),
+            KernelArg::U32(u32_of(d)?),
+            KernelArg::F32(kq_scale),
+            KernelArg::U64(stride as u64),
+        ];
+        let grid = [u32_of(n * n_head_kv * (group / hg))?, u32_of(stride.div_ceil(KEY_WARPS * KEYS_PER_WARP))?, 1];
+        // SAFETY: attention_scores_keys_<hg>(const float* q, const u16* kc, const u32* range, float* scores, u32
+        // n_head, u32 n_head_kv, u32 d, float kq_scale, u64 stride), blocks of 32 * KEY_WARPS threads, grid (n *
+        // n_head_kv * group / hg, ceil(stride / (KEY_WARPS * KEYS_PER_WARP))), hg dividing the group, d a
+        // multiple of 32 and at most MAX_HEAD (checked above): it reads n tokens of n_head heads of d floats of
+        // q, cached tokens below the largest hi of kc (inside, checked above), 2 * n u32 of range (the caller
+        // promises that `bounds` holds `ranges`), and writes the hi - lo <= stride scores of each (token, head),
+        // stride apart, inside the n * n_head * stride floats of `scores`.
+        unsafe {
+            kernels_of(gpu)?.attention_scores_keys[match hg {
+                1 => 0,
+                2 => 1,
+                _ => 2,
+            }]
+            .launch(grid, [32 * KEY_WARPS as u32, 1, 1], &mut score_arguments)
+        }?;
+    } else {
+        // The scores first, a thread per cached token and kv head (SCORE_TOKENS of forward.cu per block),
+        // each for `heads` of the group's query heads, whose queries a block holds in shared memory
+        // (SCORE_QUERIES): as many as fit, the whole group if it does, so that each key is read once, unless
+        // that leaves fewer than BUSY blocks to share out over the GPU, as for one token after a short
+        // conversation.
+        const SCORE_TOKENS: usize = 128;
+        const SCORE_QUERIES: usize = 4096;
+        const BUSY: usize = 64;
+        let slices = stride.div_ceil(SCORE_TOKENS);
+        let blocks = |heads: usize| n * n_head_kv * (group / heads) * slices;
+        let fits = |h: &usize| group.is_multiple_of(*h) && h * d <= SCORE_QUERIES;
+        let heads = (1..=group).rev().filter(fits).find(|&h| blocks(h) >= BUSY).unwrap_or(1);
+        if !d.is_multiple_of(8) || heads * d > SCORE_QUERIES {
+            return Err(Error::Unsupported {
+                path: Default::default(),
+                detail: format!("attention of {group} query heads per key head of {d} values on the GPU"),
+            });
+        }
+        let mut score_arguments = [
+            KernelArg::InAt(q, 4 * q_at),
+            KernelArg::In(kc),
+            KernelArg::InAt(bounds, 4 * bounds_at),
+            KernelArg::Out(scores),
+            KernelArg::U32(u32_of(n_head)?),
+            KernelArg::U32(u32_of(n_head_kv)?),
+            KernelArg::U32(u32_of(d)?),
+            KernelArg::U32(u32_of(heads)?),
+            KernelArg::F32(kq_scale),
+            KernelArg::U64(stride as u64),
+        ];
+        // SAFETY: attention_scores(const float* q, const u16* kc, const u32* range, float* scores, u32 n_head,
+        // u32 n_head_kv, u32 d, u32 heads, float kq_scale, u64 stride), blocks of SCORE_TOKENS threads, grid (n,
+        // n_head_kv * group / heads, ceil(stride / SCORE_TOKENS)), heads dividing the group: it reads n tokens of n_head heads of d floats of q, cached tokens below
+        // the largest hi of kc, kvw halves each (both inside, checked above; 16-byte pieces, aligned since d is a
+        // multiple of 8), and 2 * n u32 of range (the caller promises that `bounds` holds `ranges`), and writes
+        // the hi - lo <= stride scores of each (token, head), stride apart, inside the n * n_head * stride floats
+        // of `scores`; heads * d <= SCORE_QUERIES, the size of its shared copy of the queries (checked above).
+        unsafe {
+            kernels_of(gpu)?.attention_scores.launch(
+                [u32_of(n)?, u32_of(n_head_kv * (group / heads))?, u32_of(slices)?],
+                [SCORE_TOKENS as u32, 1, 1],
+                &mut score_arguments,
+            )
+        }?;
+    }
+    Ok(())
 }
 
 impl GraphGpu for Gpu {
@@ -1990,223 +2213,18 @@ impl GraphGpu for Gpu {
         let stride = ranges.iter().map(|&(lo, hi)| hi - lo).max().unwrap_or(0).max(1).next_multiple_of(4);
         need(bounds, bounds_at, 2 * n, 4)?;
         let mut scores = self.scratch(n * n_head * stride)?;
-        // Prompts: the scores in tiles of tokens by cached tokens (`attention_scores_tiled`).
-        let group = n_head / n_head_kv;
-        const TILED_FROM: usize = 16;
-        const SCORE_TILE_Q: usize = 16;
-        const SCORE_TILE_K: usize = 32;
-        #[cfg(test)]
-        let exact_off = tests::SCORES_EXACT_OFF.load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(test))]
-        let exact_off = false;
-        if let Some(exact) = self.exact().filter(|_| n >= TILED_FROM && d.is_multiple_of(32) && !exact_off) {
-            // As products of exact.cu: the queries and keys first in lane order, grouped by KV head. Heads of
-            // at most 128 values go to `attention_scores_stream` (lane order 8, no padding); longer ones to
-            // `attention_scores_exact` (lane order 4), padded to whole groups of 128 (forward.cu says why the
-            // padding changes no sum).
-            let streamed = d <= 128;
-            let order: usize = if streamed { 8 } else { 4 };
-            let dp = if streamed { d } else { d.next_multiple_of(128) };
-            let mut ql = self.scratch(n * n_head * dp)?;
-            let mut kl = self.scratch(cached * n_head_kv * dp)?;
-            let mut arguments = [
-                KernelArg::InAt(q, 4 * q_at),
-                KernelArg::Out(ql.buffer_mut()),
-                KernelArg::U32(u32_of(n)?),
-                KernelArg::U32(u32_of(n_head)?),
-                KernelArg::U32(u32_of(n_head_kv)?),
-                KernelArg::U32(u32_of(d)?),
-                KernelArg::U32(u32_of(dp)?),
-                KernelArg::U32(u32_of(order)?),
-            ];
-            // SAFETY: attention_lanes_queries(const float* q, float* out, u32 n, u32 n_head, u32 n_head_kv, u32 d,
-            // u32 dp, u32 order), a thread per value of out: it reads n tokens of n_head heads of d floats of q
-            // (inside, checked above) and writes n * n_head * dp floats, which `ql` holds.
-            unsafe {
-                kernels_of(self)?.attention_lanes_queries.launch(grid(n * n_head * dp)?, [BLOCK, 1, 1], &mut arguments)
-            }?;
-            let mut arguments = [
-                KernelArg::In(kc),
-                KernelArg::Out(kl.buffer_mut()),
-                KernelArg::U32(u32_of(cached)?),
-                KernelArg::U32(u32_of(n_head_kv)?),
-                KernelArg::U32(u32_of(d)?),
-                KernelArg::U32(u32_of(dp)?),
-                KernelArg::U32(u32_of(order)?),
-            ];
-            // SAFETY: attention_lanes_keys(const u16* kc, float* out, u32 keys, u32 n_head_kv, u32 d, u32 dp, u32
-            // order), a thread per value of out: it reads `cached` keys of kvw halves of kc (inside, checked above)
-            // and writes cached * n_head_kv * dp floats, which `kl` holds.
-            unsafe {
-                kernels_of(self)?.attention_lanes_keys.launch(
-                    grid(cached * n_head_kv * dp)?,
-                    [BLOCK, 1, 1],
-                    &mut arguments,
-                )
-            }?;
-            let mut arguments = [
-                KernelArg::In(kl.buffer()),
-                KernelArg::In(ql.buffer()),
-                KernelArg::InAt(bounds, 4 * bounds_at),
-                KernelArg::Out(scores.buffer_mut()),
-                KernelArg::U32(u32_of(dp)?),
-                KernelArg::U32(u32_of(cached)?),
-                KernelArg::U32(u32_of(n)?),
-                KernelArg::U32(u32_of(group)?),
-                KernelArg::U32(u32_of(n_head)?),
-                KernelArg::F32(kq_scale),
-                KernelArg::U64(stride as u64),
-            ];
-            if streamed {
-                let grid = [
-                    u32_of((n * group).div_ceil(32))?,
-                    u32_of(cached.div_ceil(tensmath_cuda::STREAM_KEY_SPAN))?,
-                    u32_of(n_head_kv)?,
-                ];
-                let kernel = &exact.attention_stream;
-                // SAFETY: attention_scores_stream(the arguments of attention_scores_exact, with dp = d, a multiple
-                // of 32, at most 128), blocks of 256 threads, STREAM_SHARED_BYTES of dynamic shared
-                // memory (allowed when the module was loaded), grid (ceil(n * g / 32), ceil(keys / KEY_SPAN),
-                // n_head_kv): it reads and writes what attention_scores_exact does (below); its 16-byte copies
-                // start at multiples of 4 floats (d is a multiple of 32) of buffers the driver aligned.
-                unsafe {
-                    kernel.launch_with_shared(grid, [256, 1, 1], tensmath_cuda::STREAM_SHARED_BYTES, &mut arguments)
-                }?;
-            } else {
-                let tiles = tensmath_cuda::EXACT_WIDE;
-                let grid = [
-                    u32_of((n * group).div_ceil(tiles.tokens))?,
-                    u32_of(cached.div_ceil(tiles.rows))?,
-                    u32_of(n_head_kv)?,
-                ];
-                // SAFETY: attention_scores_exact(const float* kl, const float* ql, const u32* range, float* scores,
-                // u32 dp, u32 keys, u32 n, u32 g, u32 n_head, float kq_scale, u64 stride), the shape of
-                // linear_exact_f32_wide (EXACT_WIDE: blocks of its threads, its shared memory, allowed when the
-                // module was loaded), grid (ceil(n * g / 32), ceil(keys / 32), n_head_kv): block z reads `keys`
-                // rows of dp floats of kl and n * g of ql from KV head z's part (both written above, 16-byte
-                // aligned starts: dp is a multiple of 128), 2 * n u32 of range (the caller promises that `bounds`
-                // holds `ranges`), and writes, for lo <= key < hi, the score of (token, head) at key - lo <
-                // stride, inside the n * n_head * stride floats of `scores`.
-                unsafe {
-                    exact.attention.launch_with_shared(
-                        grid,
-                        [tiles.threads, 1, 1],
-                        tiles.shared_bytes(),
-                        &mut arguments,
-                    )
-                }?;
-            }
-        } else if n >= TILED_FROM && d.is_multiple_of(8) {
-            let mut score_arguments = [
-                KernelArg::InAt(q, 4 * q_at),
-                KernelArg::In(kc),
-                KernelArg::InAt(bounds, 4 * bounds_at),
-                KernelArg::Out(scores.buffer_mut()),
-                KernelArg::U32(u32_of(n)?),
-                KernelArg::U32(u32_of(n_head)?),
-                KernelArg::U32(u32_of(n_head_kv)?),
-                KernelArg::U32(u32_of(d)?),
-                KernelArg::F32(kq_scale),
-                KernelArg::U64(stride as u64),
-            ];
-            // SAFETY: attention_scores_tiled(const float* q, const u16* kc, const u32* range, float* scores, u32
-            // n, u32 n_head, u32 n_head_kv, u32 d, float kq_scale, u64 stride), blocks of 128 threads, grid
-            // (ceil(n / 16), n_head, ceil(cached / 32)): it reads n tokens of n_head heads of d floats of q,
-            // cached tokens below the largest hi of kc, kvw halves each (both inside, checked above; 16-byte
-            // pieces, aligned since d is a multiple of 8), and 2 * n u32 of range (the caller promises that
-            // `bounds` holds `ranges`), and writes the hi - lo <= stride scores of each (token, head), stride
-            // apart, inside the n * n_head * stride floats of `scores`.
-            unsafe {
-                kernels_of(self)?.attention_scores_tiled.launch(
-                    [u32_of(n.div_ceil(SCORE_TILE_Q))?, u32_of(n_head)?, u32_of(cached.div_ceil(SCORE_TILE_K))?],
-                    [128, 1, 1],
-                    &mut score_arguments,
-                )
-            }?;
-        } else if d.is_multiple_of(32) && d > 128 {
-            // The scores of a few tokens, a warp per cached key (`attention_scores_keys_<hg>`), each for hg of the
-            // group's query heads: four where the group divides by four, else two or one.
-            // DECISION: for heads of more than 128 values, where a thread per key left the GPU waiting on long dot
-            // products: a warp per key takes the scores of latent attention's heads of 576 about a quarter faster
-            // and generation a few percent; heads of 192 generate about 10% faster after 4,000 tokens, and heads of
-            // 256 the same. For smaller heads a thread per key is as fast or faster (a warp's shuffles cost more than
-            // a short dot product): the same for heads of 128, about 20% faster for heads of 64.
-            const KEY_WARPS: usize = 4;
-            const KEYS_PER_WARP: usize = 2;
-            let hg = [4, 2, 1].into_iter().find(|&h| group.is_multiple_of(h)).unwrap_or(1);
-            let mut score_arguments = [
-                KernelArg::InAt(q, 4 * q_at),
-                KernelArg::In(kc),
-                KernelArg::InAt(bounds, 4 * bounds_at),
-                KernelArg::Out(scores.buffer_mut()),
-                KernelArg::U32(u32_of(n_head)?),
-                KernelArg::U32(u32_of(n_head_kv)?),
-                KernelArg::U32(u32_of(d)?),
-                KernelArg::F32(kq_scale),
-                KernelArg::U64(stride as u64),
-            ];
-            let grid = [u32_of(n * n_head_kv * (group / hg))?, u32_of(stride.div_ceil(KEY_WARPS * KEYS_PER_WARP))?, 1];
-            // SAFETY: attention_scores_keys_<hg>(const float* q, const u16* kc, const u32* range, float* scores, u32
-            // n_head, u32 n_head_kv, u32 d, float kq_scale, u64 stride), blocks of 32 * KEY_WARPS threads, grid (n *
-            // n_head_kv * group / hg, ceil(stride / (KEY_WARPS * KEYS_PER_WARP))), hg dividing the group, d a
-            // multiple of 32 and at most MAX_HEAD (checked above): it reads n tokens of n_head heads of d floats of
-            // q, cached tokens below the largest hi of kc (inside, checked above), 2 * n u32 of range (the caller
-            // promises that `bounds` holds `ranges`), and writes the hi - lo <= stride scores of each (token, head),
-            // stride apart, inside the n * n_head * stride floats of `scores`.
-            unsafe {
-                kernels_of(self)?.attention_scores_keys[match hg {
-                    1 => 0,
-                    2 => 1,
-                    _ => 2,
-                }]
-                .launch(grid, [32 * KEY_WARPS as u32, 1, 1], &mut score_arguments)
-            }?;
-        } else {
-            // The scores first, a thread per cached token and kv head (SCORE_TOKENS of forward.cu per block),
-            // each for `heads` of the group's query heads, whose queries a block holds in shared memory
-            // (SCORE_QUERIES): as many as fit, the whole group if it does, so that each key is read once, unless
-            // that leaves fewer than BUSY blocks to share out over the GPU, as for one token after a short
-            // conversation.
-            const SCORE_TOKENS: usize = 128;
-            const SCORE_QUERIES: usize = 4096;
-            const BUSY: usize = 64;
-            let slices = stride.div_ceil(SCORE_TOKENS);
-            let blocks = |heads: usize| n * n_head_kv * (group / heads) * slices;
-            let fits = |h: &usize| group.is_multiple_of(*h) && h * d <= SCORE_QUERIES;
-            let heads = (1..=group).rev().filter(fits).find(|&h| blocks(h) >= BUSY).unwrap_or(1);
-            if !d.is_multiple_of(8) || heads * d > SCORE_QUERIES {
-                return Err(Error::Unsupported {
-                    path: Default::default(),
-                    detail: format!("attention of {group} query heads per key head of {d} values on the GPU"),
-                });
-            }
-            let mut score_arguments = [
-                KernelArg::InAt(q, 4 * q_at),
-                KernelArg::In(kc),
-                KernelArg::InAt(bounds, 4 * bounds_at),
-                KernelArg::Out(scores.buffer_mut()),
-                KernelArg::U32(u32_of(n_head)?),
-                KernelArg::U32(u32_of(n_head_kv)?),
-                KernelArg::U32(u32_of(d)?),
-                KernelArg::U32(u32_of(heads)?),
-                KernelArg::F32(kq_scale),
-                KernelArg::U64(stride as u64),
-            ];
-            // SAFETY: attention_scores(const float* q, const u16* kc, const u32* range, float* scores, u32 n_head,
-            // u32 n_head_kv, u32 d, u32 heads, float kq_scale, u64 stride), blocks of SCORE_TOKENS threads, grid (n,
-            // n_head_kv * group / heads, ceil(stride / SCORE_TOKENS)), heads dividing the group: it reads n tokens of n_head heads of d floats of q, cached tokens below
-            // the largest hi of kc, kvw halves each (both inside, checked above; 16-byte pieces, aligned since d is a
-            // multiple of 8), and 2 * n u32 of range (the caller promises that `bounds` holds `ranges`), and writes
-            // the hi - lo <= stride scores of each (token, head), stride apart, inside the n * n_head * stride floats
-            // of `scores`; heads * d <= SCORE_QUERIES, the size of its shared copy of the queries (checked above).
-            unsafe {
-                kernels_of(self)?.attention_scores.launch(
-                    [u32_of(n)?, u32_of(n_head_kv * (group / heads))?, u32_of(slices)?],
-                    [SCORE_TOKENS as u32, 1, 1],
-                    &mut score_arguments,
-                )
-            }?;
-        }
+        let scores_shape = (n, n_head, n_head_kv, d);
+        attention_scores_into(
+            self,
+            (q, q_at),
+            kc,
+            (bounds, bounds_at),
+            scores.buffer_mut(),
+            scores_shape,
+            kq_scale,
+            cached,
+            stride,
+        )?;
         let shape = (n, n_head, n_head_kv, d);
         self.attention_weigh(bounds, bounds_at, &mut scores, stride, vc, cached, out, out_at, shape, sinks)?;
         // `scores` goes back to the pool when dropped here. A kernel still running on them
