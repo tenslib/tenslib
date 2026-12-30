@@ -282,27 +282,29 @@ impl Model {
             let most = delta.max(3 * qw + 2 * kvw + heads * context).max(4 * ff).max(own);
             return super::hyper::QSA_GATHER_BYTES + 4 * n * ((ck.streams + 3) * c.n_embd + most);
         }
-        let rest =
-            4 * c.n_embd + 3 * qw + 2 * kvw + ssm + conv + experts + c.n_embd_per_layer + hyper + heads * context;
         // The feed-forward's two halves, its products by rows and the forms of an input the product kernels read.
         let ffn = 6 * ff;
+        // The models with latent attention have leading blocks that are dense and wide, the others experts beside a narrow
+        // feed-forward: a block has one or the other.
+        let (ffn, experts) = if c.mla.is_some() { (ffn.max(experts + 6 * c.n_ff_shexp), 0) } else { (ffn, experts) };
+        let rest =
+            4 * c.n_embd + 3 * qw + 2 * kvw + ssm + conv + experts + c.n_embd_per_layer + hyper + heads * context;
         fixed + 4 * (n * rest + part * ffn)
     }
 
     /// Whether a call of `n` tokens computes attention of heads of `d` values as flash attention (the fast mode
-    /// on a GPU that has its kernel, for at least `Gpu::FLASH_FROM` tokens, and not latent attention, whose
-    /// heads are computed otherwise), so that it writes out no scores.
+    /// on a GPU that has its kernel, for at least `Gpu::FLASH_FROM` tokens; latent attention has kernels of its own), so
+    /// that it writes out no scores.
     pub(super) fn flash_attention(&self, d: usize, n: usize) -> bool {
         #[cfg(feature = "cuda")]
         return self.precision == Precision::Fast
-            && self.config.mla.is_none()
             && n >= kernels::gpu::FLASH_FROM
-            && self
-                .gpu_forward
-                .as_ref()
-                .map(|g| g.gpu())
-                .or(self.planned_for.as_ref())
-                .is_some_and(|g| g.flash_takes(d));
+            && self.gpu_forward.as_ref().map(|g| g.gpu()).or(self.planned_for.as_ref()).is_some_and(|g| {
+                match self.config.mla.map(|ml| ml.flash_shape()) {
+                    Some((row, dv)) => latent_flash_wanted() && g.latent_flash_takes(row, dv),
+                    None => g.flash_takes(d),
+                }
+            });
         #[cfg(not(feature = "cuda"))]
         {
             let _ = (d, n);
@@ -762,6 +764,38 @@ impl Model {
         }
         all
     }
+}
+
+impl Model {
+    /// Whether the fast mode's latent attention of a few tokens (writing, checking guesses) runs on the tensor cores too:
+    /// from [`LATENT_FEW_FROM`] tokens in the cache with them (`context`).
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    pub(super) fn latent_flash_for_few(&self, n: usize, context: usize, row: usize, lora: usize) -> bool {
+        #[cfg(feature = "cuda")]
+        return latent_flash_wanted()
+            && n < kernels::gpu::FLASH_FROM
+            && context >= LATENT_FEW_FROM
+            && (row, lora) == (576, 512)
+            && self.gpu_forward.as_ref().is_some_and(|g| g.gpu().latent_flash_takes(row, lora));
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (n, context, row, lora);
+            false
+        }
+    }
+}
+
+/// The cached tokens from which a few tokens' latent attention is faster on the tensor cores (Ling-3.0-tiny, RTX 5060 Ti, one token at a
+/// time: 0.7% slower with 170, 0.4% with 330, level with 530, 2% faster with 930 and 5% with 1,730).
+#[cfg(feature = "cuda")]
+const LATENT_FEW_FROM: usize = 450;
+
+/// Whether a prompt's latent attention may be flash attention: always, unless the environment sets TENSLIB_LATENT_FLASH to 0
+/// (to compare).
+#[cfg(feature = "cuda")]
+fn latent_flash_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TENSLIB_LATENT_FLASH").is_none_or(|v| v != "0"))
 }
 
 /// Brings the pages of `bytes` into memory, where they lie in a mapped file: one byte read of each.

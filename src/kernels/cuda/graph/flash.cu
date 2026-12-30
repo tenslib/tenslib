@@ -503,18 +503,18 @@ static __device__ __forceinline__ void flash(const float* q, const u16* kc, cons
 // Copies, as groups in commit order: before the loop K0 + V0, K1, V1; in round i, K(i + 2) after the first barrier
 // (K(i) is no longer read: its scores were computed in round i - 1) and V(i + 2) after the second (V(i) is done).
 // At the first barrier of round i the newest group is V(i + 1), so waiting for all but one gives K(i + 1) and V(i).
-template <int D, int KT, int W>
+template <int D, int DV, int KT, int W>
 static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc, const u16* vc, const u32* range,
                                                   float* out, u32 n, u32 n_head, u32 n_head_kv, float scale2,
                                                   const float* sinks, u32 has_sinks) {
-    constexpr int S = D + 8;  // a shared row, in halves
+    constexpr int S = D + 8, SV = DV + 8;  // a shared row of keys (and Q), and of values, in halves
     constexpr int NROWS = 16 * W, NTH = 32 * W;  // W warps of 16 rows each
     // The scores' f16 runs of QRUN steps of 16 values, and the tiles of P V summed in f16 before they are added to o
     // (header: measured, and why they are safe).
     constexpr int QRUN = 2, FOLD = 4;
     extern __shared__ __align__(16) u16 smem[];
     u16* ks0 = smem;           // 2 stages of [KT][S] keys,
-    u16* vs0 = smem + 2 * KT * S;  // and of values
+    u16* vs0 = smem + 2 * KT * S;  // and of [KT][SV] values
     __shared__ u32 bounds[2];
     const u32 group = n_head / n_head_kv, kv = blockIdx.y, kvw = n_head_kv * D;
     const u32 first = blockIdx.x * NROWS, units = n * group;
@@ -578,34 +578,54 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
     __syncthreads();
     const u32 k_lo = bounds[0], k_hi = bounds[1];
 
-    float o[D / 8][4];
+    float o[DV / 8][4];
 #pragma unroll
-    for (int j = 0; j < D / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+    for (int j = 0; j < DV / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
     float m0 = NEG_INF, m1 = NEG_INF, l0 = 0.0f, l1 = 0.0f;
     // The f16 sums of the last FOLD tiles' P V, not yet added to o.
-    u32 h[D / 8][2];
+    u32 h[DV / 8][2];
 #pragma unroll
-    for (int j = 0; j < D / 8; j++) h[j][0] = h[j][1] = 0u;
+    for (int j = 0; j < DV / 8; j++) h[j][0] = h[j][1] = 0u;
     int pending = 0;
 
     // Tile k0's keys (or values) into stage b, 16 bytes at a time; rows past the block's keys are zeros. A tile past
     // k_hi copies nothing; its group is committed all the same, so the counting above holds.
     // A thread copies the same columns of rows cr, cr + RSTEP, ... of every tile: its addresses once.
-    static_assert(NTH % (D / 8) == 0, "a thread's columns are the same in every round of copies");
-    constexpr u32 RSTEP = NTH / (D / 8), COPIES = KT * D / 8 / NTH;
-    const u32 cr = tid / (D / 8), x0 = 8 * (tid % (D / 8));
-    const u16* kg = kc + (u64)cr * kvw + (u64)kv * D + x0;
-    const u16* vg = vc + (u64)cr * kvw + (u64)kv * D + x0;
-    const u32 ksh = shared_address(ks0) + 2 * (cr * S + x0), vsh = shared_address(vs0) + 2 * (cr * S + x0);
-    auto load = [&](const u16* g, u32 sh, u32 k0, u32 b) {
+    static_assert(NTH % (D / 8) == 0 && NTH % (DV / 8) == 0, "a thread's columns are the same in every round of copies");
+    constexpr u32 RK = NTH / (D / 8), RV = NTH / (DV / 8);  // the rows a round of copies takes
+    const u32 crk = tid / (D / 8), xk = 8 * (tid % (D / 8)), crv = tid / (DV / 8), xv = 8 * (tid % (DV / 8));
+    const u16* kg = kc + (u64)crk * kvw + (u64)kv * D + xk;
+    const u16* vg = vc + (u64)crv * kvw + (u64)kv * D + xv;
+    const u32 ksh = shared_address(ks0) + 2 * (crk * S + xk), vsh = shared_address(vs0) + 2 * (crv * SV + xv);
+    // One row of a tile: row `row` from `src`, or zeros past the block's keys; nothing past the tile, whose rows need not
+    // be whole rounds of copies.
+    auto load_keys = [&](u32 k0, u32 b) {
         if (k0 < k_hi) {
             const u32 kn = min((u32)KT, k_hi - k0);
-            const u16* src = g + (u64)k0 * kvw;
+            const u16* src = kg + (u64)k0 * kvw;
 #pragma unroll
-            for (u32 c = 0; c < COPIES; c++) {
-                const bool in = cr + c * RSTEP < kn;
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sh + 2 * (b * KT + c * RSTEP) * S),
-                             "l"(in ? src + (u64)(c * RSTEP) * kvw : g), "r"(in ? 16 : 0)
+            for (u32 c = 0; c < (KT + RK - 1) / RK; c++) {
+                const u32 row = crk + c * RK;
+                if (KT % RK != 0 && row >= KT) break;
+                const bool in = row < kn;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(ksh + 2 * (b * KT + c * RK) * S),
+                             "l"(in ? src + (u64)(c * RK) * kvw : kg), "r"(in ? 16 : 0)
+                             : "memory");
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    auto load_values = [&](u32 k0, u32 b) {
+        if (k0 < k_hi) {
+            const u32 kn = min((u32)KT, k_hi - k0);
+            const u16* src = vg + (u64)k0 * kvw;
+#pragma unroll
+            for (u32 c = 0; c < (KT + RV - 1) / RV; c++) {
+                const u32 row = crv + c * RV;
+                if (KT % RV != 0 && row >= KT) break;
+                const bool in = row < kn;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(vsh + 2 * (b * KT + c * RV) * SV),
+                             "l"(in ? src + (u64)(c * RV) * kvw : vg), "r"(in ? 16 : 0)
                              : "memory");
             }
         }
@@ -613,7 +633,7 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
     };
     // The lanes' ldmatrix addresses of key and value tiles, stage 0, before the fixed offsets.
     const u32 kld = shared_address(ks0) + 2 * (((lane % 8) + 8 * (lane / 16)) * S + 8 * ((lane / 8) % 2));
-    const u32 vld = shared_address(vs0) + 2 * (((lane % 8) + 8 * ((lane / 8) % 2)) * S + 8 * (lane / 16));
+    const u32 vld = shared_address(vs0) + 2 * (((lane % 8) + 8 * ((lane / 8) % 2)) * SV + 8 * (lane / 16));
     // S = Q K^T of stage b's keys for the warp's 16 rows.
     auto scores = [&](float (*sc)[4], u32 b) {
         const u32 ka = kld + 2 * b * KT * S;
@@ -670,10 +690,10 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
     const auto sees = [&](u32 k0) { return k0 < whi && k0 + KT > wlo; };
 
     if (k_lo < k_hi) {
-        load(kg, ksh, k_lo, 0);
-        load(vg, vsh, k_lo, 0);  // K0 and V0 as two groups (the counting needs no more than "all but one")
-        load(kg, ksh, k_lo + KT, 1);
-        load(vg, vsh, k_lo + KT, 1);
+        load_keys(k_lo, 0);
+        load_values(k_lo, 0);  // K0 and V0 as two groups (the counting needs no more than "all but one")
+        load_keys(k_lo + KT, 1);
+        load_values(k_lo + KT, 1);
         asm volatile("cp.async.wait_group 2;" ::: "memory");  // K0 and V0
         __syncthreads();
     }
@@ -686,7 +706,7 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
         // K of the next tile and V of this one have arrived; and everyone is past the round before.
         asm volatile("cp.async.wait_group 1;" ::: "memory");
         __syncthreads();
-        load(kg, ksh, next + KT, stage);  // K two tiles ahead, into the stage whose keys are done
+        load_keys(next + KT, stage);  // K two tiles ahead, into the stage whose keys are done
         const bool here = sees(k0);
         if (next < k_hi && sees(next)) scores(sn, stage ^ 1u);
         if (here) {
@@ -729,7 +749,7 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
                 l0 *= keep0;
                 l1 *= keep1;
 #pragma unroll
-                for (int j = 0; j < D / 8; j++) {
+                for (int j = 0; j < DV / 8; j++) {
                     o[j][0] *= keep0;
                     o[j][1] *= keep0;
                     o[j][2] *= keep1;
@@ -738,7 +758,7 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
                 if (pending) {
                     const u32 k0h = halves(keep0, keep0), k1h = halves(keep1, keep1);
 #pragma unroll
-                    for (int j = 0; j < D / 8; j++) {
+                    for (int j = 0; j < DV / 8; j++) {
                         h[j][0] = mul_halves(h[j][0], k0h);
                         h[j][1] = mul_halves(h[j][1], k1h);
                     }
@@ -776,20 +796,20 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
                 weights(true);
             }
             // O += P V, the sums of FOLD tiles in f16, then added to the f32 outputs.
-            const u32 va = vld + 2 * stage * KT * S;
+            const u32 va = vld + 2 * stage * KT * SV;
 #pragma unroll
             for (int kk = 0; kk < KT; kk += 16) {
 #pragma unroll
-                for (int j = 0; j < D / 8; j += 2) {
+                for (int j = 0; j < DV / 8; j += 2) {
                     u32 bf[4];
-                    ldsm4_trans_at(bf, va + 2 * (kk * S + j * 8));
+                    ldsm4_trans_at(bf, va + 2 * (kk * SV + j * 8));
                     mma_h(h[j], a[kk / 16], bf[0], bf[1]);
                     mma_h(h[j + 1], a[kk / 16], bf[2], bf[3]);
                 }
             }
             if (++pending == FOLD) {
 #pragma unroll
-                for (int j = 0; j < D / 8; j++) {
+                for (int j = 0; j < DV / 8; j++) {
                     add_halves(o[j], h[j]);
                     h[j][0] = h[j][1] = 0u;
                 }
@@ -798,7 +818,7 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
         }
         // Everyone is done with this tile's values before the stage takes the tile after next.
         __syncthreads();
-        load(vg, vsh, next + KT, stage);
+        load_values(next + KT, stage);
     };
     for (u32 k0 = k_lo; k0 < k_hi; k0 += 2 * KT) {
         round(sa, sb, k0, 0);
@@ -807,7 +827,7 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     if (pending) {
 #pragma unroll
-        for (int j = 0; j < D / 8; j++) add_halves(o[j], h[j]);
+        for (int j = 0; j < DV / 8; j++) add_halves(o[j], h[j]);
     }
 
     l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
@@ -827,17 +847,17 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
     }
     const float r0 = l0 > 0.0f ? k0s / l0 : 0.0f, r1 = l1 > 0.0f ? k1s / l1 : 0.0f;
     if (row0 < units) {
-        float* dst = out + ((u64)(row0 / group) * n_head + kv * group + row0 % group) * D;
+        float* dst = out + ((u64)(row0 / group) * n_head + kv * group + row0 % group) * DV;
 #pragma unroll
-        for (int j = 0; j < D / 8; j++) {
+        for (int j = 0; j < DV / 8; j++) {
             dst[8 * j + 2 * t] = o[j][0] * r0;
             dst[8 * j + 2 * t + 1] = o[j][1] * r0;
         }
     }
     if (row1 < units) {
-        float* dst = out + ((u64)(row1 / group) * n_head + kv * group + row1 % group) * D;
+        float* dst = out + ((u64)(row1 / group) * n_head + kv * group + row1 % group) * DV;
 #pragma unroll
-        for (int j = 0; j < D / 8; j++) {
+        for (int j = 0; j < DV / 8; j++) {
             dst[8 * j + 2 * t] = o[j][2] * r1;
             dst[8 * j + 2 * t + 1] = o[j][3] * r1;
         }
@@ -848,7 +868,7 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
     extern "C" __global__ void __launch_bounds__(32 * W, BLOCKS)                                                \
         attention_flash_d##D(const float* q, const u16* kc, const u16* vc, const u32* range, float* out, u32 n, \
                              u32 n_head, u32 n_head_kv, float scale2, const float* sinks, u32 has_sinks) {      \
-        flash_regs<D, KT, W>(q, kc, vc, range, out, n, n_head, n_head_kv, scale2, sinks, has_sinks);           \
+        flash_regs<D, D, KT, W>(q, kc, vc, range, out, n, n_head, n_head_kv, scale2, sinks, has_sinks);           \
     }
 
 
@@ -872,22 +892,22 @@ static __device__ __forceinline__ void flash_regs(const float* q, const u16* kc,
 // 14,453). The KL divergence from the exact mode moved within what two such kernels give (they differ only in how
 // sixteen runs are grouped in their sum): median 0.0027 -> 0.0024 and 0.0063 -> 0.0065 on two stretches of 16,384
 // tokens of WikiText-2, the 90th percentile 0.117 -> 0.122 and 0.108 -> 0.114.
-template <int KT>
+template <int D, int DV, bool LATENT, int KT, int PAIRS = 4, bool PART = false>
 static __device__ __forceinline__ void flash_pair(const float* q, const u16* kc, const u16* vc, const u32* range,
                                                   float* out, u32 n, u32 n_head, u32 n_head_kv, float scale2,
-                                                  const float* sinks, u32 has_sinks) {
-    constexpr int D = 512, H = 256, S = D + 8, NROWS = 64, NTH = 256, ST = 2;
+                                                  const float* sinks, u32 has_sinks, u32 parts = 1, u32 span = 0) {
+    constexpr int H = D / 2, HV = DV / 2, S = D + 8, NROWS = 16 * PAIRS, NTH = 64 * PAIRS, ST = 2;
+    constexpr int VAT = LATENT ? D - DV : 0;  // where the values begin in their shared rows
     constexpr int XS = 32 * (KT / 8) * 4;  // a warp's half of its scores, in floats
-    static_assert(NROWS * S <= ST * KT * S * 2, "Q is staged in the memory of the K and V stages");
     extern __shared__ __align__(16) u16 smem[];
     u16* ks0 = smem;                // ST stages of [KT][S] keys,
-    u16* vs0 = smem + ST * KT * S;  // and of values
-    float* xs = (float*)(smem + 2 * ST * KT * S);  // [2][8 warps][XS] the halves of the scores
+    u16* vs0 = LATENT ? ks0 : smem + ST * KT * S;  // and of values: the same rows, where a key holds its value
+    float* xs = (float*)(smem + (LATENT ? 1 : 2) * ST * KT * S);  // [2][2 PAIRS warps][XS] the halves of the scores
     __shared__ u32 bounds[2];
     const u32 group = n_head / n_head_kv, kv = blockIdx.y, kvw = n_head_kv * D;
     const u32 first = blockIdx.x * NROWS, units = n * group;
     const u32 tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
-    const u32 rg = warp % 4, h = warp / 4, partner = warp ^ 4u;
+    const u32 rg = warp % PAIRS, h = warp / PAIRS, partner = warp < PAIRS ? warp + PAIRS : warp - PAIRS;
 
     // The block's queries, rounded to f16, through shared memory into each warp's fragments of its half.
     u16* qs = smem;
@@ -942,39 +962,48 @@ static __device__ __forceinline__ void flash_pair(const float* q, const u16* kc,
     }
     // Also: every warp has its Q fragments before the stages' copies overwrite qs.
     __syncthreads();
-    const u32 k_lo = bounds[0], k_hi = bounds[1];
+    // With PART a block takes `span` of the keys, the blockIdx.z-th run of them.
+    const u32 k_lo = PART && bounds[0] < bounds[1] ? bounds[0] + blockIdx.z * span : bounds[0];
+    const u32 k_hi = PART ? min(bounds[1], k_lo + span) : bounds[1];
 
-    float o[H / 8][4];
+    float o[HV / 8][4];
 #pragma unroll
-    for (int j = 0; j < H / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+    for (int j = 0; j < HV / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
     float m0 = NEG_INF, m1 = NEG_INF, l0 = 0.0f, l1 = 0.0f;
 
-    // Copies: a thread takes the same columns of rows cr, cr + RSTEP, ... of every tile, keys and values alike.
-    constexpr u32 RSTEP = NTH / (D / 8), COPIES = KT * D / 8 / NTH;
-    static_assert(NTH % (D / 8) == 0 && COPIES * NTH == KT * D / 8, "whole rounds of copies");
-    const u32 cr = tid / (D / 8), x0 = 8 * (tid % (D / 8));
-    const u16* kg = kc + (u64)cr * kvw + (u64)kv * D + x0;
-    const u16* vg = vc + (u64)cr * kvw + (u64)kv * D + x0;
-    const u32 ksh = shared_address(ks0) + 2 * (cr * S + x0), vsh = shared_address(vs0) + 2 * (cr * S + x0);
+    // Copies: a thread takes the same columns of rows cr, cr + RSTEP, ... of every tile, keys and values alike, where a
+    // row is a divisor of the block's threads; else (576) the pieces of a tile one after another.
+    auto piece = [&](const u16* from, u16* to, u32 k0, u32 b, u32 kn, u32 row, u32 x) {
+        const bool in = row < kn;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(shared_address(to) + 2 * ((b * KT + row) * S + x)),
+                     "l"(in ? from + (u64)(k0 + row) * kvw + (u64)kv * D + x : from), "r"(in ? 16 : 0)
+                     : "memory");
+    };
     auto load = [&](u32 k0, u32 b) {
         const u32 kn = min((u32)KT, k_hi - k0);
-        const u16* ksrc = kg + (u64)k0 * kvw;
-        const u16* vsrc = vg + (u64)k0 * kvw;
+        if constexpr (NTH % (D / 8) == 0) {
+            constexpr u32 RSTEP = NTH / (D / 8), COPIES = KT * D / 8 / NTH;
+            static_assert(COPIES * NTH == KT * D / 8, "whole rounds of copies");
+            const u32 cr = tid / (D / 8), x0 = 8 * (tid % (D / 8));
 #pragma unroll
-        for (u32 c = 0; c < COPIES; c++) {
-            const bool in = cr + c * RSTEP < kn;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(ksh + 2 * (b * KT + c * RSTEP) * S),
-                         "l"(in ? ksrc + (u64)(c * RSTEP) * kvw : kc), "r"(in ? 16 : 0)
-                         : "memory");
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(vsh + 2 * (b * KT + c * RSTEP) * S),
-                         "l"(in ? vsrc + (u64)(c * RSTEP) * kvw : vc), "r"(in ? 16 : 0)
-                         : "memory");
+            for (u32 c = 0; c < COPIES; c++) {
+                piece(kc, ks0, k0, b, kn, cr + c * RSTEP, x0);
+                if (!LATENT) piece(vc, vs0, k0, b, kn, cr + c * RSTEP, x0);
+            }
+        } else {
+#pragma unroll
+            for (u32 c = 0; c < (KT * D / 8 + NTH - 1) / NTH; c++) {
+                const u32 i = tid + c * NTH;
+                if (i >= KT * D / 8) break;
+                piece(kc, ks0, k0, b, kn, i / (D / 8), 8 * (i % (D / 8)));
+                if (!LATENT) piece(vc, vs0, k0, b, kn, i / (D / 8), 8 * (i % (D / 8)));
+            }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
     // The lanes' ldmatrix addresses, stage 0: keys from value h * H on, values from h * H on.
     const u32 kla = shared_address(ks0) + 2 * (((lane % 8) + 8 * (lane / 16)) * S + h * H + 8 * ((lane / 8) % 2));
-    const u32 vla = shared_address(vs0) + 2 * (((lane % 8) + 8 * ((lane / 8) % 2)) * S + h * H + 8 * (lane / 16));
+    const u32 vla = shared_address(vs0) + 2 * (((lane % 8) + 8 * ((lane / 8) % 2)) * S + VAT + h * HV + 8 * (lane / 16));
     auto pair_barrier = [&]() { asm volatile("bar.sync %0, 64;" ::"r"(1 + rg) : "memory"); };
 
     if (k_lo < k_hi) load(k_lo, 0);
@@ -1035,8 +1064,8 @@ static __device__ __forceinline__ void flash_pair(const float* q, const u16* kc,
         };
         // The pair's halves exchanged, then added as half 0 + half 1 in both warps.
         auto exchange = [&]() {
-            float* mine = xs + (parity * 8 + warp) * XS + lane;
-            const float* theirs = xs + (parity * 8 + partner) * XS + lane;
+            float* mine = xs + (parity * 2 * PAIRS + warp) * XS + lane;
+            const float* theirs = xs + (parity * 2 * PAIRS + partner) * XS + lane;
 #pragma unroll
             for (int j = 0; j < KT / 8; j++)
 #pragma unroll
@@ -1115,7 +1144,7 @@ static __device__ __forceinline__ void flash_pair(const float* q, const u16* kc,
         l1 = l1 * keep1 + sum1;
         if (__any_sync(0xffffffffu, keep0 != 1.0f || keep1 != 1.0f)) {
 #pragma unroll
-            for (int j = 0; j < H / 8; j++) {
+            for (int j = 0; j < HV / 8; j++) {
                 o[j][0] *= keep0;
                 o[j][1] *= keep0;
                 o[j][2] *= keep1;
@@ -1128,7 +1157,7 @@ static __device__ __forceinline__ void flash_pair(const float* q, const u16* kc,
             u32 a[4] = {halves(s[c][0], s[c][1]), halves(s[c][2], s[c][3]), halves(s[c + 1][0], s[c + 1][1]),
                         halves(s[c + 1][2], s[c + 1][3])};
 #pragma unroll
-            for (int j = 0; j < H / 8; j += 2) {
+            for (int j = 0; j < HV / 8; j += 2) {
                 u32 b[4];
                 ldsm4_trans_at(b, va + 2 * (kk * S + j * 8));
                 mma(o[j], a, b[0], b[1]);
@@ -1142,6 +1171,28 @@ static __device__ __forceinline__ void flash_pair(const float* q, const u16* kc,
     l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    if constexpr (PART) {
+        // The span's maximum (as a natural logarithm), the sum of its weights and the weighted values, a row of DV + 2 a unit and
+        // span, which attention_decode_combine (forward.cu) merges.
+        const float ln2 = 0.69314718055994531f;
+        auto write = [&](u32 row, float m, float l, int e0) {
+            if (row >= units) return;
+            float* dst = out + ((u64)row * parts + blockIdx.z) * (DV + 2);
+            if (h == 0 && t == 0) {
+                dst[0] = m == NEG_INF ? m : m * ln2;
+                dst[1] = l;
+            }
+            dst += 2 + h * HV;
+#pragma unroll
+            for (int j = 0; j < HV / 8; j++) {
+                dst[8 * j + 2 * t] = o[j][e0];
+                dst[8 * j + 2 * t + 1] = o[j][e0 + 1];
+            }
+        };
+        write(row0, m0, l0, 0);
+        write(row1, m1, l1, 2);
+        return;
+    }
     float k0s = 1.0f, k1s = 1.0f;
     if (has_sinks) {
         const float log2e = 1.4426950408889634f;
@@ -1155,17 +1206,17 @@ static __device__ __forceinline__ void flash_pair(const float* q, const u16* kc,
     }
     const float r0 = l0 > 0.0f ? k0s / l0 : 0.0f, r1 = l1 > 0.0f ? k1s / l1 : 0.0f;
     if (row0 < units) {
-        float* dst = out + ((u64)(row0 / group) * n_head + kv * group + row0 % group) * D + h * H;
+        float* dst = out + ((u64)(row0 / group) * n_head + kv * group + row0 % group) * DV + h * HV;
 #pragma unroll
-        for (int j = 0; j < H / 8; j++) {
+        for (int j = 0; j < HV / 8; j++) {
             dst[8 * j + 2 * t] = o[j][0] * r0;
             dst[8 * j + 2 * t + 1] = o[j][1] * r0;
         }
     }
     if (row1 < units) {
-        float* dst = out + ((u64)(row1 / group) * n_head + kv * group + row1 % group) * D + h * H;
+        float* dst = out + ((u64)(row1 / group) * n_head + kv * group + row1 % group) * DV + h * HV;
 #pragma unroll
-        for (int j = 0; j < H / 8; j++) {
+        for (int j = 0; j < HV / 8; j++) {
             dst[8 * j + 2 * t] = o[j][2] * r1;
             dst[8 * j + 2 * t + 1] = o[j][3] * r1;
         }
@@ -1175,7 +1226,30 @@ static __device__ __forceinline__ void flash_pair(const float* q, const u16* kc,
 extern "C" __global__ void __launch_bounds__(256, 1)
     attention_flash_d512(const float* q, const u16* kc, const u16* vc, const u32* range, float* out, u32 n, u32 n_head,
                          u32 n_head_kv, float scale2, const float* sinks, u32 has_sinks) {
-    flash_pair<16>(q, kc, vc, range, out, n, n_head, n_head_kv, scale2, sinks, has_sinks);
+    flash_pair<512, 512, false, 16>(q, kc, vc, range, out, n, n_head, n_head_kv, scale2, sinks, has_sinks);
+}
+
+// Latent attention (deepseek2). Heads of 192 whose values are 128 (DeepSeek-V2 and V3 from `attn_kv_b`; the cache pads the values'
+// rows with zeros to 192, which are not read), out rows of 128; and the rows of 576 that every head shares (GLM-4.7-Flash, from
+// `attn_k_b` and `attn_v_b`): 64 rotated values and the latent, whose 512 are the value too, read once from the keys' cache (`vc` is
+// not read); out rows of 512.
+extern "C" __global__ void __launch_bounds__(96, 2)
+    attention_flash_d192_v128(const float* q, const u16* kc, const u16* vc, const u32* range, float* out, u32 n, u32 n_head,
+                              u32 n_head_kv, float scale2, const float* sinks, u32 has_sinks) {
+    flash_regs<192, 128, 32, 3>(q, kc, vc, range, out, n, n_head, n_head_kv, scale2, sinks, has_sinks);
+}
+extern "C" __global__ void __launch_bounds__(256, 1)
+    attention_flash_d576_v512(const float* q, const u16* kc, const u16* vc, const u32* range, float* out, u32 n, u32 n_head,
+                              u32 n_head_kv, float scale2, const float* sinks, u32 has_sinks) {
+    flash_pair<576, 512, true, 16>(q, kc, vc, range, out, n, n_head, n_head_kv, scale2, sinks, has_sinks);
+}
+
+// The same for a few tokens (writing, or checking guesses): 32 rows of Q in blocks of 4 warps, blockIdx.z a span of the keys, so that one
+// token's 20 heads fill the card; rows of 512 + 2 for each span, for attention_decode_combine.
+extern "C" __global__ void __launch_bounds__(128, 2)
+    attention_flash_part_d576_v512(const float* q, const u16* kc, const u16* vc, const u32* range, float* part, u32 n, u32 n_head,
+                                   u32 n_head_kv, float scale2, u32 parts, u32 span) {
+    flash_pair<576, 512, true, 16, 2, true>(q, kc, vc, range, part, n, n_head, n_head_kv, scale2, 0, 0, parts, span);
 }
 
 #define FLASH(D, DV, KT, ST)                                                                                    \

@@ -75,6 +75,22 @@ impl Model {
         let kvw = heads * dk;
         let (kd, vd) = (&mut kv.k[il], &mut kv.v[il]);
         gpu.kv_store2(k.buffer(), v.buffer(), kd, vd, start * kvw, n * kvw)?;
+        if self.flash_attention(dk, n) {
+            // The fast mode's prompts: one pass on the tensor cores, whose output rows are the values alone.
+            let (kc, vc, out) = (&kv.k[il], &kv.v[il], out.buffer_mut());
+            return gpu.latent_flash(
+                q.buffer(),
+                kc,
+                vc,
+                ranges,
+                cs,
+                bounds_at,
+                out,
+                (heads, heads),
+                (dk, dv),
+                kq_scale,
+            );
+        }
         let mut a = gpu.scratch(rows * dk)?;
         let fast = self.precision == crate::model::Precision::Fast;
         gpu.attention(
@@ -228,6 +244,25 @@ impl Model {
         gpu.rope_qk(q.buffer_mut(), k.buffer_mut(), cs, cs_at, n, heads, 1, row, dr, false)?;
         let (kd, vd) = (&mut kv.k[il], &mut kv.v[il]);
         gpu.kv_store2(k.buffer(), v.buffer(), kd, vd, start * row, n * row)?;
+        let few = fast && self.latent_flash_for_few(n, start + n, row, lora);
+        if few || self.flash_attention(row, n) {
+            // The fast mode: one pass on the tensor cores, its output rows the latent alone, then as below.
+            let mut og = gpu.scratch(n * heads * lora)?;
+            let (kc, vc, shape) = (&kv.k[il], &kv.v[il], (row, lora));
+            gpu.latent_flash(q.buffer(), kc, vc, ranges, cs, bounds_at, og.buffer_mut(), (heads, 1), shape, kq_scale)?;
+            if one {
+                let vb = vb.gpu.as_deref().expect("checked");
+                return heads_product(vb, dv, og.buffer(), lora, out.buffer_mut());
+            }
+            let mut o_h = gpu.scratch(n * lora)?;
+            for hd in 0..heads {
+                gpu.copy_cols(og.buffer(), heads * lora, hd * lora, 1, o_h.buffer_mut(), lora, 0, lora, n, false)?;
+                let mut input = FastInput::new(self, o_h.buffer(), 0, lora, n);
+                let dst = out.buffer_mut();
+                product_into(gpu, &mut input, &vb, hd * dv, dv, dst, hd * dv, heads * dv, None, false, 1.0)?;
+            }
+            return Ok(());
+        }
         // The attention of every head, then each head's latent through attn_v_b.
         let at_once = heads;
         let (mut og, mut o_h) = (gpu.scratch(n * at_once * row)?, gpu.scratch(n * lora)?);

@@ -73,15 +73,16 @@ After a prompt, the two devices' scores differ by about as much as fast and exac
 
 ### Attention on the card
 
-For a prompt of 16 tokens or more, on an RTX 30 series card or later, with heads of 64, 80, 96, 128, 256 or 512 values:
+For a prompt of 16 tokens or more, on an RTX 30 series card or later, with heads of 64, 80, 96, 128, 192 (DeepSeek-V2), 256
+or 512 values, or GLM-4.7-Flash's shared rows of 576:
 
 - the query and the softmax weights are rounded to f16, and the values are added up in f32
-- with heads of 128, 256 or 512, the scores are added in f16 in runs of 32 values, and the runs in f32. If a score reaches 8,192,
+- with heads of 128 or more, the scores are added in f16 in runs of 32 values, and the runs in f32. If a score reaches 8,192,
   that tile is worked out again in f32
-- with heads of 128, the weighted values are added in f16 over 128 keys at a time, and then in f32
+- with heads of 128 or 192, the weighted values are added in f16 over 128 keys at a time, and then in f32
 
-With fewer tokens (heads of 32, 64 or 128 values) it's all f32. On the processor, and for other head sizes, it's the exact
-attention.
+With fewer tokens (heads of 32, 64 or 128 values) it's all f32, but GLM-4.7-Flash's rows are done as above for any number of
+tokens once the conversation has 450. On the processor, and for other head sizes, it's the exact attention.
 
 ### Pictures on the card
 

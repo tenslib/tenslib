@@ -71,6 +71,33 @@ pub(crate) trait GraphGpu {
     /// from [`FLASH_FROM`] tokens on), which writes out no scores.
     fn flash_takes(&self, d: usize) -> bool;
 
+    /// Whether [`Gpu::latent_flash`] is here for rows of `d` values and values of `dv`.
+    fn latent_flash_takes(&self, d: usize, dv: usize) -> bool;
+
+    /// FAST MODE ONLY: [`Gpu::attention`] in one pass on the tensor cores (`flash.cu`) for latent attention, whose values
+    /// are shorter than its keys: `out` gets rows of `dv` values, `n * n_head` of them. The cache's rows are `d` values a key head,
+    /// F16: for (192, 128) `vc` holds the values and zeros after them; for (576, 512) the value is the last 512 of
+    /// `kc`'s row, and `vc` is not read; that one takes any number of tokens (fewer than
+    /// [`FLASH_FROM`] must each see one or more), the others [`FLASH_FROM`] or more. Rounded as the fast mode's attention is (`flash.cu`'s header).
+    ///
+    /// # Errors
+    ///
+    /// As for [`Gpu::attention`], and [`Error::Unsupported`] where [`Gpu::latent_flash_takes`] says no.
+    #[allow(clippy::too_many_arguments)]
+    fn latent_flash(
+        &self,
+        q: &GpuBuffer,
+        kc: &GpuBuffer,
+        vc: &GpuBuffer,
+        ranges: &[(usize, usize)],
+        bounds: &GpuBuffer,
+        bounds_at: usize,
+        out: &mut GpuBuffer,
+        heads: (usize, usize),
+        shape: (usize, usize),
+        kq_scale: f32,
+    ) -> Result<()>;
+
     /// A KV cache with one layer per entry of `widths`, each of that many values per token (0 for
     /// a layer that stores nothing), and room for `capacities[il]` tokens in layer il (a window layer kept to its
     /// window has fewer). `None` when it does not fit the budget.

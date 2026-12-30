@@ -240,6 +240,15 @@ pub struct MlaConfig {
     pub absorbed: bool,
 }
 
+impl MlaConfig {
+    /// The values of a query's and a key's row in the attention, and of a value's: the head's, or in the absorbed form the
+    /// rotated part with the latent, and the latent.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn flash_shape(&self) -> (usize, usize) {
+        if self.absorbed { (self.d_rope + self.kv_lora_rank, self.kv_lora_rank) } else { (self.d_k, self.d_v) }
+    }
+}
+
 /// How a router's logits become expert scores (`expert_gating_func`: 1 and 2), and gpt-oss's way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

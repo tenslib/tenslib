@@ -58,6 +58,19 @@ struct FlashKernel {
 const FLASH_SHAPES: [(usize, usize, usize, usize); 6] =
     [(64, 64, 64, 1), (80, 80, 64, 1), (96, 96, 64, 1), (128, 128, 32, 2), (256, 256, 16, 2), (512, 512, 16, 2)];
 
+/// `flash.cu`'s kernels for latent attention, `attention_flash_d<d>_v<dv>`: rows of d values of a query and a key and dv of a
+/// value and an output, the warps of a block, its rows, and its dynamic shared memory in bytes.
+const LATENT_SHAPES: [(usize, usize, usize, usize, usize); 2] = [
+    // flash_regs<192, 128, 32, 3>: two stages of 32 keys and values; its 48 rows of Q pass through the same memory.
+    (192, 128, 3, 48, 2 * 2 * 32 * (200 + 136)),
+    // flash_pair<576, 512, true, 16>: 64 rows of Q first; then two stages of 16 keys, and the pairs' exchange of scores.
+    (576, 512, 8, 64, 2 * 64 * 584),
+];
+
+/// The shared memory of `attention_flash_part_d576_v512`: two stages of 16 rows of 576 halves, padded by 8, and two buffers of 4
+/// warps' 256 floats (its 32 rows of Q pass through the same memory).
+const LATENT_PART_SHARED: u32 = 2 * 2 * 16 * 584 + 4 * 2 * 4 * 256;
+
 /// The model's kernels on `gpu` (forward.cu, flash.cu and delta.cu), loaded the first time they are asked for and
 /// kept with it ([`Gpu::extension`]).
 pub(crate) fn kernels_of(gpu: &Gpu) -> Result<std::sync::Arc<GraphKernels>> {
@@ -458,6 +471,10 @@ pub(crate) struct GraphKernels {
     /// The fast mode's prompt attention (`flash.cu`), one kernel per head size, where the GPU takes them
     /// (RTX 30 series and later; none otherwise).
     flash: Vec<FlashKernel>,
+    /// The kernels for latent attention ([`LATENT_SHAPES`]), with the values of an output row; where the GPU takes them.
+    flash_latent: Vec<(usize, FlashKernel)>,
+    /// `attention_flash_part_d576_v512` (flash.cu): latent attention of a few tokens, a span of the keys a block.
+    latent_part: Option<Function>,
     /// The kernel for heads of 128 with every sum in 32 bits, for a vision tower.
     flash_f32: Option<FlashKernel>,
     /// The fast mode's steps of a vision tower (`vision_fast.cu`), where the GPU takes them.
@@ -584,6 +601,26 @@ impl GraphKernels {
                 .collect::<tensmath_cuda::Result<Vec<_>>>()?,
             None => Vec::new(),
         };
+        let flash_latent = match &flash_module {
+            Some(m) => LATENT_SHAPES
+                .iter()
+                .map(|&(d, dv, warps, rows, shared)| {
+                    let function = m.function(&format!("attention_flash_d{d}_v{dv}"))?;
+                    let shared = u32_of(shared)?;
+                    function.allow_shared(shared)?;
+                    // `dv: d`: one block writes all of an output row.
+                    Ok((dv, FlashKernel { d, dv: d, warps, rows, function, shared }))
+                })
+                .collect::<tensmath_cuda::Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        let latent_part = (flash_module.as_ref())
+            .map(|m| {
+                let part = m.function("attention_flash_part_d576_v512")?;
+                part.allow_shared(LATENT_PART_SHARED)?;
+                Ok::<_, tensmath_cuda::Error>(part)
+            })
+            .transpose()?;
         let flash_f32 = (flash_module.as_ref())
             .map(|m| {
                 // flash<128, 128, 32, 2>: 64 rows of Q and two stages of 32 keys and values.
@@ -610,6 +647,8 @@ impl GraphKernels {
             .ok();
         Ok(GraphKernels {
             flash,
+            flash_latent,
+            latent_part,
             flash_f32,
             vision_fast,
             delta_chunked,
@@ -955,6 +994,116 @@ impl GraphGpu for Gpu {
 
     fn flash_takes(&self, d: usize) -> bool {
         kernels_of(self).is_ok_and(|k| k.flash.iter().any(|f| f.d == d))
+    }
+
+    fn latent_flash_takes(&self, d: usize, dv: usize) -> bool {
+        kernels_of(self).is_ok_and(|k| k.flash_latent.iter().any(|(v, f)| (f.d, *v) == (d, dv)))
+    }
+
+    fn latent_flash(
+        &self,
+        q: &GpuBuffer,
+        kc: &GpuBuffer,
+        vc: &GpuBuffer,
+        ranges: &[(usize, usize)],
+        bounds: &GpuBuffer,
+        bounds_at: usize,
+        out: &mut GpuBuffer,
+        (n_head, n_head_kv): (usize, usize),
+        (d, dv): (usize, usize),
+        kq_scale: f32,
+    ) -> Result<()> {
+        let graph = kernels_of(self)?;
+        let Some((_, kernel)) = graph.flash_latent.iter().find(|(v, f)| (f.d, *v) == (d, dv)) else {
+            return Err(Error::Unsupported {
+                path: Default::default(),
+                detail: format!("no kernel for latent attention of rows of {d} and values of {dv}"),
+            });
+        };
+        assert!(n_head_kv > 0 && n_head.is_multiple_of(n_head_kv), "query heads share key heads evenly");
+        let n = ranges.len();
+        if n * n_head == 0 {
+            return Ok(());
+        }
+        let cached = ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
+        need(q, 0, n * n_head * d, 4)?;
+        need(out, 0, n * n_head * dv, 4)?;
+        need(kc, 0, cached * n_head_kv * d, 2)?;
+        need(vc, 0, cached * n_head_kv * d, 2)?;
+        need(bounds, bounds_at, 2 * n, 4)?;
+        let no_sinks = self.scratch(1)?;
+        if n < FLASH_FROM && d == 576 && n_head_kv == 1 {
+            // A few tokens: the keys in spans, then the spans merged (`attention_decode_combine`).
+            let part_kernel = graph.latent_part.as_ref().expect("loaded with flash_latent");
+            let (units, longest) = (n * n_head, ranges.iter().map(|&(lo, hi)| hi - lo).max().unwrap_or(0));
+            let first = ranges.iter().map(|&(lo, _)| lo).min().unwrap_or(0);
+            let reach = (cached - first.min(cached)).max(longest).max(1);
+            let rows = units.div_ceil(32);
+            // DECISION: a block a multiprocessor. GLM-4.7-Flash after 3,857 and 7,217 tokens on an RTX 5060 Ti (36), tokens a second
+            // written: 75.8 and 71.4; two blocks each 70.5; three 66.3; three quarters as many 75.9 and 70.8, half 74.5 and 69.5.
+            let blocks = self.multiprocessors().div_ceil(rows).max(1);
+            let span = reach.div_ceil(blocks).next_multiple_of(16).max(32);
+            let parts = reach.div_ceil(span);
+            let mut partial = self.scratch(units * parts * (dv + 2))?;
+            let mut arguments = [
+                KernelArg::In(q),
+                KernelArg::In(kc),
+                KernelArg::In(vc),
+                KernelArg::InAt(bounds, 4 * bounds_at),
+                KernelArg::Out(partial.buffer_mut()),
+                KernelArg::U32(u32_of(n)?),
+                KernelArg::U32(u32_of(n_head)?),
+                KernelArg::U32(1),
+                KernelArg::F32(kq_scale * std::f32::consts::LOG2_E),
+                KernelArg::U32(u32_of(parts)?),
+                KernelArg::U32(u32_of(span)?),
+            ];
+            // SAFETY: attention_flash_part_d576_v512(const float* q, const u16* kc, const u16* vc, const u32* range, float* part,
+            // u32 n, u32 n_head, u32 n_head_kv, float scale2, u32 parts, u32 span), 128 threads, LATENT_PART_SHARED bytes of
+            // shared memory, grid (ceil(units / 32), 1, parts): it reads what `launch_flash`'s kernels read (checked above; not vc)
+            // and writes units * parts rows of dv + 2 floats, the size of `partial`. A block's spans cover its rows' keys, which
+            // lie within `reach` of the least `lo`.
+            unsafe {
+                part_kernel.launch_with_shared(
+                    [u32_of(rows)?, 1, u32_of(parts)?],
+                    [128, 1, 1],
+                    LATENT_PART_SHARED,
+                    &mut arguments,
+                )
+            }?;
+            let mut arguments = [
+                KernelArg::In(partial.buffer()),
+                KernelArg::Out(out),
+                KernelArg::U32(u32_of(n_head)?),
+                KernelArg::U32(u32_of(dv)?),
+                KernelArg::U32(u32_of(parts)?),
+                KernelArg::In(no_sinks.buffer()),
+                KernelArg::U32(0),
+            ];
+            // SAFETY: attention_decode_combine (as in `Gpu::attention`), a block of 32 threads a unit: it reads the rows just
+            // written and writes units * dv floats of out (inside, checked above).
+            unsafe { graph.attention_decode_combine.launch([u32_of(units)?, 1, 1], [32, 1, 1], &mut arguments) }?;
+            return Ok(());
+        }
+        // SAFETY: `launch_flash`'s, with output rows of dv values: q, kc and vc hold rows of d and `out` n * n_head * dv floats
+        // (checked above), and the caller promises that `bounds` holds `ranges`.
+        unsafe {
+            launch_flash(
+                kernel,
+                q,
+                kc,
+                vc,
+                bounds,
+                out,
+                (0, bounds_at, 0),
+                n,
+                n_head,
+                n_head_kv,
+                kq_scale,
+                no_sinks.buffer(),
+                0,
+            )
+        }
     }
 
     fn new_kv(
@@ -3737,6 +3886,86 @@ pub(crate) mod tests {
             worst <= 2e-3 * largest.max(1.0),
             "fast attention with large scores, heads of {d}: {worst} from the CPU's"
         );
+    }
+
+    /// flash.cu's kernels for latent attention against the CPU's values: heads of 192 with values of 128 (the cache's rows padded
+    /// with zeros, which must not reach the output), and rows of 576 shared by every head whose last 512 are the value.
+    /// Causal prompts of one tile and of many, after earlier cached tokens, a sliding window, a token that sees nothing,
+    /// and scores beyond f16's range.
+    #[test]
+    fn latent_flash_gives_the_values_of_the_cpu() {
+        let Some((gpu, _guard)) = gpu() else { return };
+        let causal = |n: usize, past: usize| -> Vec<(usize, usize)> { (0..n).map(|t| (0, past + t + 1)).collect() };
+        let window: Vec<(usize, usize)> = (0..90).map(|t: usize| ((t + 1).saturating_sub(37), t + 1)).collect();
+        let blind: Vec<(usize, usize)> = (0..40).map(|t| if t == 5 { (9, 9) } else { (t % 7, t + 3) }).collect();
+        let mut ran = 0;
+        for (n_head, n_head_kv, d, dv) in [(16, 16, 192, 128), (2, 2, 192, 128), (20, 1, 576, 512), (4, 1, 576, 512)] {
+            if !gpu.latent_flash_takes(d, dv) {
+                continue;
+            }
+            for (ranges, large) in [
+                (causal(16, 0), false),
+                (causal(130, 0), false),
+                (causal(33, 200), false),
+                (window.clone(), false),
+                (blind.clone(), false),
+                (causal(40, 0), true),
+                // A few tokens after many: the kernel that shares the keys out in spans.
+                (vec![(0, 1500)], false),
+                (vec![(3, 5)], false),
+                (vec![(0, 700), (9, 11), (650, 702)], false),
+                (vec![(0, 40)], true),
+            ] {
+                if ranges.len() < FLASH_FROM && d != 576 {
+                    continue;
+                }
+                ran += 1;
+                let cached = ranges.iter().map(|r| r.1).max().unwrap();
+                let to_half = |v: Vec<f32>| -> Vec<half::f16> { v.into_iter().map(half::f16::from_f32).collect() };
+                let whole = |v: Vec<f32>, top: f32| -> Vec<f32> { v.into_iter().map(|x| (x * top).round()).collect() };
+                let kvw = n_head_kv * d;
+                let (mut kc, mut q) = (floats(80, cached * kvw, 2.0), floats(81, ranges.len() * n_head * d, 1.5));
+                if large {
+                    // As in `flash_scores_beyond_f16`: whole numbers, so that the queries' rounding changes nothing.
+                    (kc, q) = (whole(kc, 1024.0), whole(q, 40.0));
+                }
+                let kc = to_half(kc);
+                // The value rows as the cache has them: dv values, then zeros. With one key head they are the end of the key's.
+                let mut vc = to_half(floats(82, cached * kvw, 2.0));
+                for (row, key) in vc.chunks_mut(d).zip(kc.chunks(d)) {
+                    if n_head_kv == 1 {
+                        row[..dv].copy_from_slice(&key[d - dv..]);
+                    }
+                    row[dv..].fill(half::f16::ZERO);
+                }
+                let kq_scale = 1.0 / (d as f32).sqrt();
+                let all = cpu_attention(&q, &kc, &vc, &ranges, n_head, n_head_kv, d, kq_scale);
+                let want: Vec<f32> = all.chunks(d).flat_map(|row| row[..dv].iter().copied()).collect();
+                let halves = |c: &[half::f16]| -> GpuBuffer {
+                    let bytes: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let mut buffer = gpu.device().allocate(bytes.len()).unwrap();
+                    gpu.device().upload(&bytes, &mut buffer, 0).unwrap();
+                    buffer
+                };
+                let bounds: Vec<f32> =
+                    Gpu::attention_bounds(&ranges).unwrap().into_iter().map(f32::from_bits).collect();
+                let (kc_gpu, vc_gpu, q_gpu, bounds_gpu) =
+                    (halves(&kc), halves(&vc), on_gpu(&gpu, &q), on_gpu(&gpu, &bounds));
+                let mut out = gpu.device().allocate(4 * want.len()).unwrap();
+                let (heads, shape) = ((n_head, n_head_kv), (d, dv));
+                gpu.latent_flash(&q_gpu, &kc_gpu, &vc_gpu, &ranges, &bounds_gpu, 0, &mut out, heads, shape, kq_scale)
+                    .unwrap();
+                let got = back(&gpu, &out, want.len());
+                let largest = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(
+                    got.iter().all(|v| v.is_finite()) && worst <= 2e-3 * largest.max(1.0),
+                    "{n_head} heads of {d}, values of {dv}, {} tokens, large {large}: {worst} from the CPU's (up to {largest})",
+                    ranges.len()
+                );
+            }
+        }
+        assert!(ran == 32 || !gpu.flash_takes(128), "{ran} cases ran");
     }
 
     /// Not a check: times the attention kernel alone for one token against a long cache, the step of

@@ -21,6 +21,26 @@ impl GraphGpu for Gpu {
         false
     }
 
+    fn latent_flash_takes(&self, d: usize, dv: usize) -> bool {
+        false
+    }
+
+    fn latent_flash(
+        &self,
+        q: &GpuBuffer,
+        kc: &GpuBuffer,
+        vc: &GpuBuffer,
+        ranges: &[(usize, usize)],
+        bounds: &GpuBuffer,
+        bounds_at: usize,
+        out: &mut GpuBuffer,
+        heads: (usize, usize),
+        shape: (usize, usize),
+        kq_scale: f32,
+    ) -> Result<()> {
+        Err(not_yet("latent attention on the tensor units"))
+    }
+
     fn new_kv(
         &self,
         widths: &[usize],

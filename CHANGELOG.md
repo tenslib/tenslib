@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.4
+
+- **GLM-4.7-Flash, DeepSeek-V2 and Ling 3.0 read long prompts much faster** in the fast mode on an RTX 30 series card or later: their attention runs on
+  the tensor cores, as other models' does. Tokens a second before and after, Q4_K_M files on an RTX 5060 Ti: GLM-4.7-Flash, a prompt of 3,857
+  tokens, 740 and 1,735 with 11 GiB free, 860 and 2,180 with 15; DeepSeek-V2-Lite, 3,571 tokens, 2,900 and 6,010; Ling-3.0-tiny, 3,872 tokens,
+  6,070 and 9,880. GLM-4.7-Flash also writes faster after a long prompt: 56 and 76 with 15 GiB free. The exact mode's results are the same.
+
 ## 0.6.3
 
 - **Converting a model needs much less memory** (`convert`): each tensor is read, renamed, converted and written before the next, a mixture's
