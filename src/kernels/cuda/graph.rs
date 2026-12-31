@@ -82,8 +82,10 @@ struct QsaKernels {
     shared: u32,
 }
 
-/// The fewest tokens `mamba2_scan_held` takes: it reads and writes the state once, as one token does.
-const SCAN_HELD_FROM: usize = 2;
+/// The fewest tokens `mamba2_scan_held` takes: all of them. DECISION (2026-12-31, Nemotron Cascade 3 on an RTX 5060 Ti, 46 scans a
+/// token): one token takes 8 us with it and 41 with `mamba2_scan`, whose threads wait for each of the 128 state values in turn;
+/// 155 -> 177 tokens/s.
+const SCAN_HELD_FROM: usize = 1;
 
 /// The threads of a block of `qsa_choose` (flash.cu's QSA_THREADS).
 const QSA_THREADS: u32 = 128;

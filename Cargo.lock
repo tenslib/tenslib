@@ -734,9 +734,9 @@ dependencies = [
 
 [[package]]
 name = "tenschat"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f4fb0234b3e38a0a24ba01b16e85a2e9e1cb4b15abc00fb26cb4b832241a0d6"
+checksum = "54b00c2e102440002ea6eb6c821a7e9ef6f22ce2fe1dbd7519b58c01f692b863"
 dependencies = [
  "chrono",
  "minijinja",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "tenslib"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "fancy-regex",
  "half",
@@ -799,9 +799,9 @@ dependencies = [
 
 [[package]]
 name = "tensmath"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "642c8451c68bc730f7696d397c40b16b5c05d1880b96e8d7ffa442c45aec83bb"
+checksum = "007519c40f39a22859003c9dcbf83a3e855d05e349296b899650d04b88f39538"
 dependencies = [
  "half",
  "libc",
@@ -810,9 +810,9 @@ dependencies = [
 
 [[package]]
 name = "tensmath-cuda"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f86f1611addf8e1694a80ba0bc99d53d25571d56007d5f46f4f09020c69e796a"
+checksum = "b78a9bdb55bce9fc7e208f12119b9887630dd8b22d8bffad356b177805826732"
 dependencies = [
  "half",
  "libloading",
@@ -823,9 +823,9 @@ dependencies = [
 
 [[package]]
 name = "tensmath-metal"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "493a3cd64f3b52984a5b77cca65ec19db6f50edd20a9f284722c6c3e7a988ef6"
+checksum = "9ca6b3313c5892519288a07f8a24aae90afaa780c6c3a4147d6406f309f7caaa"
 dependencies = [
  "objc2",
  "objc2-foundation",

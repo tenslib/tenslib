@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.6
+
+- **2-bit (Q2_0) weights are much faster in the fast mode**, on NVIDIA GPUs, Macs and processors: their products are whole-number products now, like
+  the other formats'. Tokens a second before and after on an RTX 5060 Ti, Nemotron Cascade 3 in 10.4 GB with most of its experts in Q2_0 (with the
+  change below): written 103 and 177, a prompt of 3,579 tokens 1,650 and 4,810; with 7 GiB of GPU memory free 67 and 103, 1,140 and 3,350. Ternary-Bonsai-2-9B
+  on an M6 Mac mini: written 9.7 and 17.
+- **Nemotron models write faster on an NVIDIA GPU**: the Mamba-2 step of one token takes 8 us a layer where it took 41. Nemotron 3.5 Lightning UD-Q4_K_M,
+  much of it in system memory: 3 to 5% faster.
+- The fast mode's results with Q2_0 weights change in their last bits, and are as close to the exact mode's as they were. The exact mode's results are the
+  same.
+
 ## 0.6.5
 
 - **Mixtures of experts read long prompts much faster on an NVIDIA GPU that does not hold all of them.** The experts a block lacks are copied

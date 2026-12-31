@@ -318,10 +318,9 @@ impl Model {
     /// Whether a call of `n` tokens hands every expert its inputs packed in 8 bits, laid out from rows packed once: the fast
     /// mode on a GPU with the tensor-core products (which flash attention needs too), for formats that have them.
     fn packs_expert_inputs(&self, n: usize) -> bool {
-        use tensmath::DTypeId::{GgmlQ1_0, GgmlQ2_0};
         let packed = |l: &Linear| {
             let dtype = l.w.dtype();
-            tensmath::packing::vec_dot_packing(dtype).is_some() && !matches!(dtype, GgmlQ1_0 | GgmlQ2_0)
+            tensmath::packing::vec_dot_packing(dtype).is_some() && dtype != tensmath::DTypeId::GgmlQ1_0
         };
         self.config.layers.iter().all(|s| self.flash_attention(s.d, n))
             && self.blocks.iter().all(|b| match (&b.ffn, &b.experts) {
