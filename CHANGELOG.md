@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.5
+
+- **Mixtures of experts read long prompts much faster on an NVIDIA GPU that does not hold all of them.** The experts a block lacks are copied
+  while the GPU works on those it has, and the next block's while it finishes this one. A token's values are also rounded once for all of its
+  experts, where each expert's copy was rounded by itself; that helps a mixture that fits, too. Tokens a second before and after, fast mode, an RTX 5060 Ti,
+  prompts of 3,500 to 3,900 tokens: gemma-4-26B-A4B IQ4_XS with 7 GiB free 1,680 and 2,500, with 12 GiB 2,650 and 3,360; Qwen3.5-35B-A3B Q4_K_M with
+  13 GiB 1,880 and 2,760; Qwen3-30B-A3B Q4_K_M with 15 GiB 2,670 and 3,180; gpt-oss-20b, which fits, 4,950 and 5,140. Over 74 cases of model and
+  memory one is slower: NemoChonk-Nano with 7 GiB, 600 and 570. The fast mode's wording can differ from 0.6.4's for the same prompt, as it can between two amounts of
+  free memory: the prompt is cut into other parts.
+- **Qwen4-35B-A3B reads long prompts nearly three times as fast, and writes faster**: its sparse attention and its n-gram step ran on the
+  processor, and run on the GPU for prompts in the fast mode (RTX 30 series or later). UD-Q3_K_XL with 15 GiB free: a prompt of 3,874 tokens 950 and 2,750,
+  written 80 and 86. Qwen3.5's mixtures write 3 to 4% faster.
+- **Nemotron 3.5 Lightning reads long prompts almost twice as fast**: its Mamba-2 layers keep their state in the GPU's registers from the first token to
+  the last. UD-Q4_K_M with 15 GiB free, 3,580 tokens: 1,000 and 1,900.
+- A prompt read block by block on a GPU with none of its memory left was given up, for that session, when a sliding-window model's cache (Gemma's) moved its rows and
+  asked for memory to do it; the rows move in place.
+- Docs: a Gemma 4 assistant has to be a GGUF file; its original folder can't be read yet.
+- The exact mode's results are the same.
+
 ## 0.6.4
 
 - **GLM-4.7-Flash, DeepSeek-V2 and Ling 3.0 read long prompts much faster** in the fast mode on an RTX 30 series card or later: their attention runs on

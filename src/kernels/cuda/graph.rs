@@ -71,6 +71,26 @@ const LATENT_SHAPES: [(usize, usize, usize, usize, usize); 2] = [
 /// warps' 256 floats (its 32 rows of Q pass through the same memory).
 const LATENT_PART_SHARED: u32 = 2 * 2 * 16 * 584 + 4 * 2 * 4 * 256;
 
+/// flash.cu's kernels for qwen4exp's sparse attention: `qsa_round`, `qsa_pool`, `qsa_choose`, and the attention of heads of 256
+/// that see the blocks chosen (`attention_flash_d256_kept`).
+#[derive(Debug)]
+struct QsaKernels {
+    round: Function,
+    pool: Function,
+    choose: Function,
+    attention: Function,
+    shared: u32,
+}
+
+/// The fewest tokens `mamba2_scan_held` takes: it reads and writes the state once, as one token does.
+const SCAN_HELD_FROM: usize = 2;
+
+/// The threads of a block of `qsa_choose` (flash.cu's QSA_THREADS).
+const QSA_THREADS: u32 = 128;
+
+/// The most GPU memory `qsa_choose`'s scores take at a time: the tokens are taken in parts that fit.
+const QSA_SCORES_BYTES: usize = 32 << 20;
+
 /// The model's kernels on `gpu` (forward.cu, flash.cu and delta.cu), loaded the first time they are asked for and
 /// kept with it ([`Gpu::extension`]).
 pub(crate) fn kernels_of(gpu: &Gpu) -> Result<std::sync::Arc<GraphKernels>> {
@@ -188,6 +208,33 @@ impl Drop for SavedRecurrent {
     }
 }
 
+/// The most copies [`move_to_front`] makes of one buffer's bytes before it takes a buffer of their own for them.
+const MOVE_COPIES: usize = 8;
+
+/// Moves `len` bytes of `buffer` from byte `from` to its start: in pieces of `from` bytes, first to last, each of which lands
+/// before the bytes still to move, so that no other memory is needed; by way of a buffer of their own where that would be
+/// many copies and there is room for one. (Always with that buffer, a prompt read block by block on a GPU with none of its
+/// memory left to the driver was given up for 3 MB, and read again in calls: gemma-4-26B with 7 GiB, 1,680 tokens/s and 530.)
+fn move_to_front(device: &Device, buffer: &mut GpuBuffer, from: usize, len: usize) -> tensmath_cuda::Result<()> {
+    if from == 0 || len == 0 {
+        return Ok(());
+    }
+    if len.div_ceil(from) > MOVE_COPIES {
+        match device.allocate(len) {
+            Ok(mut moving) => {
+                device.copy(buffer, from, &mut moving, 0, len)?;
+                return device.copy(&moving, 0, buffer, 0, len);
+            }
+            Err(tensmath_cuda::Error::OutOfMemory { .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    for at in (0..len).step_by(from) {
+        device.copy_within(buffer, from + at, at, from.min(len - at))?;
+    }
+    Ok(())
+}
+
 impl GpuKv {
     /// `rows` rows of layer `layer`'s keys (`key`) or values from row `first`, rows of `row_bytes` bytes, copied to
     /// host memory: a prompt cache's copy ([`crate::model::kv_cache::KvCache::save_prefix`]), a checkpoint's window.
@@ -230,21 +277,11 @@ impl GpuKv {
         if from == 0 || count == 0 {
             return Ok(());
         }
-        let largest = (0..layers.len())
-            .filter(|&il| layers[il])
-            .map(|il| self.types.0.row_bytes(widths[il]).max(self.types.1.row_bytes(widths[il])))
-            .max()
-            .unwrap_or(0);
-        if largest == 0 {
-            return Ok(());
-        }
-        let mut moving = self.backend.allocate(largest * count)?;
         for il in (0..layers.len()).filter(|&il| layers[il]) {
             for (key, ty) in [(true, self.types.0), (false, self.types.1)] {
                 let row = ty.row_bytes(widths[il]);
                 let buffer = if key { &mut self.k[il] } else { &mut self.v[il] };
-                self.backend.copy(buffer, from * row, &mut moving, 0, count * row)?;
-                self.backend.copy(&moving, 0, buffer, 0, count * row)?;
+                move_to_front(&self.backend, buffer, from * row, count * row)?;
             }
         }
         Ok(())
@@ -477,6 +514,8 @@ pub(crate) struct GraphKernels {
     latent_part: Option<Function>,
     /// The kernel for heads of 128 with every sum in 32 bits, for a vision tower.
     flash_f32: Option<FlashKernel>,
+    /// qwen4exp's sparse attention (flash.cu).
+    qsa: Option<QsaKernels>,
     /// The fast mode's steps of a vision tower (`vision_fast.cu`), where the GPU takes them.
     pub(crate) vision_fast: Option<vision::FastKernels>,
     /// The fast mode's gated delta rule of a prompt in chunks (`delta.cu`), where the GPU takes it.
@@ -526,8 +565,11 @@ pub(crate) struct GraphKernels {
     pub(crate) attention_lanes_keys: Function,
     pub(crate) head_gate: Function,
     pub(crate) bias_silu: Function,
-    pub(crate) hc_mean: Function,
     pub(crate) hc_combine: Function,
+    pub(crate) hc_split: Function,
+    pub(crate) hc_gate_mean: Function,
+    pub(crate) ple_gate: Function,
+    pub(crate) ple_conv: Function,
     pub(crate) silu_inplace: Function,
     pub(crate) relu_sqr: Function,
     /// nemochonk's steps (`graph/nemochonk.rs`).
@@ -537,6 +579,7 @@ pub(crate) struct GraphKernels {
     pub(crate) delta_product_gates: Function,
     pub(crate) delta_product: Function,
     pub(crate) mamba2_scan: Function,
+    pub(crate) mamba2_scan_held: Function,
     pub(crate) gather_rows: Function,
     pub(crate) moe_combine: Function,
     pub(crate) moe_route: Function,
@@ -631,6 +674,17 @@ impl GraphKernels {
                 Ok::<_, tensmath_cuda::Error>(FlashKernel { d, dv, warps: 4, rows: 64, function, shared })
             })
             .transpose()?;
+        let qsa = (flash_module.as_ref())
+            .map(|m| {
+                let attention = m.function("attention_flash_d256_kept")?;
+                // flash<256, 256, 16, 2>: 64 rows of Q and two stages of 16 keys and values.
+                let shared = 2 * (64 + 2 * 16 + 2 * 16) * (256 + 8);
+                attention.allow_shared(shared)?;
+                let (round, pool, choose) =
+                    (m.function("qsa_round")?, m.function("qsa_pool")?, m.function("qsa_choose")?);
+                Ok::<_, tensmath_cuda::Error>(QsaKernels { round, pool, choose, attention, shared })
+            })
+            .transpose()?;
         // And this one: an older GPU's fast mode computes the gated delta rule as the exact mode does.
         let delta_chunked = match backend.load_module(DELTA_PTX).ok() {
             Some(m) => {
@@ -650,6 +704,7 @@ impl GraphKernels {
             flash_latent,
             latent_part,
             flash_f32,
+            qsa,
             vision_fast,
             delta_chunked,
             vision_layer_norm: f("vision_layer_norm")?,
@@ -731,8 +786,11 @@ impl GraphKernels {
             attention_lanes_keys: f("attention_lanes_keys")?,
             head_gate: f("head_gate")?,
             bias_silu: f("bias_silu")?,
-            hc_mean: f("hc_mean")?,
             hc_combine: f("hc_combine")?,
+            hc_split: f("hc_split")?,
+            hc_gate_mean: f("hc_gate_mean")?,
+            ple_gate: f("ple_gate")?,
+            ple_conv: f("ple_conv")?,
             silu_inplace: f("silu_inplace")?,
             relu_sqr: f("relu_sqr")?,
             relu_sqr_clamped: f("relu_sqr_clamped")?,
@@ -741,6 +799,7 @@ impl GraphKernels {
             delta_product_gates: f("delta_product_gates")?,
             delta_product: f("delta_product")?,
             mamba2_scan: f("mamba2_scan")?,
+            mamba2_scan_held: f("mamba2_scan_held")?,
             gather_rows: f("gather_rows")?,
             moe_combine: f("moe_combine")?,
             moe_route: f("moe_route")?,
@@ -983,6 +1042,14 @@ fn attention_scores_into(
     Ok(())
 }
 
+/// The kernels of qwen4exp's sparse attention, or an error where this GPU has none.
+fn qsa_of(kernels: &GraphKernels) -> Result<&QsaKernels> {
+    kernels.qsa.as_ref().ok_or_else(|| Error::Unsupported {
+        path: Default::default(),
+        detail: "no tensor-core kernels for sparse attention on this GPU".into(),
+    })
+}
+
 impl GraphGpu for Gpu {
     fn decode_rows(&self, m: &crate::kernels::Matrix, ids: &[u32], dst: &mut GpuBuffer, at: usize) -> Result<()> {
         let count = ids.len() * m.cols();
@@ -1104,6 +1171,216 @@ impl GraphGpu for Gpu {
                 0,
             )
         }
+    }
+
+    fn ple_gate(
+        &self,
+        key: &GpuBuffer,
+        query: &GpuBuffer,
+        value: &GpuBuffer,
+        gated: &mut GpuBuffer,
+        n: usize,
+        (hc, d): (usize, usize),
+    ) -> Result<()> {
+        assert!(hc > 0 && d > 0, "streams of values");
+        for streams in [key, query, &*gated] {
+            need(streams, 0, n * hc * d, 4)?;
+        }
+        need(value, 0, n * d, 4)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut arguments = [
+            KernelArg::In(key),
+            KernelArg::In(query),
+            KernelArg::In(value),
+            KernelArg::Out(gated),
+            KernelArg::U32(u32_of(hc)?),
+            KernelArg::U32(u32_of(d)?),
+            KernelArg::F32(1.0 / (d as f32).sqrt()),
+        ];
+        // SAFETY: ple_gate(const float* key, const float* query, const float* value, float* gated, u32 hc, u32 d, float scale), a
+        // block of 128 threads for each of the n * hc streams: it reads and writes that stream's d values of key, query and
+        // gated, and its token's d of value (inside, checked above).
+        unsafe { kernels_of(self)?.ple_gate.launch([u32_of(n * hc)?, 1, 1], [128, 1, 1], &mut arguments) }?;
+        Ok(())
+    }
+
+    fn ple_conv(
+        &self,
+        full: &GpuBuffer,
+        gated: &GpuBuffer,
+        conv: &GpuVec,
+        r: &mut GpuBuffer,
+        n: usize,
+        width: usize,
+        (taps, apart): (usize, usize),
+    ) -> Result<()> {
+        let hist = taps.saturating_sub(1) * apart;
+        need(full, 0, (hist + n) * width, 4)?;
+        need(gated, 0, n * width, 4)?;
+        need(r, 0, n * width, 4)?;
+        assert_eq!(conv.len(), width * taps, "a tap for every channel");
+        if n * width == 0 {
+            return Ok(());
+        }
+        let mut arguments = [
+            KernelArg::In(full),
+            KernelArg::In(gated),
+            KernelArg::In(conv.buffer()),
+            KernelArg::Out(r),
+            KernelArg::U32(u32_of(width)?),
+            KernelArg::U32(u32_of(taps)?),
+            KernelArg::U32(u32_of(apart)?),
+            KernelArg::U32(u32_of(hist)?),
+            KernelArg::U64((n * width) as u64),
+        ];
+        // SAFETY: ple_conv(const float* full, const float* gated, const float* conv, float* r, u32 width, u32 taps, u32 apart, u32
+        // hist, u64 count) touches n * width values of gated and r, width * taps of conv, and rows hist - (taps - 1) apart = 0 to
+        // hist + n - 1 of full (inside, checked above).
+        unsafe { kernels_of(self)?.ple_conv.launch(grid(n * width)?, [BLOCK, 1, 1], &mut arguments) }?;
+        Ok(())
+    }
+
+    fn qsa_takes(&self) -> bool {
+        kernels_of(self).is_ok_and(|k| k.qsa.is_some())
+    }
+
+    fn qsa_pool(
+        &self,
+        raw: &mut GpuBuffer,
+        (at, count): (usize, usize),
+        from: usize,
+        out: &mut GpuBuffer,
+        blocks: usize,
+        d: usize,
+    ) -> Result<()> {
+        let graph = kernels_of(self)?;
+        let kernels = qsa_of(&graph)?;
+        need(raw, at, count, 4)?;
+        need(raw, from, 4 * blocks * d, 4)?;
+        need(out, 0, blocks * d, 4)?;
+        if count > 0 {
+            let mut arguments = [KernelArg::OutAt(raw, 4 * at), KernelArg::U64(count as u64)];
+            // SAFETY: qsa_round(float* x, u64 count) reads and writes `count` floats of raw from `at` (inside, checked above).
+            unsafe { kernels.round.launch(grid(count)?, [BLOCK, 1, 1], &mut arguments) }?;
+        }
+        if blocks > 0 {
+            let mut arguments = [
+                KernelArg::InAt(raw, 4 * from),
+                KernelArg::Out(out),
+                KernelArg::U32(u32_of(d)?),
+                KernelArg::U64((blocks * d) as u64),
+            ];
+            // SAFETY: qsa_pool(const float* raw, float* out, u32 d, u64 count) reads 4 * count floats of raw from `from` and writes
+            // `count` of out (inside, checked above).
+            unsafe { kernels.pool.launch(grid(blocks * d)?, [BLOCK, 1, 1], &mut arguments) }?;
+        }
+        Ok(())
+    }
+
+    fn qsa_choose(
+        &self,
+        q: &GpuBuffer,
+        pooled: &GpuBuffer,
+        n: usize,
+        first: usize,
+        (heads, d): (usize, usize),
+        top: usize,
+        scale: f32,
+        words: usize,
+    ) -> Result<PooledBuffer> {
+        let graph = kernels_of(self)?;
+        let kernels = qsa_of(&graph)?;
+        let seen = (first + n) / 4;
+        assert!(
+            words > seen / 32 && d.is_multiple_of(32) && top > 0,
+            "a bit for every block, and rows for a warp's lanes"
+        );
+        need(q, 0, n * heads * d, 4)?;
+        need(pooled, 0, seen * d, 2)?;
+        let mut keep = self.scratch(n * words)?;
+        let width = seen.max(1);
+        let at_once = (QSA_SCORES_BYTES / (4 * width)).clamp(1, n.max(1));
+        let mut scores = self.scratch(at_once * width)?;
+        for t0 in (0..n).step_by(at_once) {
+            let mut arguments = [
+                KernelArg::InAt(q, 4 * t0 * heads * d),
+                KernelArg::In(pooled),
+                KernelArg::Out(scores.buffer_mut()),
+                KernelArg::OutAt(keep.buffer_mut(), 4 * t0 * words),
+                KernelArg::U32(u32_of(heads)?),
+                KernelArg::U32(u32_of(d)?),
+                KernelArg::U32(u32_of(first + t0)?),
+                KernelArg::U32(u32_of(top)?),
+                KernelArg::F32(scale),
+                KernelArg::U32(u32_of(width)?),
+                KernelArg::U32(u32_of(words)?),
+            ];
+            let tokens = at_once.min(n - t0);
+            // SAFETY: qsa_choose(const float* q, const u16* pooled, float* scores, u32* keep, u32 heads, u32 d, u32 first, u32 top,
+            // float scale, u32 width, u32 words), a block of QSA_THREADS a token: token t reads heads * d floats of q and the
+            // (first + t + 1) / 4 <= seen first rows of pooled (inside, checked above), and writes at most `width` floats of its
+            // row of scores and `words` u32 of its row of keep (the sizes they were taken with).
+            unsafe { kernels.choose.launch([u32_of(tokens)?, 1, 1], [QSA_THREADS, 1, 1], &mut arguments) }?;
+        }
+        Ok(keep)
+    }
+
+    fn attention_kept(
+        &self,
+        q: &GpuBuffer,
+        kc: &GpuBuffer,
+        vc: &GpuBuffer,
+        ranges: &[(usize, usize)],
+        (bounds, bounds_at): (&GpuBuffer, usize),
+        out: &mut GpuBuffer,
+        (n_head, n_head_kv): (usize, usize),
+        kq_scale: f32,
+        (keep, words): (&GpuBuffer, usize),
+    ) -> Result<()> {
+        let graph = kernels_of(self)?;
+        let kernels = qsa_of(&graph)?;
+        assert!(n_head_kv > 0 && n_head.is_multiple_of(n_head_kv), "query heads share key heads evenly");
+        let (d, n, cached) = (256, ranges.len(), ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0));
+        if n * n_head == 0 {
+            return Ok(());
+        }
+        need(q, 0, n * n_head * d, 4)?;
+        need(out, 0, n * n_head * d, 4)?;
+        need(kc, 0, cached * n_head_kv * d, 2)?;
+        need(vc, 0, cached * n_head_kv * d, 2)?;
+        need(bounds, bounds_at, 2 * n, 4)?;
+        need(keep, 0, n * words, 4)?;
+        // A tile of 16 keys reads the bits of its 4 blocks from the word of its first, which holds them all.
+        assert!(32 * words >= cached.div_ceil(16) * 4, "a bit for every block of every tile");
+        let mut arguments = [
+            KernelArg::In(q),
+            KernelArg::In(kc),
+            KernelArg::In(vc),
+            KernelArg::InAt(bounds, 4 * bounds_at),
+            KernelArg::Out(out),
+            KernelArg::U32(u32_of(n)?),
+            KernelArg::U32(u32_of(n_head)?),
+            KernelArg::U32(u32_of(n_head_kv)?),
+            KernelArg::F32(kq_scale * std::f32::consts::LOG2_E),
+            KernelArg::In(keep),
+            KernelArg::U32(u32_of(words)?),
+        ];
+        let rows = (n * n_head / n_head_kv).div_ceil(64);
+        // SAFETY: attention_flash_d256_kept(const float* q, const u16* kc, const u16* vc, const u32* range, float* out, u32 n, u32
+        // n_head, u32 n_head_kv, float scale2, const u32* keep, u32 words): `launch_flash`'s kernel for heads of 256, which reads
+        // and writes what that does (checked above; the caller promises that `bounds` holds `ranges`), and a row of `words` u32
+        // of keep a token, below the word of its last tile (checked above).
+        unsafe {
+            kernels.attention.launch_with_shared(
+                [u32_of(rows)?, u32_of(n_head_kv)?, 1],
+                [128, 1, 1],
+                kernels.shared,
+                &mut arguments,
+            )
+        }?;
+        Ok(())
     }
 
     fn new_kv(
@@ -1574,9 +1851,50 @@ impl GraphGpu for Gpu {
         Ok(())
     }
 
-    fn hc_mean(&self, g: &GpuBuffer, out: &mut GpuBuffer, n: usize, hc: usize, d: usize, inv: f32) -> Result<()> {
+    fn hc_split(
+        &self,
+        y: &GpuBuffer,
+        lo: &mut GpuBuffer,
+        inject: &mut GpuBuffer,
+        n: usize,
+        (lr, hc): (usize, usize),
+        inv: f32,
+    ) -> Result<()> {
+        assert!(lr > 0 && hc > 0, "values and streams");
+        let count = n * (lr + hc);
+        need(y, 0, count, 4)?;
+        need(lo, 0, n * lr, 4)?;
+        need(inject, 0, n * hc, 4)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut arguments = [
+            KernelArg::In(y),
+            KernelArg::Out(lo),
+            KernelArg::Out(inject),
+            KernelArg::U32(u32_of(lr)?),
+            KernelArg::U32(u32_of(hc)?),
+            KernelArg::F32(inv),
+            KernelArg::U64(count as u64),
+        ];
+        // SAFETY: hc_split(const float* y, float* lo, float* inject, u32 lr, u32 hc, float inv, u64 count) reads y[0 .. count]
+        // and writes n rows of lr values of lo and of hc values of inject, which the buffers hold (checked above).
+        unsafe { kernels_of(self)?.hc_split.launch(grid(count)?, [BLOCK, 1, 1], &mut arguments) }?;
+        Ok(())
+    }
+
+    fn hc_gate_mean(
+        &self,
+        g: &mut GpuBuffer,
+        gate: &GpuBuffer,
+        out: &mut GpuBuffer,
+        n: usize,
+        (hc, d): (usize, usize),
+        inv: f32,
+    ) -> Result<()> {
         assert!(hc > 0 && d > 0, "streams of values");
         need(g, 0, n * hc * d, 4)?;
+        need(gate, 0, n * hc * d, 4)?;
         need(out, 0, n * d, 4)?;
         if n == 0 {
             return Ok(());
@@ -1584,15 +1902,16 @@ impl GraphGpu for Gpu {
         let count = n * d;
         let mut arguments = [
             KernelArg::In(g),
+            KernelArg::In(gate),
             KernelArg::Out(out),
             KernelArg::U32(u32_of(hc)?),
             KernelArg::U32(u32_of(d)?),
             KernelArg::F32(inv),
             KernelArg::U64(count as u64),
         ];
-        // SAFETY: hc_mean(const float* g, float* out, u32 hc, u32 d, float inv, u64 count) reads g[0 .. count hc] and
-        // writes out[0 .. count], which the buffers hold (checked above).
-        unsafe { kernels_of(self)?.hc_mean.launch(grid(count)?, [BLOCK, 1, 1], &mut arguments) }?;
+        // SAFETY: hc_gate_mean(const float* g, const float* gate, float* out, u32 hc, u32 d, float inv, u64 count) reads
+        // count hc values of g and of gate and writes out[0 .. count], which the buffers hold (checked above).
+        unsafe { kernels_of(self)?.hc_gate_mean.launch(grid(count)?, [BLOCK, 1, 1], &mut arguments) }?;
         Ok(())
     }
 
@@ -1675,6 +1994,29 @@ impl GraphGpu for Gpu {
         need(state, 0, di * ns, 4)?;
         need(y, 0, (t0 + n) * di, 4)?;
         if n == 0 {
+            return Ok(());
+        }
+        // A prompt's tokens: the state stays in registers, for the sizes the kernel is made for (rows aligned for loads of four).
+        if n >= SCAN_HELD_FROM && (p, ns) == (64, 128) && ch.is_multiple_of(4) {
+            let mut arguments = [
+                KernelArg::In(xbc),
+                KernelArg::In(zx),
+                KernelArg::In(&dt_bias.buffer),
+                KernelArg::In(&a.buffer),
+                KernelArg::In(&d.buffer),
+                KernelArg::Out(state),
+                KernelArg::Out(y),
+                KernelArg::U32(u32_of(n)?),
+                KernelArg::U32(u32_of(heads)?),
+                KernelArg::U32(u32_of(groups)?),
+                KernelArg::U32(u32_of(ch)?),
+                KernelArg::U32(u32_of(zw)?),
+                KernelArg::U32(u32_of(dt_at)?),
+                KernelArg::U32(u32_of(t0)?),
+            ];
+            // SAFETY: mamba2_scan_held, a block of 64 threads a head, touches what mamba2_scan does below, for p = 64 and ns = 128;
+            // B and C are read four values at a time from multiples of four (di, ns and ch are).
+            unsafe { kernels_of(self)?.mamba2_scan_held.launch([u32_of(heads)?, 1, 1], [64, 1, 1], &mut arguments) }?;
             return Ok(());
         }
         let mut arguments = [
@@ -3135,28 +3477,55 @@ pub(crate) mod tests {
         assert_same_bits("KDA beta", &back(&gpu, &beta_gpu, want_beta.len()), &want_beta);
     }
 
-    /// qwen4exp's mixer kernels against the CPU's arithmetic (`Model::hc_mix`'s mean, `Model::hc_combine`) and
+    /// Rows moved to a buffer's front are those rows, whether the two places overlap, touch or lie apart, and by many copies or
+    /// few.
+    #[test]
+    fn rows_move_to_the_front_of_their_buffer() {
+        let Some((gpu, _guard)) = gpu() else { return };
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 251) as u8).collect();
+        for (from, len) in [(0, 64), (64, 0), (4, 4000), (64, 100), (64, 64), (500, 3596), (3000, 1000), (448, 3584)] {
+            let mut buffer = gpu.device().allocate(bytes.len()).unwrap();
+            gpu.device().upload(&bytes, &mut buffer, 0).unwrap();
+            super::move_to_front(gpu.device(), &mut buffer, from, len).unwrap();
+            let mut got = vec![0u8; len];
+            gpu.device().download(&buffer, 0, &mut got).unwrap();
+            assert_eq!(got, bytes[from..from + len], "{len} bytes from {from}");
+        }
+    }
+
+    /// qwen4exp's mixer kernels against the CPU's arithmetic (`Model::hc_mix`'s steps, `Model::hc_combine`) and
     /// `kernels::silu`.
     #[test]
     fn hyper_kernels_give_the_bits_of_the_cpu() {
         let Some((gpu, _guard)) = gpu() else { return };
         let (n, hc, d) = (3usize, 4usize, 40usize);
         let inv = 1.0f32 / hc as f32;
-        let g = floats(140, n * hc * d, 3.0);
+        let (g, gate) = (floats(140, n * hc * d, 3.0), floats(145, n * hc * d, 5.0));
         let mut want = vec![0.0f32; n * d];
         for t in 0..n {
             let out = &mut want[t * d..(t + 1) * d];
             for s in 0..hc {
-                for i in 0..d {
-                    let v = g[(t * hc + s) * d + i];
-                    out[i] = if s == 0 { v } else { out[i] + v };
+                let at = (t * hc + s) * d;
+                for ((o, v), w) in out.iter_mut().zip(&g[at..at + d]).zip(&gate[at..at + d]) {
+                    let v = v * math::sigmoid(*w);
+                    *o = if s == 0 { v } else { *o + v };
                 }
             }
             out.iter_mut().for_each(|v| *v *= inv);
         }
         let mut out = on_gpu(&gpu, &vec![0.0f32; n * d]);
-        gpu.hc_mean(&on_gpu(&gpu, &g), &mut out, n, hc, d, inv).unwrap();
+        gpu.hc_gate_mean(&mut on_gpu(&gpu, &g), &on_gpu(&gpu, &gate), &mut out, n, (hc, d), inv).unwrap();
         assert_same_bits("hc mean", &back(&gpu, &out, n * d), &want);
+        // The steps between the mixer's products: the first lr of a token's values through silu, the last hc as they are.
+        let lr = d - hc;
+        let scaled: Vec<f32> = g[..n * d].iter().map(|v| v * inv).collect();
+        let mut want_lo: Vec<f32> = scaled.chunks(d).flat_map(|row| &row[..lr]).copied().collect();
+        crate::kernels::silu(&mut want_lo);
+        let want_inject: Vec<f32> = scaled.chunks(d).flat_map(|row| &row[lr..]).copied().collect();
+        let (mut lo, mut inject) = (on_gpu(&gpu, &vec![0.0; n * lr]), on_gpu(&gpu, &vec![0.0; n * hc]));
+        gpu.hc_split(&on_gpu(&gpu, &g[..n * d]), &mut lo, &mut inject, n, (lr, hc), inv).unwrap();
+        assert_same_bits("hc split, silu", &back(&gpu, &lo, n * lr), &want_lo);
+        assert_same_bits("hc split, inject", &back(&gpu, &inject, n * hc), &want_inject);
         let (r, o, inject) = (floats(141, n * hc * d, 2.0), floats(142, n * d, 2.0), floats(143, n * hc, 4.0));
         let mut want = r.clone();
         for t in 0..n {
@@ -3293,72 +3662,75 @@ pub(crate) mod tests {
         let mut x_gpu = on_gpu(&gpu, &x);
         gpu.relu_sqr(&mut x_gpu, x.len()).unwrap();
         assert_same_bits("relu2", &back(&gpu, &x_gpu, x.len()), &want);
-        // the scan, two calls of 3 and 4 tokens
-        let (heads, p, groups, ns) = (4usize, 8usize, 2usize, 16usize);
-        let (di, ch) = (heads * p, heads * p + 2 * groups * ns);
-        let (zw, dt_at) = (di + ch + heads + 3, di + ch);
-        let dt_bias = floats(113, heads, 1.0);
-        let a: Vec<f32> = floats(114, heads, 1.0).iter().map(|v| -0.2 - v.abs()).collect();
-        let d = floats(115, heads, 1.0);
-        let mut cpu_state = vec![0.0f32; di * ns];
-        let mut state_gpu = on_gpu(&gpu, &vec![0.0f32; di * ns]);
-        let (bias_g, a_g, d_g) = [&dt_bias, &a, &d].map(|v| gpu.upload_vector(v).unwrap().unwrap()).into();
-        for (call, n) in [3usize, 4].into_iter().enumerate() {
-            let xbc = floats(120 + call as u64, n * ch, 2.0);
-            let zx = floats(130 + call as u64, n * zw, 3.0);
-            let (mut x, mut bm, mut cm, mut dt) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            for t in 0..n {
-                let row = &xbc[t * ch..(t + 1) * ch];
-                x.extend_from_slice(&row[..di]);
-                bm.extend_from_slice(&row[di..di + groups * ns]);
-                cm.extend_from_slice(&row[di + groups * ns..]);
-                dt.extend(zx[t * zw + dt_at..t * zw + dt_at + heads].iter().zip(&dt_bias).map(|(v, b)| v + b));
-            }
-            let mut want =
-                crate::model::nemotron_h::ssm_scan(&x, &dt, &a, &bm, &cm, &mut cpu_state, n, heads, p, groups, ns);
-            for (i, (yv, xv)) in want.iter_mut().zip(&x).enumerate() {
-                *yv += xv * d[(i % di) / p];
-            }
-            let mut y_gpu = on_gpu(&gpu, &vec![0.0f32; n * di]);
-            let (xbc_g, zx_g) = (on_gpu(&gpu, &xbc), on_gpu(&gpu, &zx));
-            let sizes = (heads, p, groups, ns);
-            if call == 0 {
-                gpu.mamba2_scan(
-                    &xbc_g,
-                    &zx_g,
-                    &bias_g,
-                    &a_g,
-                    &d_g,
-                    &mut state_gpu,
-                    &mut y_gpu,
-                    n,
-                    sizes,
-                    ch,
-                    zw,
-                    dt_at,
-                    0,
-                )
-                .unwrap();
-            } else {
-                // A token at a time (as where the state after each is kept): the same values.
+        // the scan, two calls, the second a token at a time; the second sizes are those whose state is held in registers, more tokens
+        // than it takes in at once and not a whole number of times as many
+        for (shape, calls) in [((4usize, 8usize, 2usize, 16usize), [3usize, 4]), ((4, 64, 2, 128), [37, 2])] {
+            let (heads, p, groups, ns) = shape;
+            let (di, ch) = (heads * p, heads * p + 2 * groups * ns);
+            let (zw, dt_at) = (di + ch + heads + 3, di + ch);
+            let dt_bias = floats(113, heads, 1.0);
+            let a: Vec<f32> = floats(114, heads, 1.0).iter().map(|v| -0.2 - v.abs()).collect();
+            let d = floats(115, heads, 1.0);
+            let mut cpu_state = vec![0.0f32; di * ns];
+            let mut state_gpu = on_gpu(&gpu, &vec![0.0f32; di * ns]);
+            let (bias_g, a_g, d_g) = [&dt_bias, &a, &d].map(|v| gpu.upload_vector(v).unwrap().unwrap()).into();
+            for (call, n) in calls.into_iter().enumerate() {
+                let xbc = floats(120 + call as u64, n * ch, 2.0);
+                let zx = floats(130 + call as u64, n * zw, 3.0);
+                let (mut x, mut bm, mut cm, mut dt) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 for t in 0..n {
-                    let (x, z, b) = (&xbc_g, &zx_g, &bias_g);
-                    gpu.mamba2_scan(x, z, b, &a_g, &d_g, &mut state_gpu, &mut y_gpu, 1, sizes, ch, zw, dt_at, t)
-                        .unwrap();
+                    let row = &xbc[t * ch..(t + 1) * ch];
+                    x.extend_from_slice(&row[..di]);
+                    bm.extend_from_slice(&row[di..di + groups * ns]);
+                    cm.extend_from_slice(&row[di + groups * ns..]);
+                    dt.extend(zx[t * zw + dt_at..t * zw + dt_at + heads].iter().zip(&dt_bias).map(|(v, b)| v + b));
                 }
-            }
-            assert_same_bits("Mamba-2 scan", &back(&gpu, &y_gpu, n * di), &want);
-            // The GPU's state is each head's CPU state transposed.
-            let got = back(&gpu, &state_gpu, di * ns);
-            let mut transposed = vec![0.0f32; di * ns];
-            for h in 0..heads {
-                for i in 0..p {
-                    for j in 0..ns {
-                        transposed[(h * ns + j) * p + i] = cpu_state[(h * p + i) * ns + j];
+                let mut want =
+                    crate::model::nemotron_h::ssm_scan(&x, &dt, &a, &bm, &cm, &mut cpu_state, n, heads, p, groups, ns);
+                for (i, (yv, xv)) in want.iter_mut().zip(&x).enumerate() {
+                    *yv += xv * d[(i % di) / p];
+                }
+                let mut y_gpu = on_gpu(&gpu, &vec![0.0f32; n * di]);
+                let (xbc_g, zx_g) = (on_gpu(&gpu, &xbc), on_gpu(&gpu, &zx));
+                let sizes = (heads, p, groups, ns);
+                if call == 0 {
+                    gpu.mamba2_scan(
+                        &xbc_g,
+                        &zx_g,
+                        &bias_g,
+                        &a_g,
+                        &d_g,
+                        &mut state_gpu,
+                        &mut y_gpu,
+                        n,
+                        sizes,
+                        ch,
+                        zw,
+                        dt_at,
+                        0,
+                    )
+                    .unwrap();
+                } else {
+                    // A token at a time (as where the state after each is kept): the same values.
+                    for t in 0..n {
+                        let (x, z, b) = (&xbc_g, &zx_g, &bias_g);
+                        gpu.mamba2_scan(x, z, b, &a_g, &d_g, &mut state_gpu, &mut y_gpu, 1, sizes, ch, zw, dt_at, t)
+                            .unwrap();
                     }
                 }
+                assert_same_bits("Mamba-2 scan", &back(&gpu, &y_gpu, n * di), &want);
+                // The GPU's state is each head's CPU state transposed.
+                let got = back(&gpu, &state_gpu, di * ns);
+                let mut transposed = vec![0.0f32; di * ns];
+                for h in 0..heads {
+                    for i in 0..p {
+                        for j in 0..ns {
+                            transposed[(h * ns + j) * p + i] = cpu_state[(h * p + i) * ns + j];
+                        }
+                    }
+                }
+                assert_same_bits("Mamba-2 state", &got, &transposed);
             }
-            assert_same_bits("Mamba-2 state", &got, &transposed);
         }
     }
 
@@ -3886,6 +4258,114 @@ pub(crate) mod tests {
             worst <= 2e-3 * largest.max(1.0),
             "fast attention with large scores, heads of {d}: {worst} from the CPU's"
         );
+    }
+
+    /// qwen4exp's sparse attention (flash.cu) against the CPU: the pooled means, the blocks chosen (with equal scores, fewer blocks
+    /// than are wanted, and unfinished ones), and the attention over them. The index keys are whole numbers, so that sums are
+    /// exact in any order and the choice is the CPU's to the bit.
+    #[test]
+    fn sparse_attention_gives_the_choice_and_the_values_of_the_cpu() {
+        let Some((gpu, _guard)) = gpu() else { return };
+        if !gpu.qsa_takes() {
+            return;
+        }
+        let on_gpu = |v: &[f32]| {
+            let mut b = gpu.device().allocate(4 * v.len().max(1)).unwrap();
+            gpu.upload_f32(v, &mut b, 0).unwrap();
+            b
+        };
+        let mut state = 7u32;
+        let mut next = |span: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 9) % span
+        };
+        let (heads, d) = (4, 128);
+        for (first, n, top) in [(0, 40, 4), (3, 61, 8), (130, 64, 8), (1021, 33, 200), (2047, 18, 512), (2600, 70, 512)]
+        {
+            let blocks = (first + n) / 4;
+            // Raw keys and their means.
+            let raw: Vec<f32> = (0..4 * blocks * d).map(|_| next(9) as f32 - 4.0).collect();
+            let (mut raw_gpu, mut mean_gpu) = (on_gpu(&raw), on_gpu(&vec![0.0; blocks * d]));
+            gpu.qsa_pool(&mut raw_gpu, (0, raw.len()), 0, &mut mean_gpu, blocks, d).unwrap();
+            let mut means = vec![0.0; blocks * d];
+            gpu.download_f32(&mean_gpu, 0, &mut means).unwrap();
+            for (i, &mean) in means.iter().enumerate() {
+                let (b, j) = (i / d, i % d);
+                assert_eq!(mean, (0..4).map(|k| raw[(4 * b + k) * d + j]).sum::<f32>() * 0.25);
+            }
+            // Few different scores, many of them 0: the ties go to the lower block.
+            let pooled: Vec<f32> =
+                (0..blocks * d).map(|i| if i % d < 6 { next(3) as f32 - 1.0 } else { 0.0 }).collect();
+            let q: Vec<f32> = (0..n * heads * d).map(|i| if i % d < 6 { next(3) as f32 - 1.0 } else { 0.0 }).collect();
+            let mut pooled_gpu = gpu.device().allocate(2 * pooled.len().max(2)).unwrap();
+            gpu.kv_store(&on_gpu(&pooled), 0, &mut pooled_gpu, 0, pooled.len()).unwrap();
+            let words = (first + n).div_ceil(16) * 4 / 32 + 1;
+            let keep = gpu.qsa_choose(&on_gpu(&q), &pooled_gpu, n, first, (heads, d), top, 0.5, words).unwrap();
+            let mut bits = vec![0.0f32; n * words];
+            gpu.download_f32(keep.buffer(), 0, &mut bits).unwrap();
+            let kept = |t: usize, b: usize| bits[t * words + b / 32].to_bits() >> (b % 32) & 1 == 1;
+            for t in 0..n {
+                let seen = (first + t + 1) / 4;
+                let score = |b: usize| -> f32 {
+                    let dots = (0..heads).map(|h| {
+                        (0..d).map(|j| q[(t * heads + h) * d + j] * pooled[b * d + j]).sum::<f32>().max(0.0) * 0.5
+                    });
+                    dots.sum()
+                };
+                let mut order: Vec<usize> = (0..seen).collect();
+                order.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
+                order.truncate(top);
+                for b in 0..seen {
+                    assert_eq!(kept(t, b), order.contains(&b), "first {first}, token {t}, block {b} of {seen}");
+                }
+                assert!(kept(t, seen), "its own block");
+            }
+            // The attention over the rows kept, as `Model::attend_rows` reads them, against plain sums.
+            let (n_head, n_kv, w) = (4, 2, 256);
+            let cached = first + n;
+            let row = |next: &mut dyn FnMut(u32) -> u32, len: usize| -> Vec<f32> {
+                (0..len).map(|_| (next(17) as f32 - 8.0) / 64.0).collect()
+            };
+            let (aq, k, v) =
+                (row(&mut next, n * n_head * w), row(&mut next, cached * n_kv * w), row(&mut next, cached * n_kv * w));
+            let half = |x: &[f32]| {
+                let mut b = gpu.device().allocate(2 * x.len()).unwrap();
+                gpu.kv_store(&on_gpu(x), 0, &mut b, 0, x.len()).unwrap();
+                b
+            };
+            let ranges: Vec<(usize, usize)> = (0..n).map(|t| (0, first + t + 1)).collect();
+            let bounds: Vec<f32> = Gpu::attention_bounds(&ranges).unwrap().into_iter().map(f32::from_bits).collect();
+            let mut out = on_gpu(&vec![0.0; n * n_head * w]);
+            let (bounds, kc, vc) = (on_gpu(&bounds), half(&k), half(&v));
+            let counts = (n_head, n_kv);
+            let bits = (keep.buffer(), words);
+            gpu.attention_kept(&on_gpu(&aq), &kc, &vc, &ranges, (&bounds, 0), &mut out, counts, 1.0, bits).unwrap();
+            let mut got = vec![0.0; n * n_head * w];
+            gpu.download_f32(&out, 0, &mut got).unwrap();
+            for t in (0..n).step_by(7) {
+                for h in 0..n_head {
+                    let at = |c: usize| (c * n_kv + h / (n_head / n_kv)) * w;
+                    let rows: Vec<usize> = (0..=first + t).filter(|&c| kept(t, c / 4)).collect();
+                    let query = &aq[(t * n_head + h) * w..][..w];
+                    let scores: Vec<f64> = rows
+                        .iter()
+                        .map(|&c| query.iter().zip(&k[at(c)..]).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum())
+                        .collect();
+                    let most = scores.iter().copied().fold(f64::MIN, f64::max);
+                    let weights: Vec<f64> = scores.iter().map(|s| (s - most).exp()).collect();
+                    let sum: f64 = weights.iter().sum();
+                    for j in (0..w).step_by(13) {
+                        let want: f64 =
+                            rows.iter().zip(&weights).map(|(&c, p)| p * f64::from(v[at(c) + j])).sum::<f64>() / sum;
+                        let it = f64::from(got[(t * n_head + h) * w + j]);
+                        assert!(
+                            (it - want).abs() < 2e-3,
+                            "first {first}, token {t}, head {h}, value {j}: {it}, not {want}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// flash.cu's kernels for latent attention against the CPU's values: heads of 192 with values of 128 (the cache's rows padded

@@ -27,6 +27,17 @@ fn dense_gate(
     }
 }
 
+/// How much of a block's second half the caller of [`Model::feed_forward_on_gpu`] has done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Begun {
+    /// Nothing: `o` holds the mixer's output, still to be added to x.
+    No,
+    /// The mixer's output is in x: a prompt read block by block, whose parts all go through a block's mixer first.
+    Added,
+    /// And `h` is the feed-forward's input already (qwen4exp's mixer); x is left alone.
+    Normed,
+}
+
 impl Model {
     /// The dense feed-forward's last two steps for `m` tokens: the gate `act` of `gt` and `up`, then
     /// the down projection `down` = (weights, bias, affine, scale) into `o` from element `o_at`, rows of `embd`.
@@ -80,7 +91,8 @@ impl Model {
 
     /// The second half of a block on the GPU: first the first half's residual, `x += o` (`o` holds the
     /// mixer's output), then `ffn(norm(x))` into `o`, as `Model::feed_forward`, whose last step, `x += o`,
-    /// is left to the caller. The residual and the norm are one launch (`add_rms_norm`).
+    /// is left to the caller. The residual and the norm are one launch (`add_rms_norm`), but where the caller has added
+    /// it already (`begun`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn feed_forward_on_gpu(
         &self,
@@ -95,15 +107,17 @@ impl Model {
         o: &mut crate::kernels::gpu::pool::PooledBuffer,
         n: usize,
         il: usize,
-        normed: bool,
+        begun: Begun,
     ) -> Result<()> {
         let c = &self.config;
         // The block's own width (gemma4's differ).
         let (embd, ff) = (c.n_embd, c.layers[il].n_ff);
         let act = c.arch.dense_gate();
-        // The mixer's residual, then the feed-forward's norm (k2-horizon's group norm in a launch of its own); with
-        // `normed`, `h` is the feed-forward's input already (qwen4exp's mixer) and x is left alone.
-        if normed {
+        // The mixer's residual, then the feed-forward's norm (k2-horizon's group norm in a launch of its own).
+        if begun == Begun::Normed {
+        } else if begun == Begun::Added {
+            let groups = c.norm_groups;
+            gpu.rms_norm_groups(x_gpu.buffer(), 0, h.buffer_mut(), 0, &gb.ffn_norm, n, embd, groups, c.eps)?;
         } else if c.norm_groups > 1 {
             gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
             gpu.rms_norm_groups(x_gpu.buffer(), 0, h.buffer_mut(), 0, &gb.ffn_norm, n, embd, c.norm_groups, c.eps)?;
@@ -505,8 +519,6 @@ impl Model {
         let total = n * k;
         // Experts without a gate have one product before the activation, not two.
         let u_values = |rows: usize| if fused || gate.is_some() { rows * ff } else { 1 };
-        let mut hx = gpu.scratch(total * embd)?;
-        gpu.gather_rows(h, hx.buffer_mut(), table_gpu.buffer(), 0, total, embd, n)?;
         let gelu_k = gelu.then(|| (2.0 / std::f32::consts::PI).sqrt());
         // Each product for all the experts in one launch, where this mode has such a kernel for every expert
         // matrix: each value is that of the expert-by-expert loop below (the same definition per row and
@@ -524,7 +536,7 @@ impl Model {
         {
             let (mut g_buf, mut u_buf, mut outs) =
                 (gpu.scratch(total * ff)?, gpu.scratch(u_values(total))?, gpu.scratch(total * embd)?);
-            let mut x = MoeInput::new(hx.buffer(), total, embd, fast, fp4);
+            let mut x = MoeInput::gathered(h, n, table_gpu.buffer(), total, embd, fast, fp4);
             let table = table_gpu.buffer();
             let (n_e, gs, us) = (n_expert, extra.gate_scales.as_ref(), extra.up_scales.as_ref());
             // gpt-oss: each row's expert, and the gate, up and down biases, read by it.
@@ -610,6 +622,12 @@ impl Model {
                         }
                         Ok(())
                     };
+                    // The store's experts first: they are here, and the parts' copies go on arriving meanwhile.
+                    #[cfg(feature = "cuda")]
+                    if let Some(store) = store.as_ref().filter(|_| !part_r[in_store].is_empty()) {
+                        let (g_w, u_w, _, held) = store.banks();
+                        first(g_w, u_w, held, in_store, store.up_scales())?;
+                    }
                     for (j, part) in parts.iter().enumerate() {
                         let g_w = match gate {
                             Some(g) => Some(self.expert_part(&gpu_arc, &g.w, j, part)?),
@@ -629,11 +647,6 @@ impl Model {
                         }
                         first(g_w.as_deref(), &u_w, experts_of(part), j, scales.as_deref())?;
                     }
-                    #[cfg(feature = "cuda")]
-                    if let Some(store) = store.as_ref().filter(|_| !part_r[in_store].is_empty()) {
-                        let (g_w, u_w, _, held) = store.banks();
-                        first(g_w, u_w, held, in_store, store.up_scales())?;
-                    }
                 }
                 match &biases {
                     Some((ids, [gb, ub, _])) => {
@@ -648,17 +661,17 @@ impl Model {
                     let (r, a4) = (&part_r[j][..], down.w.a4());
                     a.product(gpu, d_w, a4, n_s, embd, 0, embd, r, t, at[j], outs.buffer_mut(), None, false)
                 };
+                #[cfg(feature = "cuda")]
+                if let Some(store) = store.as_ref().filter(|_| !part_r[in_store].is_empty()) {
+                    let (_, _, d_w, held) = store.banks();
+                    last(d_w, held, in_store)?;
+                }
                 for (j, part) in parts.iter().enumerate() {
                     let d_w = self.expert_part(&gpu_arc, &down.w, j, part)?;
                     if part_r[j].is_empty() {
                         continue;
                     }
                     last(&d_w, experts_of(part), j)?;
-                }
-                #[cfg(feature = "cuda")]
-                if let Some(store) = store.as_ref().filter(|_| !part_r[in_store].is_empty()) {
-                    let (_, _, d_w, held) = store.banks();
-                    last(d_w, held, in_store)?;
                 }
                 let db = biases.as_ref().map(|(ids, [_, _, db])| (ids.buffer(), *db));
                 return gpu.moe_combine(o, outs.buffer(), table, rows_at, weights_at, n, k, embd, db);
@@ -821,6 +834,8 @@ impl Model {
             return gpu.moe_combine(o, outs.buffer(), table, rows_at, weights_at, n, k, embd, None);
         }
         assert!(!biased, "gpt-oss's experts take the grouped products above");
+        let mut hx = gpu.scratch(total * embd)?;
+        gpu.gather_rows(h, hx.buffer_mut(), table_gpu.buffer(), 0, total, embd, n)?;
         let mut by = gpu.scratch(n * [2 * ff, embd].into_iter().max().unwrap_or(0))?;
         let (mut g_buf, mut u_buf, mut outs) =
             (gpu.scratch(n * ff)?, gpu.scratch(u_values(n))?, gpu.scratch(total * embd)?);

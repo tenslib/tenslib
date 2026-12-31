@@ -151,10 +151,13 @@ static __device__ __forceinline__ float exp2_fast(float x) {
     return y;
 }
 
-template <int D, int DV, int KT, int ST>
+// With KEEP a token sees only some of its run: of every 4 keys (block b is keys 4 b .. 4 b + 3) those whose bit is set, bit b % 32
+// of keep[token * words + b / 32]. A tile no row of a warp sees any of is passed over.
+template <int D, int DV, int KT, int ST, bool KEEP = false>
 static __device__ __forceinline__ void flash(const float* q, const u16* kc, const u16* vc, const u32* range,
                                              float* out, u32 n, u32 n_head, u32 n_head_kv, float scale2,
-                                             const float* sinks, u32 has_sinks) {
+                                             const float* sinks, u32 has_sinks, const u32* keep = 0, u32 words = 0) {
+    static_assert(!KEEP || KT <= 32, "a tile's bits are in one word");
     constexpr int S = D + 8;    // a shared row of Q or K, in halves
     constexpr int SV = DV + 8;  // and of V
     extern __shared__ __align__(16) u16 smem[];
@@ -206,7 +209,7 @@ static __device__ __forceinline__ void flash(const float* q, const u16* kc, cons
         atomicMax(&bounds[1], whi);
     }
     __syncthreads();
-    const u32 k_lo = bounds[0], k_hi = bounds[1];
+    const u32 k_lo = KEEP && bounds[0] < bounds[1] ? bounds[0] / KT * KT : bounds[0], k_hi = bounds[1];
     // The tiles every row of the warp sees whole need no mask (from the greatest lo to the least hi of its rows).
     u32 flo = row0 < units ? lo0 : 0u, fhi = row0 < units ? hi0 : 0xffffffffu;
     if (row1 < units) {
@@ -296,6 +299,17 @@ static __device__ __forceinline__ void flash(const float* q, const u16* kc, cons
         if (ST == 2 && k0 + KT < k_hi) load(k0 + KT, stage ^ 1u);
         const u32 ka = kla + 2 * stage * KT * S, va = vla + 2 * stage * KT * SV;
         if (k0 >= whi || k0 + kn <= wlo) continue;
+        // The tile's blocks of 4 keys that the thread's two rows keep, and whether the warp's rows keep them all.
+        constexpr u32 EVERY = KEEP ? (1u << (KT / 4)) - 1u : 0u;
+        u32 kept0 = EVERY, kept1 = EVERY;
+        bool whole = true;
+        if (KEEP) {
+            const u32 b = k0 / 4;
+            kept0 = row0 < units ? (keep[(u64)(row0 / group) * words + b / 32] >> (b % 32)) & EVERY : 0u;
+            kept1 = row1 < units ? (keep[(u64)(row1 / group) * words + b / 32] >> (b % 32)) & EVERY : 0u;
+            if (!__any_sync(0xffffffffu, (kept0 | kept1) != 0u)) continue;
+            whole = __all_sync(0xffffffffu, kept0 == EVERY && kept1 == EVERY);
+        }
 
         // S = Q K^T for the warp's 16 rows and the tile's KT keys.
         float s[KT / 8][4];
@@ -356,7 +370,7 @@ static __device__ __forceinline__ void flash(const float* q, const u16* kc, cons
         // Scaled to base 2, masked (only where some row of the warp does not see the whole tile), and the rows' new
         // maxima (the 4 threads of a row agree).
         float mx0 = m0, mx1 = m1;
-        if (k0 >= flo && k0 + KT <= fhi) {
+        if (whole && k0 >= flo && k0 + KT <= fhi) {
 #pragma unroll
             for (int j = 0; j < KT / 8; j++) {
 #pragma unroll
@@ -373,8 +387,10 @@ static __device__ __forceinline__ void flash(const float* q, const u16* kc, cons
 #pragma unroll
                 for (int e = 0; e < 2; e++) {
                     u32 key = k0 + 8 * j + 2 * t + e;
-                    float v0 = key >= lo0 && key < hi0 ? s[j][e] * scale2 : NEG_INF;
-                    float v1 = key >= lo1 && key < hi1 ? s[j][2 + e] * scale2 : NEG_INF;
+                    const u32 bit = (key - k0) / 4;
+                    const bool sees0 = !KEEP || ((kept0 >> bit) & 1u), sees1 = !KEEP || ((kept1 >> bit) & 1u);
+                    float v0 = key >= lo0 && key < hi0 && sees0 ? s[j][e] * scale2 : NEG_INF;
+                    float v1 = key >= lo1 && key < hi1 && sees1 ? s[j][2 + e] * scale2 : NEG_INF;
                     s[j][e] = v0;
                     s[j][2 + e] = v1;
                     mx0 = fmaxf(mx0, v0);
@@ -1275,4 +1291,128 @@ extern "C" __global__ void __launch_bounds__(THREADS)
     attention_flash_f32_d128(const float* q, const u16* kc, const u16* vc, const u32* range, float* out, u32 n, u32 n_head,
                              u32 n_head_kv, float scale2, const float* sinks, u32 has_sinks) {
     flash<128, 128, 32, 2>(q, kc, vc, range, out, n, n_head, n_head_kv, scale2, sinks, has_sinks);
+}
+
+// ---- qwen4exp's sparse attention (QSA): the choice of keys, and heads of 256 that see only those ------------------
+//
+// The cached tokens form blocks of 4. Each complete block has a pooled key: the mean of its tokens' raw keys, normed and rotated
+// (steps of forward.cu between qsa_pool and the store). A token scores the blocks complete at or before it, the sum over its
+// `heads` index queries of max(q . pooled, 0) times `scale`, and sees the `top` best (all where there are no more; of equal scores the
+// lower block first) and the unfinished block it is in. Model::qsa_keep is the CPU's; the sums here are in another order, so a
+// near-tie may fall the other way.
+// UPSTREAM llama.cpp b13810 src/models/qwen4exp.cpp llama_model_qwen4exp::graph::build_qsa_sel, build_qsa_mask
+
+static __device__ __forceinline__ float widen(u16 h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
+// Rounds x to f16's values in place (the cache of raw keys holds f16), `count` of them.
+extern "C" __global__ void qsa_round(float* x, u64 count) {
+    const u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    u16 h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x[i]));
+    x[i] = widen(h);
+}
+
+// out[b][j] = the mean of raw[4 b .. 4 b + 3][j], added in order: `blocks` rows of d values.
+extern "C" __global__ void qsa_pool(const float* raw, float* out, u32 d, u64 count) {
+    const u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const u64 b = i / d, j = i % d;
+    const float* at = raw + 4 * b * d + j;
+    out[i] = (((at[0] + at[d]) + at[2 * d]) + at[3 * d]) * 0.25f;
+}
+
+// Token t (rank first + t) in blockIdx.x: its scores into `scores` (row t of `width`), then its bits into keep (row t of `words`).
+#define QSA_THREADS 128
+extern "C" __global__ void __launch_bounds__(QSA_THREADS)
+    qsa_choose(const float* q, const u16* pooled, float* scores, u32* keep, u32 heads, u32 d, u32 first, u32 top, float scale,
+               u32 width, u32 words) {
+    const u32 t = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const u32 rank = first + t, seen = (rank + 1) / 4;
+    const float* mine = q + (u64)t * heads * d;
+    float* row = scores + (u64)t * width;
+    u32* bits = keep + (u64)t * words;
+    __shared__ u32 counted[2];
+    // Every block, or the unfinished one alone where there is none.
+    if (seen > top) {
+        for (u32 b = warp; b < seen; b += QSA_THREADS / 32) {
+            float sum = 0.0f;
+            for (u32 h = 0; h < heads; h++) {
+                float dot = 0.0f;
+                for (u32 j = lane; j < d; j += 32) dot += mine[h * d + j] * widen(pooled[(u64)b * d + j]);
+#pragma unroll
+                for (u32 o = 16; o > 0; o /= 2) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                sum += fmaxf(dot, 0.0f) * scale;
+            }
+            if (lane == 0) row[b] = sum;
+        }
+        __syncthreads();
+    }
+    // The top-th greatest score, by halving the range of its bits (scores are 0 or more, so their bits are in their order): the
+    // greatest value that `top` scores reach.
+    u32 lo = 0, hi = 0x7f800000u;
+    const u32* sb = (const u32*)row;
+    u32 above = 0, equal = 0;
+    if (seen > top) {
+        while (hi - lo > 1) {
+            const u32 mid = lo + (hi - lo) / 2;
+            u32 reach = 0;
+            for (u32 b = tid; b < seen; b += QSA_THREADS) reach += sb[b] >= mid;
+#pragma unroll
+            for (u32 o = 16; o > 0; o /= 2) reach += __shfl_xor_sync(0xffffffffu, reach, o);
+            if (tid == 0) counted[0] = 0;
+            __syncthreads();
+            if (lane == 0) atomicAdd(&counted[0], reach);
+            __syncthreads();
+            if (counted[0] >= top) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            __syncthreads();
+        }
+        for (u32 b = tid; b < seen; b += QSA_THREADS) {
+            above += sb[b] > lo;
+            equal += sb[b] == lo;
+        }
+        if (tid == 0) counted[0] = counted[1] = 0;
+        __syncthreads();
+        atomicAdd(&counted[0], above);
+        atomicAdd(&counted[1], equal);
+        __syncthreads();
+        above = counted[0];
+        equal = counted[1];
+    }
+    // The bits, a word at a time; the unfinished block's is set, and the token's run ends where the token does.
+    for (u32 w = tid; w < words; w += QSA_THREADS) {
+        u32 word = 0;
+        for (u32 i = 0; i < 32; i++) {
+            const u32 b = 32 * w + i;
+            if (b == seen || (b < seen && (seen <= top || sb[b] > lo || (above + equal == top && sb[b] == lo)))) word |= 1u << i;
+        }
+        bits[w] = word;
+    }
+    // More blocks at the last score than are wanted: the lowest of them, one thread in order (seldom, and mostly scores of 0).
+    if (seen > top && above + equal > top) {
+        __syncthreads();
+        if (tid == 0) {
+            u32 left = top - above;
+            for (u32 b = 0; b < seen && left > 0; b++) {
+                if (sb[b] == lo) {
+                    bits[b / 32] |= 1u << (b % 32);
+                    left--;
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS)
+    attention_flash_d256_kept(const float* q, const u16* kc, const u16* vc, const u32* range, float* out, u32 n, u32 n_head,
+                              u32 n_head_kv, float scale2, const u32* keep, u32 words) {
+    flash<256, 256, 16, 2, true>(q, kc, vc, range, out, n, n_head, n_head_kv, scale2, 0, 0, keep, words);
 }

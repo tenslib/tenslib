@@ -41,6 +41,76 @@ impl GraphGpu for Gpu {
         Err(not_yet("latent attention on the tensor units"))
     }
 
+    fn ple_gate(
+        &self,
+        key: &GpuBuffer,
+        query: &GpuBuffer,
+        value: &GpuBuffer,
+        gated: &mut GpuBuffer,
+        n: usize,
+        shape: (usize, usize),
+    ) -> Result<()> {
+        Err(not_yet("the n-gram step"))
+    }
+
+    fn ple_conv(
+        &self,
+        full: &GpuBuffer,
+        gated: &GpuBuffer,
+        conv: &GpuVec,
+        r: &mut GpuBuffer,
+        n: usize,
+        width: usize,
+        taps: (usize, usize),
+    ) -> Result<()> {
+        Err(not_yet("the n-gram step"))
+    }
+
+    fn qsa_takes(&self) -> bool {
+        false
+    }
+
+    fn qsa_pool(
+        &self,
+        raw: &mut GpuBuffer,
+        rounded: (usize, usize),
+        from: usize,
+        out: &mut GpuBuffer,
+        blocks: usize,
+        d: usize,
+    ) -> Result<()> {
+        Err(not_yet("sparse attention on the tensor units"))
+    }
+
+    fn qsa_choose(
+        &self,
+        q: &GpuBuffer,
+        pooled: &GpuBuffer,
+        n: usize,
+        first: usize,
+        heads: (usize, usize),
+        top: usize,
+        scale: f32,
+        words: usize,
+    ) -> Result<PooledBuffer> {
+        Err(not_yet("sparse attention on the tensor units"))
+    }
+
+    fn attention_kept(
+        &self,
+        q: &GpuBuffer,
+        kc: &GpuBuffer,
+        vc: &GpuBuffer,
+        ranges: &[(usize, usize)],
+        bounds: (&GpuBuffer, usize),
+        out: &mut GpuBuffer,
+        heads: (usize, usize),
+        kq_scale: f32,
+        keep: (&GpuBuffer, usize),
+    ) -> Result<()> {
+        Err(not_yet("sparse attention on the tensor units"))
+    }
+
     fn new_kv(
         &self,
         widths: &[usize],
@@ -166,7 +236,32 @@ impl GraphGpu for Gpu {
         super::recurrent::bias_silu(self, y, b, width, count)
     }
 
-    fn hc_mean(&self, g: &GpuBuffer, out: &mut GpuBuffer, n: usize, hc: usize, d: usize, inv: f32) -> Result<()> {
+    fn hc_split(
+        &self,
+        y: &GpuBuffer,
+        lo: &mut GpuBuffer,
+        inject: &mut GpuBuffer,
+        n: usize,
+        (lr, hc): (usize, usize),
+        inv: f32,
+    ) -> Result<()> {
+        self.copy_cols(y, lr + hc, 0, 1, lo, lr, 0, lr, n, false)?;
+        self.copy_cols(y, lr + hc, lr, 1, inject, hc, 0, hc, n, false)?;
+        self.scale(inject, 0, n * hc, inv)?;
+        self.scale(lo, 0, n * lr, inv)?;
+        self.silu_inplace(lo, n * lr)
+    }
+
+    fn hc_gate_mean(
+        &self,
+        g: &mut GpuBuffer,
+        gate: &GpuBuffer,
+        out: &mut GpuBuffer,
+        n: usize,
+        (hc, d): (usize, usize),
+        inv: f32,
+    ) -> Result<()> {
+        self.sigmoid_mul(g, 0, gate, 0, n * hc * d)?;
         super::recurrent::hc_mean(self, g, out, n, hc, d, inv)
     }
 

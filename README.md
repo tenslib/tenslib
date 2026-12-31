@@ -185,10 +185,10 @@ Audio and video aren't supported yet.
 | | Exact | Fast (the default) |
 |---|---|---|
 | The same reply on every device (with the same seed) | yes, to the last bit | not always |
-| Reading a prompt on a graphics card | | 4.3 times as fast (1.0 to 8.7) |
-| Writing a reply there | | 12% faster (-1% to 63%) |
-| Reading a prompt on the processor | | 1.7 times as fast (0.9 to 2.5) |
-| Writing a reply there | | 1% faster (-2% to 13%) |
+| Reading a prompt on a graphics card | | 4.4 times as fast (1.0 to 8.7) |
+| Writing a reply there | | 13% faster (-1% to 43%) |
+| Reading a prompt on the processor | | 1.8 times as fast (0.9 to 2.7) |
+| Writing a reply there | | 2% faster (-6% to 12%) |
 
 (The middle of 26 models on a mid-range RTX 50 series GPU (16 GB), and of 8 on an 8-core 10th-generation Intel desktop CPU, with the lowest and highest.)
 <!-- speed:end -->

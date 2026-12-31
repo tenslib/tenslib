@@ -327,7 +327,7 @@ impl Model {
             if let Some(b) = by_block {
                 #[cfg(feature = "cuda")]
                 if let Some(s) = &g.streaming {
-                    s.keep_block(Some(b.keep));
+                    s.next_block(&g.gpu, (b.keep, b.spare))?;
                 }
                 if b.stop.load(std::sync::atomic::Ordering::Relaxed) {
                     return Ok(Vec::new());

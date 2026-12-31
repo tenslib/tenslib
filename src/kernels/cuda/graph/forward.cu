@@ -1102,17 +1102,33 @@ extern "C" __global__ void head_gate(float* a, const float* g, u64 count, u32 d)
 
 // ---- qwen4exp's hyper-connections (model/hyper.rs) -------------------------------------------------------------
 
-// Model::hc_mix's last step: out[t][j] = (g[t][0][j] + g[t][1][j] + ... in stream order) * inv, for `count` = tokens * d
-// outputs, g holding `hc` streams of d values per token.
-extern "C" __global__ void hc_mean(const float* g, float* out, u32 hc, u32 d, float inv, u64 count) {
+// The steps of Model::hc_mix between its two products, in one launch: of each token's lr + hc values y, times inv, the first lr
+// through silu into lo and the rest into inject. `count` = tokens * (lr + hc).
+extern "C" __global__ void hc_split(const float* y, float* lo, float* inject, u32 lr, u32 hc, float inv, u64 count) {
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) {
-        u64 t = i / d, j = i % d;
-        const float* row = g + t * hc * d + j;
-        float acc = row[0];
-        for (u32 s = 1; s < hc; s++) acc = acc + row[(u64)s * d];
-        out[i] = acc * inv;
+    if (i >= count) return;
+    u64 t = i / (lr + hc);
+    u32 j = (u32)(i % (lr + hc));
+    float v = y[i] * inv;
+    if (j < lr) {
+        lo[t * lr + j] = v / (1.0f + def_exp(-v));
+    } else {
+        inject[t * hc + j - lr] = v;
     }
+}
+
+// Model::hc_mix's last steps: the streams g times sigmoid(gate), then out[t][j] = (g[t][0][j] + g[t][1][j] + ... in stream order) * inv,
+// for `count` = tokens * d outputs, g and gate holding `hc` streams of d values per token.
+extern "C" __global__ void hc_gate_mean(const float* g, const float* gate, float* out, u32 hc, u32 d, float inv, u64 count) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    u64 first = i / d * hc * d + i % d;
+    float acc = g[first] * def_sigmoid(gate[first]);
+    for (u32 s = 1; s < hc; s++) {
+        u64 at = first + (u64)s * d;
+        acc = acc + g[at] * def_sigmoid(gate[at]);
+    }
+    out[i] = acc * inv;
 }
 
 // Model::hc_combine: every stream s of token t adds o[t] times 2 * sigmoid(inject[t][s]), in place on r (`count` =
@@ -1124,6 +1140,40 @@ extern "C" __global__ void hc_combine(float* r, const float* o, const float* inj
         float scale = 2.0f * def_sigmoid(inject[t * hc + s]);
         r[i] = r[i] + o[t * d + j] * scale;
     }
+}
+
+// FAST MODE ONLY (the dot product is summed in lanes, not in kernels::dot's groups): the gate of Model::ple_block. For stream s of
+// token t, blockIdx.x = t hc + s, a block of 128 threads: dot = key . query * scale over its d values, gate = sigmoid(sign(dot)
+// sqrt(max(|dot|, 1e-6))), and gated[t][s][i] = value[t][i] * gate.
+extern "C" __global__ void ple_gate(const float* key, const float* query, const float* value, float* gated, u32 hc, u32 d,
+                                    float scale) {
+    const u64 at = (u64)blockIdx.x * d;
+    const u32 t = blockIdx.x / hc, tid = threadIdx.x, lane = tid % 32;
+    __shared__ float part[4];
+    float dot = 0.0f;
+    for (u32 i = tid; i < d; i += 128) dot += key[at + i] * query[at + i];
+    for (u32 o = 16; o > 0; o /= 2) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    if (lane == 0) part[tid / 32] = dot;
+    __syncthreads();
+    dot = ((part[0] + part[1]) + (part[2] + part[3])) * scale;
+    const float sign = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f), size = fabsf(dot);
+    const float gate = def_sigmoid(sign * sqrtf(size > 1e-6f ? size : 1e-6f));
+    for (u32 i = tid; i < d; i += 128) gated[at + i] = value[(u64)t * d + i] * gate;
+}
+
+// Model::ple_block's convolution and sum: full holds `hist` rows of `width` values from before the call and then the call's; tap k
+// of a channel's `taps` reads the row (taps - 1 - k) * apart back; r += gated + silu(sum), `count` values.
+extern "C" __global__ void ple_conv(const float* full, const float* gated, const float* conv, float* r, u32 width, u32 taps,
+                                    u32 apart, u32 hist, u64 count) {
+    const u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const u64 t = i / width, c = i % width;
+    float sum = 0.0f;
+    for (u32 k = 0; k < taps; k++) {
+        const float v = full[(hist + t - (u64)(taps - 1 - k) * apart) * width + c] * conv[c * taps + k];
+        sum = k == 0 ? v : sum + v;
+    }
+    r[i] = r[i] + (gated[i] + sum / (1.0f + def_exp(-sum)));
 }
 
 // kernels::silu, in place: x = x / (1 + exp(-x)).
@@ -1182,6 +1232,67 @@ extern "C" __global__ void mamba2_scan(const float* xbc, const float* zx, const 
         }
         y[(u64)t * di + r] = sum + xv * d[h];
     }
+}
+
+// mamba2_scan for many tokens, heads of 64 rows and 128 state values: the same arithmetic in the same order, so the same bits, with a
+// head's state in registers from the first token to the last. Above, every token reads and writes the whole state in the GPU's
+// memory (Nemotron 3.5 Lightning: 4 MB a token and layer; 1.17 of the 2.15 s of kernels of a prompt of 3,580 tokens). A block of 64
+// threads a head, thread r its row r; the tokens' inputs come through shared memory, HELD at a time.
+#define HELD 16
+extern "C" __global__ void __launch_bounds__(64)
+    mamba2_scan_held(const float* xbc, const float* zx, const float* dt_bias, const float* a, const float* d, float* state,
+                     float* y, u32 n, u32 heads, u32 groups, u32 ch, u32 zw, u32 dt_at, u32 t0) {
+    __shared__ __align__(16) float bs[HELD][128], cs[HELD][128];
+    __shared__ float xs_in[HELD][64], step[HELD], keep[HELD];
+    const u32 r = threadIdx.x, h = blockIdx.x, di = heads * 64, g = h / (heads / groups);
+    float* home = state + (u64)h * 128 * 64 + r;
+    float st[128];
+#pragma unroll
+    for (u32 j = 0; j < 128; j++) st[j] = home[j * 64];
+    const float rate = a[h], skip = d[h];
+    const u64 b_at = di + (u64)g * 128, c_at = b_at + (u64)groups * 128;
+    for (u32 done = 0; done < n; done += HELD) {
+        const u32 now = min((u32)HELD, n - done);
+        const u64 row = (u64)(t0 + done) * ch;
+        __syncthreads();
+        // B and C of the next tokens, four values a load, and their x and steps.
+#pragma unroll
+        for (u32 i = 0; i < HELD * 128 / 4 / 64; i++) {
+            const u32 e = r + 64 * i, k = e / 32, j = 4 * (e % 32);
+            if (k < now) {
+                *(float4*)&bs[k][j] = *(const float4*)(xbc + row + (u64)k * ch + b_at + j);
+                *(float4*)&cs[k][j] = *(const float4*)(xbc + row + (u64)k * ch + c_at + j);
+            }
+        }
+#pragma unroll
+        for (u32 k = 0; k < HELD; k++)
+            if (k < now) xs_in[k][r] = xbc[row + (u64)k * ch + h * 64 + r];
+        if (r < now) {
+            const float s = def_softplus(zx[(u64)(t0 + done + r) * zw + dt_at + h] + dt_bias[h]);
+            step[r] = s;
+            keep[r] = def_exp(s * rate);
+        }
+        __syncthreads();
+        for (u32 k = 0; k < now; k++) {
+            const float decay = keep[k], xv = xs_in[k][r], xs = xv * step[k];
+            float sum = 0.0f;
+#pragma unroll
+            for (u32 j = 0; j < 128; j += 4) {
+                const float4 b = *(const float4*)&bs[k][j], c = *(const float4*)&cs[k][j];
+                st[j] = st[j] * decay + b.x * xs;
+                sum = sum + st[j] * c.x;
+                st[j + 1] = st[j + 1] * decay + b.y * xs;
+                sum = sum + st[j + 1] * c.y;
+                st[j + 2] = st[j + 2] * decay + b.z * xs;
+                sum = sum + st[j + 2] * c.z;
+                st[j + 3] = st[j + 3] * decay + b.w * xs;
+                sum = sum + st[j + 3] * c.w;
+            }
+            y[(u64)(t0 + done + k) * di + h * 64 + r] = sum + xv * skip;
+        }
+    }
+#pragma unroll
+    for (u32 j = 0; j < 128; j++) home[j * 64] = st[j];
 }
 
 // Model::linear_attention: beta = sigmoid(beta) and alpha becomes the log decay

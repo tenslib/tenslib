@@ -177,6 +177,8 @@ pub(super) struct Streaming {
 #[derive(Debug)]
 pub(super) struct KeptCopies {
     room: u64,
+    /// Bytes free besides, which the copies queued for the block after may take ([`Streaming::queue_room`]).
+    spare: u64,
     bytes: u64,
     copies: Vec<(usize, Arc<kernels::cuda::Prefetched>)>,
 }
@@ -405,18 +407,39 @@ impl Streaming {
         Ok(())
     }
 
-    /// From here on, keeps the copies taken, up to `room` bytes of them, for the other parts of a prompt read block by
+    /// From here on, keeps the copies taken, up to `room` bytes of them (and as many again as the second number in `room`
+    /// may be queued beside them, for the block after), for the other parts of a prompt read block by
     /// block, giving back those kept before (the block before's). `None` keeps none.
-    pub(super) fn keep_block(&self, room: Option<u64>) {
+    pub(super) fn keep_block(&self, room: Option<(u64, u64)>) {
         *self.kept.lock().unwrap_or_else(|e| e.into_inner()) =
-            room.map(|room| KeptCopies { room, bytes: 0, copies: Vec::new() });
+            room.map(|(room, spare)| KeptCopies { room, spare, bytes: 0, copies: Vec::new() });
+    }
+
+    /// [`Streaming::keep_block`] at the start of a block of a pass block by block, with the copies that follow queued into
+    /// the room the block before's leave: they arrive beside the work that comes before the block's experts.
+    pub(super) fn next_block(&self, gpu: &Arc<Gpu>, room: (u64, u64)) -> Result<()> {
+        self.keep_block(Some(room));
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_mut() else { return Ok(()) };
+        match self.fill(gpu, state, None) {
+            Err(error) if out_of_gpu_memory(&error) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// The bytes of copies that may be queued now: what the room for a block's kept copies has left and what is free
+    /// besides, and `ahead` at least. (`ahead` on top of the room, whatever was free: the work beside the copies ran out of
+    /// memory with GLM-4.7-Flash and 11 GiB.)
+    fn queue_room(&self) -> u64 {
+        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        self.ahead.max(kept.as_ref().map_or(0, |k| k.room.saturating_sub(k.bytes) + k.spare))
     }
 
     /// Gives back every copy kept and keeps no more in this call; whether there were any.
     fn give_up_kept(&self) -> bool {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         kept.as_mut().is_some_and(|k| {
-            (k.room, k.bytes) = (0, 0);
+            (k.room, k.spare, k.bytes) = (0, 0, 0);
             !std::mem::take(&mut k.copies).is_empty()
         })
     }
@@ -478,9 +501,10 @@ impl Streaming {
     pub(super) fn fill(&self, gpu: &Arc<Gpu>, state: &mut PrefetchState, until: Option<usize>) -> Result<()> {
         let needed = until.and_then(|key| state.order[state.next..].iter().position(|s| s.key == key));
         let must = needed.map_or(state.next, |i| state.next + i + 1);
+        let room = self.queue_room();
         while let Some(source) = state.order.get(state.next) {
             let bytes = source.len() as u64;
-            if state.next >= must && !state.queued.is_empty() && state.queued_bytes + bytes > self.ahead {
+            if state.next >= must && !state.queued.is_empty() && state.queued_bytes + bytes > room {
                 break;
             }
             let host = source.runs()?;

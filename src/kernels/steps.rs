@@ -98,6 +98,100 @@ pub(crate) trait GraphGpu {
         kq_scale: f32,
     ) -> Result<()>;
 
+    /// FAST MODE ONLY: the gate, and with it the gated embedding, of `Model::ple_block` for `n` tokens of `hc` streams of `d` values
+    /// (`shape`), into `gated`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Gpu::rms_norm`].
+    fn ple_gate(
+        &self,
+        key: &GpuBuffer,
+        query: &GpuBuffer,
+        value: &GpuBuffer,
+        gated: &mut GpuBuffer,
+        n: usize,
+        shape: (usize, usize),
+    ) -> Result<()>;
+
+    /// The convolution of `Model::ple_block` over `full` (`hist` rows of `width` values, then the call's `n`) and its sum into the
+    /// streams `r`: `taps` taps a channel, `apart` rows between them.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Gpu::rms_norm`].
+    #[allow(clippy::too_many_arguments)]
+    fn ple_conv(
+        &self,
+        full: &GpuBuffer,
+        gated: &GpuBuffer,
+        conv: &GpuVec,
+        r: &mut GpuBuffer,
+        n: usize,
+        width: usize,
+        taps: (usize, usize),
+    ) -> Result<()>;
+
+    /// Whether qwen4exp's sparse attention (QSA) runs here on the tensor cores: [`Gpu::qsa_pool`], [`Gpu::qsa_choose`] and
+    /// [`Gpu::attention_kept`], for blocks of 4 tokens and heads of 256 values.
+    fn qsa_takes(&self) -> bool;
+
+    /// FAST MODE ONLY: the raw keys of tokens rounded to F16's values in place (`count` values of `raw` from element `at`),
+    /// then the mean of each block of 4 rows of `d` values, `blocks` of them from element `from`, into `out`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Gpu::rms_norm`], and [`Error::Unsupported`] where [`Gpu::qsa_takes`] says no.
+    fn qsa_pool(
+        &self,
+        raw: &mut GpuBuffer,
+        rounded: (usize, usize),
+        from: usize,
+        out: &mut GpuBuffer,
+        blocks: usize,
+        d: usize,
+    ) -> Result<()>;
+
+    /// FAST MODE ONLY: for `n` tokens, the first at rank `first`, the blocks of 4 cached tokens each sees: of the blocks complete at
+    /// or before it the `top` whose pooled keys (`pooled`, F16 rows of `d` values) score best against its index queries
+    /// (`q`; `shape`: how many a token, of `d` values), and its own unfinished one; as bits, a row of `words` u32 a token.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Gpu::qsa_pool`].
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_choose(
+        &self,
+        q: &GpuBuffer,
+        pooled: &GpuBuffer,
+        n: usize,
+        first: usize,
+        shape: (usize, usize),
+        top: usize,
+        scale: f32,
+        words: usize,
+    ) -> Result<PooledBuffer>;
+
+    /// FAST MODE ONLY: [`Gpu::attention`] of heads of 256 values on the tensor cores, where a token sees only the blocks of 4 keys
+    /// whose bits `keep` sets ([`Gpu::qsa_choose`]).
+    ///
+    /// # Errors
+    ///
+    /// As for [`Gpu::qsa_pool`].
+    #[allow(clippy::too_many_arguments)]
+    fn attention_kept(
+        &self,
+        q: &GpuBuffer,
+        kc: &GpuBuffer,
+        vc: &GpuBuffer,
+        ranges: &[(usize, usize)],
+        bounds: (&GpuBuffer, usize),
+        out: &mut GpuBuffer,
+        heads: (usize, usize),
+        kq_scale: f32,
+        keep: (&GpuBuffer, usize),
+    ) -> Result<()>;
+
     /// A KV cache with one layer per entry of `widths`, each of that many values per token (0 for
     /// a layer that stores nothing), and room for `capacities[il]` tokens in layer il (a window layer kept to its
     /// window has fewer). `None` when it does not fit the budget.
@@ -275,13 +369,37 @@ pub(crate) trait GraphGpu {
     /// As for [`Gpu::rms_norm`].
     fn bias_silu(&self, y: &mut GpuBuffer, b: &GpuVec, width: usize, count: usize) -> Result<()>;
 
-    /// qwen4exp's mixer's mean over the streams (`Model::hc_mix`): `out[t][j]` is the sum in stream order of
-    /// `g[t][s][j]` over the `hc` streams, times `inv`, for `n` tokens of `d` values.
+    /// The steps of qwen4exp's mixer between its two products (`Model::hc_mix`): of each of `n` tokens' `lr + hc` values `y`,
+    /// times `inv`, the first `lr` through silu into `lo`, the rest into `inject`.
     ///
     /// # Errors
     ///
     /// As for [`Gpu::rms_norm`].
-    fn hc_mean(&self, g: &GpuBuffer, out: &mut GpuBuffer, n: usize, hc: usize, d: usize, inv: f32) -> Result<()>;
+    fn hc_split(
+        &self,
+        y: &GpuBuffer,
+        lo: &mut GpuBuffer,
+        inject: &mut GpuBuffer,
+        n: usize,
+        sizes: (usize, usize),
+        inv: f32,
+    ) -> Result<()>;
+
+    /// `Gpu::sigmoid_mul` of the streams `g` by `gate`, then the mean over the streams (`Model::hc_mix`): `out[t][j]`
+    /// is the sum in stream order of the gated `g[t][s][j]`, times `inv`, for `n` tokens of `(hc, d)` streams and values. What is in `g` afterwards is not defined.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Gpu::rms_norm`].
+    fn hc_gate_mean(
+        &self,
+        g: &mut GpuBuffer,
+        gate: &GpuBuffer,
+        out: &mut GpuBuffer,
+        n: usize,
+        sizes: (usize, usize),
+        inv: f32,
+    ) -> Result<()>;
 
     /// qwen4exp's `Model::hc_combine`, in place on the streams `r` (`n` tokens of `hc` streams of `d` values): stream
     /// s of token t adds `o[t]` times `2 * sigmoid(inject[t][s])`.

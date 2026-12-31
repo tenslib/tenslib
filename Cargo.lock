@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "tenslib"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "fancy-regex",
  "half",
@@ -810,9 +810,9 @@ dependencies = [
 
 [[package]]
 name = "tensmath-cuda"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0db8b5dfe379eab083ada3413acd9286afa27ff45c62cf9da0fbed0a82efd52"
+checksum = "f86f1611addf8e1694a80ba0bc99d53d25571d56007d5f46f4f09020c69e796a"
 dependencies = [
  "half",
  "libloading",

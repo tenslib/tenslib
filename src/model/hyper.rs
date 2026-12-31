@@ -228,7 +228,7 @@ impl Model {
     /// unsigned 64-bit arithmetic; each of that length's `heads_per_ngram` hash heads (length 2 first) reads row `mixed
     /// mod vocab[h] + offset[h]`.
     // UPSTREAM llama.cpp f6d944f6d5d3 src/models/qwen4exp.cpp llm_graph_input_qwen4exp_ple::set_input
-    fn ple_rows(ple: &config::PleConfig, sequence: &[u32], first: usize) -> Vec<u32> {
+    pub(super) fn ple_rows(ple: &config::PleConfig, sequence: &[u32], first: usize) -> Vec<u32> {
         let mut rows = Vec::with_capacity((sequence.len() - first) * ple.heads());
         for r in first..sequence.len() {
             let mut ctx = vec![u64::from(sequence[r])];
@@ -328,6 +328,40 @@ impl Model {
         Ok(())
     }
 
+    /// The pooled keys of every complete block of layer `il`'s raw keys (`Model::qsa_keep`), those from block `trusted` on made
+    /// again.
+    pub(super) fn pool_index_keys(&self, indexer: &Indexer, il: usize, trusted: usize, state: &mut HyperState) {
+        let c = &self.config;
+        let hyper = c.hyper.as_ref().expect("a qwen4exp model");
+        let (kp, idx_d) = (hyper.compress[il], hyper.indexer_d);
+        let keys = &state.indexer_keys[il];
+        let blocks = keys.len() / idx_d / kp;
+        // Each complete block's pooled key, made once: those kept from earlier calls are the blocks complete before a
+        // call's tokens (any after them were another sequence's, cut back), and the rest are made now.
+        let inv = 1.0 / kp as f32;
+        let pooled = &mut state.indexer_pooled[il];
+        let kept = (pooled.len() / idx_d).min(trusted);
+        pooled.truncate(kept * idx_d);
+        for b in kept..blocks {
+            let mut m = keys[b * kp * idx_d..(b * kp + 1) * idx_d].to_vec();
+            for i in 1..kp {
+                for (acc, v) in m.iter_mut().zip(&keys[(b * kp + i) * idx_d..(b * kp + i + 1) * idx_d]) {
+                    *acc += v;
+                }
+            }
+            m.iter_mut().for_each(|v| *v *= inv);
+            kernels::rms_norm(&mut m, idx_d, c.eps, &indexer.k_norm);
+            // Its first token's place, row and column included where that is a picture's.
+            // UPSTREAM llama.cpp b3c4781 src/llama-memory-hybrid-idx.cpp llama_memory_hybrid_idx_context::set_input_kpool
+            let [t, row, col, _] = state.places[b * kp];
+            let place = [[t, row, col, t]];
+            let table = kernels::rope_table_multi(&place, c.n_rot, c.rope_sections, &self.rope, c.rope_interleaved());
+            kernels::rope_apply(&mut m, &table, 1, idx_d, c.n_rot, true);
+            m.iter_mut().for_each(|v| *v = f32::from(half::f16::from_f32(*v)));
+            pooled.extend_from_slice(&m);
+        }
+    }
+
     /// QSA's selection (`qsa_keep`): for each token of the batch, the cache rows its attention reads.
     ///
     /// The tokens of a sequence form blocks of `k` consecutive
@@ -357,35 +391,10 @@ impl Model {
         // The raw keys, before any norm, rounded to F16 as the cache holds them.
         let mut raw = indexer.k_proj.apply(h, n)?;
         raw.iter_mut().for_each(|v| *v = f32::from(half::f16::from_f32(*v)));
-        let keys = &mut state.indexer_keys[il];
-        keys.extend_from_slice(&raw);
-        let total = keys.len() / idx_d;
-        let blocks = total / kp;
-        // Each complete block's pooled key, made once: those kept from earlier calls are the blocks complete before this
-        // call's tokens (any after them were another sequence's, cut back), and the rest are made now.
-        let inv = 1.0 / kp as f32;
-        let pooled = &mut state.indexer_pooled[il];
-        let kept = (pooled.len() / idx_d).min((total - n) / kp);
-        pooled.truncate(kept * idx_d);
-        for b in kept..blocks {
-            let mut m = keys[b * kp * idx_d..(b * kp + 1) * idx_d].to_vec();
-            for i in 1..kp {
-                for (acc, v) in m.iter_mut().zip(&keys[(b * kp + i) * idx_d..(b * kp + i + 1) * idx_d]) {
-                    *acc += v;
-                }
-            }
-            m.iter_mut().for_each(|v| *v *= inv);
-            kernels::rms_norm(&mut m, idx_d, c.eps, &indexer.k_norm);
-            // Its first token's place, row and column included where that is a picture's.
-            // UPSTREAM llama.cpp b3c4781 src/llama-memory-hybrid-idx.cpp llama_memory_hybrid_idx_context::set_input_kpool
-            let [t, row, col, _] = state.places[b * kp];
-            let place = [[t, row, col, t]];
-            let table = kernels::rope_table_multi(&place, c.n_rot, c.rope_sections, &self.rope, c.rope_interleaved());
-            kernels::rope_apply(&mut m, &table, 1, idx_d, c.n_rot, true);
-            m.iter_mut().for_each(|v| *v = f32::from(half::f16::from_f32(*v)));
-            pooled.extend_from_slice(&m);
-        }
-        let pooled = &*pooled;
+        state.indexer_keys[il].extend_from_slice(&raw);
+        let total = state.indexer_keys[il].len() / idx_d;
+        self.pool_index_keys(indexer, il, (total - n) / kp, state);
+        let pooled = &*state.indexer_pooled[il];
         let mut q = indexer.q_proj.apply(h, n)?;
         kernels::rms_norm(&mut q, idx_d, c.eps, &indexer.q_norm);
         let table = kernels::rope_table_multi(rope4, c.n_rot, c.rope_sections, &self.rope, c.rope_interleaved());

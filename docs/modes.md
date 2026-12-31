@@ -101,3 +101,10 @@ The result is typically within 1 part in 1,000 of exact. Over 2,745 questions ab
 This is normally worked out one token at a time, and still is on the processor, while writing, and on older cards. For prompts of 64
 tokens or more on RTX 30, 40 and 50 series cards (with 16 key heads), it's done 16 tokens at a time on the tensor cores, with each
 number split into two bfloat16 parts. That stays within 2e-6 (root mean square) of doing it a token at a time.
+
+### Qwen 4's sparse attention
+
+Ten of Qwen4-35B-A3B's layers pick 512 blocks of four earlier tokens to look at, once a conversation is longer than 2,048 tokens. For
+prompts on RTX 30 series cards and later, the card does the picking and then the attention as above; while writing, the processor picks.
+Where two blocks score almost the same, the two can pick differently. Over 12 texts of 4,096 tokens, fast mode is as close to exact as it
+was before the card did this (a KL divergence of 0.0035, and 0.0037 before).

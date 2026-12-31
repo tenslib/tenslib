@@ -255,7 +255,10 @@ impl Model {
         // scores, a row per head as long as the context will be.
         let ssm = c.ssm.map_or(0, |s| 2 * s.conv_width() + 3 * s.d_inner);
         let conv = if c.l_cache > 0 { 4 * c.n_embd } else { 0 };
-        let experts = c.n_expert_used * (2 * c.n_ff_exp + 2 * c.n_embd) + c.n_expert;
+        // The experts' inputs in 8 bits, where every product of theirs reads them so (`gpu::inputs::MoeInput`): a quarter of the
+        // values', and once a token before they are copied for its experts, which the eighth more in the plans covers.
+        let input = if self.packs_expert_inputs(n) { c.n_embd / 4 } else { c.n_embd };
+        let experts = c.n_expert_used * (2 * c.n_ff_exp + c.n_embd + input) + c.n_expert;
         // qwen4exp: the residual's streams, and the mixers' normed streams and gate, `streams * n_embd` each, and their
         // low-rank values; its QSA gathers chosen keys and values into a fixed amount besides (`fixed`).
         let (hyper, fixed) = match &c.hyper {
@@ -310,6 +313,22 @@ impl Model {
             let _ = (d, n);
             false
         }
+    }
+
+    /// Whether a call of `n` tokens hands every expert its inputs packed in 8 bits, laid out from rows packed once: the fast
+    /// mode on a GPU with the tensor-core products (which flash attention needs too), for formats that have them.
+    fn packs_expert_inputs(&self, n: usize) -> bool {
+        use tensmath::DTypeId::{GgmlQ1_0, GgmlQ2_0};
+        let packed = |l: &Linear| {
+            let dtype = l.w.dtype();
+            tensmath::packing::vec_dot_packing(dtype).is_some() && !matches!(dtype, GgmlQ1_0 | GgmlQ2_0)
+        };
+        self.config.layers.iter().all(|s| self.flash_attention(s.d, n))
+            && self.blocks.iter().all(|b| match (&b.ffn, &b.experts) {
+                (Ffn::Experts { gate, up, .. }, _) => gate.iter().chain([up]).all(packed),
+                (_, Some(ex)) => ex.gate.iter().chain([&ex.up]).all(packed),
+                _ => true,
+            })
     }
 
     /// What placement planning needs to know of this model (`crate::plan::Shape`): its matrices but the experts'

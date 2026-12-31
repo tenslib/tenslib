@@ -34,13 +34,14 @@ It isn't used, and a warning says why, when it would be slower or can't work:
 ## A Gemma 4 assistant
 
 Google makes small helper models for Gemma 4 (`google/gemma-4-E2B-it-assistant` and others). As GGUF files they're called
-`gemma4-assistant`, and some come in a model's repository as an "MTP" file. Give one as the draft (`DraftOptions`).
+`gemma4-assistant`, and some come in a model's repository as an "MTP" file. Give one of those as the draft (`DraftOptions`): Google's
+original folder can't be read yet.
 
 An assistant has no memory of its own. It looks at the big model's, along with what that model made of the last token
 (`model::Assistant`), so it's small and quick. On a graphics card, the whole of the big model must be there.
 
-gemma-4-E2B-it (Q8_0, on an RTX 5060 Ti) writes about 25% faster in fast mode with one guess at a time, and about 58% of the guesses
-are right. In exact mode it's slower.
+gemma-4-E2B-it (Q8_0, on an RTX 5060 Ti) writes 15 to 50% faster in fast mode with one or two guesses at a time, and with one, about
+60% of the guesses are right. In exact mode it's slower.
 
 ## The model's own MTP block
 
@@ -48,7 +49,7 @@ Some Qwen 3.5, 3.6 and Qwen4 files have an extra block made for guessing (multi-
 many tokens it should guess: 3 is a good choice. If the block comes as a separate file, such as `mtp-Qwen4-35B-A3B-Q8_0.gguf`, give
 that as the draft instead.
 
-Qwen3.5-4B (Q8_0, on an RTX 5060 Ti) goes from 79 tokens a second to between 91 and 140 in fast mode, depending on how predictable
+Qwen3.5-4B (Q8_0, on an RTX 5060 Ti) goes from 82 tokens a second to between 97 and 145 in fast mode, depending on how predictable
 the reply is. In exact mode it's anywhere from 10% slower to a third faster.
 
 It needs a graphics card. It isn't used when some of an MoE model's experts are in the computer's memory (Qwen4-35B-A3B on a 16 GB

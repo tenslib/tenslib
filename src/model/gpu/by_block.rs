@@ -72,6 +72,8 @@ struct Fitting {
     tokens: usize,
     /// The bytes of a block's copies there is room to keep.
     keep: u64,
+    /// The bytes free besides, for copies of the block after, a block's at most.
+    spare: u64,
     /// What a block's copies come to, as a share of those of the same tokens in calls: what is kept (taken as
     /// [`UNSURE_BYTES`] less than there is room for) is copied once, the rest for every part.
     copied: f64,
@@ -135,12 +137,17 @@ impl Model {
         // (`Gpu::hold_working_memory`) is let go only where the room is not there without it, with what the pools keep.
         let free = || gpu.info().free_bytes.unwrap_or(0);
         let mut chosen = self.parts_that_fit(streaming, cache, tokens.len(), part, missing, free());
+        // What the pools keep from the calls before goes first where it leaves no room for the next block's copies.
+        if chosen.as_ref().is_none_or(|c| c.spare < missing) {
+            gpu.trim_pools();
+            chosen = self.parts_that_fit(streaming, cache, tokens.len(), part, missing, free());
+        }
         if chosen.as_ref().is_none_or(|c| c.keep < missing || c.parts.len() > 1 && c.parts[0].1 < part) {
             gpu.give_up_held();
             gpu.trim_pools();
             chosen = self.parts_that_fit(streaming, cache, tokens.len(), part, missing, free());
         }
-        let Some(Fitting { parts, tokens: n, keep, .. }) = chosen.filter(|c| c.copied <= COPIED_AT_MOST) else {
+        let Some(Fitting { parts, tokens: n, keep, spare, .. }) = chosen.filter(|c| c.copied <= COPIED_AT_MOST) else {
             log::debug!("the prompt is read in calls: there is too little room to keep a block's copies");
             return ReadByBlock::NotHere;
         };
@@ -158,9 +165,9 @@ impl Model {
         let inside = checkpoint_at.is_some_and(|at| cache.checkpoint_within(at));
         let touched = cache.has_recurrent_state() || moves.iter().any(|m| m.1 > 0);
         let base = moves.last().map_or(0, |m| m.2);
-        let plan = ByBlock { parts, moves, keep, stop };
+        let plan = ByBlock { parts, moves, keep, spare, stop };
         if self.copy_room > 0 {
-            gpu.set_staging_budget(self.copy_room + keep);
+            gpu.set_staging_budget(self.copy_room + keep + spare);
         }
         let rows = crate::model::Rows::Tokens(&tokens[..n]);
         // qwen4exp's state on the CPU, lent to the pass as `Model::forward` lends it: each part of a block takes it as the
@@ -212,8 +219,8 @@ impl Model {
     }
 
     /// How the first of `tokens` tokens are cut so that `free` bytes of the GPU hold a part's working memory and a
-    /// block's copies (`missing` bytes): in parts of `part` tokens, or of a half or a quarter of that where they do
-    /// not. With the copies made once, smaller parts cost little. The cut that copies the least; `None` for fewer than
+    /// block's copies (`missing` bytes): in parts of `part` tokens, or of three quarters, a half or a quarter of that where they
+    /// do not. With the copies made once, smaller parts cost little. The cut that copies the least; `None` for fewer than
     /// two parts.
     fn parts_that_fit(
         &self,
@@ -228,7 +235,7 @@ impl Model {
         let start = cache.len();
         let mut best: Option<Fitting> = None;
         let states = self.state_bytes();
-        let sizes = [part, part.div_ceil(2), part.div_ceil(4)];
+        let sizes = [part, (3 * part).div_ceil(4), part.div_ceil(2), part.div_ceil(4)];
         for (size, state) in sizes.into_iter().flat_map(|size| states.iter().map(move |&state| (size, state))) {
             if size != part && size < copy_from.max(SHORTEST_PART) {
                 break;
@@ -238,6 +245,7 @@ impl Model {
                 continue;
             }
             let n = parts.iter().map(|p| p.1).sum::<usize>();
+            let size = parts[0].1;
             let ffn = self.ffn_tokens_within(size, start + n).unwrap_or(size);
             // An eighth more for the pools' size classes, which round up by a quarter at most.
             let working = (self.call_bytes(size, ffn, start + n) as u64).min(PROMPT_WORKING);
@@ -248,6 +256,7 @@ impl Model {
                 + SPARE_BYTES;
             let keep = free.saturating_sub(needs).min(missing);
             let sure = free.saturating_sub(needs + UNSURE_BYTES).min(missing);
+            let spare = free.saturating_sub(needs + keep + UNSURE_BYTES).min(missing);
             let copied = copied_share(sure, missing, parts.len(), n.div_ceil(part));
             log::debug!(
                 "{n} tokens of a prompt in {} parts of {size}: {} of {} MiB of a block's copies could be kept ({} MiB \
@@ -259,9 +268,11 @@ impl Model {
                 needs >> 20
             );
             if best.as_ref().is_none_or(|b| copied < b.copied) {
-                best = Some(Fitting { parts, tokens: n, keep, copied });
+                best = Some(Fitting { parts, tokens: n, keep, spare, copied });
             }
-            if keep == missing {
+            // Everything kept, and as many tokens as a pass takes at most: nothing smaller is better. (Kept, but in a pass of half the
+            // tokens: a smaller part may keep it for all of them. Qwen4-35B-A3B, 15 GiB, read 3,874 tokens in two passes for 5 MiB.)
+            if keep == missing && state == states[0] {
                 break;
             }
         }
@@ -273,6 +284,12 @@ impl Model {
     /// left to a call of its own.
     fn parts_of(&self, tokens: usize, size: usize, copy_from: usize, state: usize) -> Vec<(usize, usize)> {
         let most = (state / (4 * self.residual_width() * size.max(1))).max(1);
+        // All of the tokens where they fit: the parts of one size, as calls are, not full ones and what is left over (242 of
+        // Qwen3.5-35B-A3B's 3,887 tokens after five parts of 729, which were a call of their own and copied everything again).
+        let size = match tokens.div_ceil(size.max(1)) {
+            count if count > 0 && count <= most => tokens.div_ceil(count),
+            _ => size,
+        };
         let mut parts: Vec<(usize, usize)> =
             (0..tokens).step_by(size.max(1)).take(most).map(|at| (at, size.min(tokens - at))).collect();
         while parts.last().is_some_and(|&(_, n)| n < copy_from) {

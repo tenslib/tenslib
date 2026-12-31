@@ -1,9 +1,11 @@
 # The check for each push to main and each pull request: `make check` (formatting, the ASCII rule, clippy, the docs and the
-# tests, with and without the `cuda` feature, which builds without a GPU or the CUDA toolkit) on Linux and on macOS;
-# clippy and the tests on Windows.
+# tests, with and without the `cuda` feature, which builds without a GPU or the CUDA toolkit) on Linux; clippy and the
+# tests on Windows.
 #
 # The compiler is the one rust-toolchain.toml names, installed by rustup, which the runners have.
-# (macOS runs for pull requests only, not for the push of main: the matrix below says why.)
+#
+# macOS only when asked for (Actions, "check", "Run workflow", and the branch): GitHub often has no macOS machine free, and the
+# job is then cancelled after 15 minutes. `make check` is run on a Mac before every release.
 name: check
 on:
   push:
@@ -11,19 +13,18 @@ on:
     # second check of the same commit).
     branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   check:
     strategy:
       fail-fast: false
       matrix:
-        # macOS on pull requests only: the push of main that follows a release's pull request is the same commit, and
-        # its second macOS run waited in GitHub's queue (the macOS make check is also run before a release).
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -37,6 +38,7 @@ jobs:
   windows:
     # Windows, which make check's shell rules do not run on: clippy and the tests, with and without the `cuda`
     # feature, as make check runs them on Linux and macOS.
+    if: github.event_name != 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -55,6 +57,7 @@ jobs:
           cargo test --workspace --all-features --no-fail-fast
   rust-version:
     # The oldest compiler Cargo.toml's rust-version promises: the tests must pass on it too.
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

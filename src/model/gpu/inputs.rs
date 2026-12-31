@@ -281,6 +281,11 @@ pub(super) fn products_one_merged(
 /// products read it as it is.
 pub(super) struct MoeInput<'a> {
     pub(super) x: &'a crate::kernels::gpu::GpuBuffer,
+    /// The rows of `x`, and where each row of the input is among them: u32 from the start of the buffer, each token's row
+    /// once for each of its experts. None where `x` is the input as it is.
+    pub(super) of: Option<(usize, &'a crate::kernels::gpu::GpuBuffer)>,
+    /// `x` laid out row by row as `of` says, for the products that read it as it is.
+    pub(super) laid: Option<crate::kernels::gpu::pool::PooledBuffer>,
     pub(super) rows: usize,
     pub(super) cols: usize,
     pub(super) fast: bool,
@@ -299,6 +304,8 @@ impl<'a> MoeInput<'a> {
     pub(super) fn new(x: &'a crate::kernels::gpu::GpuBuffer, rows: usize, cols: usize, fast: bool, fp4: bool) -> Self {
         MoeInput {
             x,
+            of: None,
+            laid: None,
             rows,
             cols,
             fast,
@@ -309,6 +316,53 @@ impl<'a> MoeInput<'a> {
             q8_1: None,
             rewritten: Vec::new(),
         }
+    }
+
+    /// The input whose row r is row `idx[r]` of the `n` rows of `x`: a token's values are packed once, and the packed
+    /// row copied for each of its experts, the bytes of packing each copy. (Copying first took 8 times the packing and 4
+    /// times the memory for Qwen3-30B-A3B's 8 experts a token.)
+    pub(super) fn gathered(
+        x: &'a crate::kernels::gpu::GpuBuffer,
+        n: usize,
+        idx: &'a crate::kernels::gpu::GpuBuffer,
+        rows: usize,
+        cols: usize,
+        fast: bool,
+        fp4: bool,
+    ) -> Self {
+        MoeInput { of: Some((n, idx)), ..MoeInput::new(x, rows, cols, fast, fp4) }
+    }
+
+    /// Lays the input out row by row, if it is not and has to be.
+    fn lay(&mut self, gpu: &Gpu) -> Result<()> {
+        if let (Some((n, idx)), None) = (self.of, &self.laid) {
+            let mut laid = gpu.scratch(self.rows * self.cols)?;
+            gpu.gather_rows(self.x, laid.buffer_mut(), idx, 0, self.rows, self.cols, n)?;
+            self.laid = Some(laid);
+        }
+        Ok(())
+    }
+
+    fn pack(&mut self, gpu: &Gpu, packing: kernels::gpu::Packing) -> Result<kernels::gpu::Packed> {
+        #[cfg(feature = "cuda")]
+        if let (Some((n, idx)), None) = (self.of, &self.laid) {
+            let once = gpu.pack(self.x, 0, n, self.cols, packing)?;
+            return Ok(gpu.gather_packed(&once, idx, 0, self.rows)?);
+        }
+        self.lay(gpu)?;
+        let x = self.laid.as_ref().map_or(self.x, |l| l.buffer());
+        Ok(gpu.pack(x, 0, self.rows, self.cols, packing)?)
+    }
+
+    fn pack_fp4(&mut self, gpu: &Gpu, dtype: tensmath::DTypeId) -> Result<crate::kernels::gpu::PackedFp4> {
+        #[cfg(feature = "cuda")]
+        if let (Some((n, idx)), None) = (self.of, &self.laid) {
+            let once = gpu.pack_fp4(self.x, 0, n, self.cols, dtype)?;
+            return Ok(gpu.gather_packed_fp4(&once, idx, 0, self.rows)?);
+        }
+        self.lay(gpu)?;
+        let x = self.laid.as_ref().map_or(self.x, |l| l.buffer());
+        Ok(gpu.pack_fp4(x, 0, self.rows, self.cols, dtype)?)
     }
 
     /// The products of `w`'s experts with this input, run by run: [`Gpu::products_moe_fp4`] in the 4-bit prompt
@@ -335,7 +389,7 @@ impl<'a> MoeInput<'a> {
         if self.fp4 && a4 && gpu.fp4_covers(w) {
             let dtype = w.dtype();
             if !self.fp4_packed.iter().any(|p| p.dtype() == dtype) {
-                let packed = gpu.pack_fp4(self.x, 0, self.rows, self.cols, dtype)?;
+                let packed = self.pack_fp4(gpu, dtype)?;
                 self.fp4_packed.push(packed);
             }
             let packed = self.fp4_packed.iter().find(|p| p.dtype() == dtype).expect("packed above");
@@ -358,13 +412,19 @@ impl<'a> MoeInput<'a> {
         if self.fast
             && let Some(packing) = w.fast_packing()
         {
+            let made = match packing {
+                kernels::gpu::Packing::Q8_0 => self.q8_0.is_some(),
+                kernels::gpu::Packing::Q8K => self.q8k.is_some(),
+                kernels::gpu::Packing::Q8_1 => self.q8_1.is_some(),
+            };
+            let new = if made { None } else { Some(self.pack(gpu, packing)?) };
             let slot = match packing {
                 kernels::gpu::Packing::Q8_0 => &mut self.q8_0,
                 kernels::gpu::Packing::Q8K => &mut self.q8k,
                 kernels::gpu::Packing::Q8_1 => &mut self.q8_1,
             };
-            if slot.is_none() {
-                *slot = Some(gpu.pack(self.x, 0, self.rows, self.cols, packing)?);
+            if new.is_some() {
+                *slot = new;
             }
             let packed = slot.as_ref().expect("packed above");
             return Ok(gpu.products_moe_fast(
@@ -383,13 +443,15 @@ impl<'a> MoeInput<'a> {
                 affine,
             )?);
         }
+        self.lay(gpu)?;
+        let x = self.laid.as_ref().map_or(self.x, |l| l.buffer());
         if self.fast
             && let Some(rewrite) = w.fast_rewrite()
         {
             // As llama.cpp's CPU backend does: BF16 weights' activations rounded to bfloat16 first; those of
             // formats packed without integer kernels packed and dequantised.
             if !self.rewritten.iter().any(|(r, _)| *r == rewrite) {
-                let made = gpu.rewrite(self.x, 0, self.rows, self.cols, rewrite)?;
+                let made = gpu.rewrite(x, 0, self.rows, self.cols, rewrite)?;
                 self.rewritten.push((rewrite, made));
             }
             let rounded = self.rewritten.iter().find(|(r, _)| *r == rewrite).expect("made above").1.buffer();
@@ -418,7 +480,7 @@ impl<'a> MoeInput<'a> {
             runs,
             table,
             runs_at,
-            self.x,
+            x,
             dst,
             ld,
             scales,

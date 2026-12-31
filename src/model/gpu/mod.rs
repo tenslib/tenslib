@@ -101,11 +101,15 @@ mod nemotron;
 #[allow(unsafe_code)]
 #[cfg(feature = "cuda")]
 mod streaming;
+use ffn::Begun;
 use inputs::*;
 #[cfg(feature = "cuda")]
 use streaming::*;
 #[cfg(feature = "cuda")]
 pub(super) use streaming::{expert_slices, streaming_ahead};
+
+/// Up to how many tokens a gated attention's queries and gates are laid out together, in memory of their own.
+const GATES_AT_ONCE: usize = 16;
 
 /// Makes the store of a block's experts, from their gate (where they have one), up and down, and whether gate and up are one
 /// tensor; `None` for experts on the GPU, or that no store can serve.
@@ -125,6 +129,9 @@ pub(super) struct ByBlock<'a> {
     /// The bytes of a block's copies kept for the parts after the first.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     keep: u64,
+    /// The bytes free besides, into which the next block's copies are queued while this one's are in use.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    spare: u64,
     /// Looked at before every block: the pass ends there with nothing when it is set.
     stop: &'a std::sync::atomic::AtomicBool,
 }
@@ -1322,6 +1329,11 @@ impl Model {
         let (conv_at, matrices_at) = kv.saved_offsets();
         let kv = &mut *kv;
 
+        // qwen4exp's sparse attention on the GPU, where this call has it there.
+        let shortest = by_block.map_or(n, |b| b.parts.iter().map(|p| p.1).min().unwrap_or(0));
+        let mut qsa_pass = self.qsa_pass(gpu, start, whole, shortest, kv.types)?;
+        let mut qsa_later = hyper::QsaLater::new(self.hyper.as_deref(), by_block.is_none());
+        let mut ple_pass = hyper::PlePass::default();
         // Whether the last block's second residual, x += o, is still to add (see the end of the loop).
         let mut residual_to_add = false;
         // The tokens still in the pass, and how many before them have left it: all of them and none, until
@@ -1350,12 +1362,42 @@ impl Model {
             if by_block.is_some()
                 && let Some(s) = &g.streaming
             {
-                s.keep_block(by_block.map(|b| b.keep));
+                match by_block {
+                    Some(b) => s.next_block(&g.gpu, (b.keep, b.spare))?,
+                    None => s.keep_block(None),
+                }
             }
             if by_block.is_some_and(|b| b.stop.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Ok((Vec::new(), Vec::new()));
             }
-            for part in 0..n_parts {
+            // A prompt's parts go through a block whose experts are copied in half by half: every part through its token
+            // mixer, which needs none of them and beside which they arrive, then every part through its experts. A part's
+            // mixer reads nothing of another part's feed-forward, so the values are the same. (Not the block that goes on
+            // with the last tokens alone, nor those with steps of a few families after the feed-forward.)
+            let halves = n_parts > 1
+                && Some(il) != c.last_token_from()
+                && (matches!(block.ffn, Ffn::Experts { .. }) || block.experts.is_some())
+                && block.per_layer.is_none()
+                && c.residual_scale == 0.0
+                && deepstack.is_none();
+            for (second, part) in (0..=usize::from(halves)).flat_map(|s| (0..n_parts).map(move |p| (s == 1, p))) {
+                if second {
+                    (skip, n) = by_block.expect("parts are a pass's block by block").parts[part];
+                    std::mem::swap(&mut x_gpu, &mut xs[part]);
+                    let bufs = (&mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o);
+                    if self.hyper.is_some() {
+                        self.hyper_feed_forward_gpu(gpu, g, block, gb, bufs, n, il, None)?;
+                    } else {
+                        let (x, h, by, gt, up, o) = bufs;
+                        self.feed_forward_on_gpu(gpu, block, gb, x, h, by, gt, up, o, n, il, Begun::Added)?;
+                        gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
+                        if let Some(s) = block.out_scale {
+                            gpu.scale(x_gpu.buffer_mut(), 0, n * embd, s)?;
+                        }
+                    }
+                    std::mem::swap(&mut x_gpu, &mut xs[part]);
+                    continue;
+                }
                 if let Some(b) = by_block {
                     (skip, n) = b.parts[part];
                     std::mem::swap(&mut x_gpu, &mut xs[part]);
@@ -1446,7 +1488,14 @@ impl Model {
                         if let Some(ple) = &hb.ple {
                             let state = hyper_state.as_deref_mut().expect("qwen4exp's state is lent to the GPU pass");
                             let tokens = &tokens[skip..skip + n];
-                            self.ple_gpu(gpu, hw, ple, x_gpu.buffer_mut(), tokens, state)?;
+                            match gh.ple.as_ref().filter(|_| qsa_pass.is_some()) {
+                                Some(vectors) => {
+                                    let ple = (&**hw, ple, vectors);
+                                    let (r, end) = (x_gpu.buffer_mut(), start + whole);
+                                    self.ple_on_gpu(gpu, &mut ple_pass, ple, r, tokens, end, state)?;
+                                }
+                                None => self.ple_gpu(gpu, hw, ple, x_gpu.buffer_mut(), tokens, state)?,
+                            }
                         }
                         let mut inj = gpu.scratch(n * streams)?;
                         let (r, mix) = (x_gpu.buffer(), &hb.attn);
@@ -1514,8 +1563,23 @@ impl Model {
                                 gpu.head_gate(a2.buffer_mut(), gate.buffer(), n * c.n_head * ml.d_v, ml.d_v)?;
                             }
                             self.linear_on_gpu(gpu, &m.attn_out, &gb.attn_out, a2.buffer(), n, o.buffer_mut(), 0, 0)?;
+                            if halves {
+                                gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
+                                break 'part;
+                            }
                             self.feed_forward_on_gpu(
-                                gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
+                                gpu,
+                                block,
+                                gb,
+                                &mut x_gpu,
+                                &mut h,
+                                &mut by,
+                                &mut gt,
+                                &mut up,
+                                &mut o,
+                                n,
+                                il,
+                                Begun::No,
                             )?;
                             residual_to_add = true;
                             break 'part;
@@ -1636,12 +1700,31 @@ impl Model {
                                 gpu.rms_norm_in_place(o.buffer_mut(), 0, norm, n, embd, c.eps)?;
                             }
                             if let Some(inj) = inject_attn.take() {
+                                if halves {
+                                    gpu.hc_combine(x_gpu.buffer_mut(), o.buffer(), inj.buffer(), n, streams, embd)?;
+                                    break 'part;
+                                }
                                 let bufs = (&mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o);
-                                self.hyper_feed_forward_gpu(gpu, g, block, gb, bufs, n, il, inj)?;
+                                self.hyper_feed_forward_gpu(gpu, g, block, gb, bufs, n, il, Some(inj))?;
+                                break 'part;
+                            }
+                            if halves {
+                                gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
                                 break 'part;
                             }
                             self.feed_forward_on_gpu(
-                                gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
+                                gpu,
+                                block,
+                                gb,
+                                &mut x_gpu,
+                                &mut h,
+                                &mut by,
+                                &mut gt,
+                                &mut up,
+                                &mut o,
+                                n,
+                                il,
+                                Begun::No,
                             )?;
                             residual_to_add = true;
                             break 'part;
@@ -1751,8 +1834,23 @@ impl Model {
                             gpu.rms_norm_in_place(lin_out.buffer_mut(), 0, &lin.norm, n * heads, ds, c.eps)?;
                             gpu.sigmoid_mul(lin_out.buffer_mut(), 0, z.buffer(), 0, n * hs)?;
                             self.linear_on_gpu(gpu, &kda.out, &gb.attn_out, lin_out.buffer(), n, o.buffer_mut(), 0, 0)?;
+                            if halves {
+                                gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
+                                break 'part;
+                            }
                             self.feed_forward_on_gpu(
-                                gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
+                                gpu,
+                                block,
+                                gb,
+                                &mut x_gpu,
+                                &mut h,
+                                &mut by,
+                                &mut gt,
+                                &mut up,
+                                &mut o,
+                                n,
+                                il,
+                                Begun::No,
                             )?;
                             residual_to_add = true;
                             break 'part;
@@ -1840,8 +1938,23 @@ impl Model {
                             if let Some(norm) = &gb.post_attn_norm {
                                 gpu.rms_norm_in_place(o.buffer_mut(), 0, norm, n, embd, c.eps)?;
                             }
+                            if halves {
+                                gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
+                                break 'part;
+                            }
                             self.feed_forward_on_gpu(
-                                gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
+                                gpu,
+                                block,
+                                gb,
+                                &mut x_gpu,
+                                &mut h,
+                                &mut by,
+                                &mut gt,
+                                &mut up,
+                                &mut o,
+                                n,
+                                il,
+                                Begun::No,
                             )?;
                             residual_to_add = true;
                             break 'part;
@@ -2000,7 +2113,17 @@ impl Model {
                             (0, 0, affine, s, bias)
                         }
                     };
-                    if gated {
+                    if gated && n <= GATES_AT_ONCE {
+                        // Every head's query and gate laid out in one launch, then the two parted: three launches for the
+                        // 2 n_head below, which one token spent 0.4 ms on in Qwen4-35B-A3B's ten attention blocks.
+                        let both = 2 * qw;
+                        let mut pairs = gpu.scratch(n * both)?;
+                        let (from, to) = (by.buffer(), pairs.buffer_mut());
+                        gpu.finish(from, q_src_at, to, 0, q_bias, n, both, q_first, both, q_affine, q_scale_value)?;
+                        let heads = n * c.n_head;
+                        gpu.copy_cols(pairs.buffer(), 2 * d, 0, 1, q.buffer_mut(), d, 0, d, heads, false)?;
+                        gpu.copy_cols(pairs.buffer(), 2 * d, d, 1, gate.buffer_mut(), d, 0, d, heads, false)?;
+                    } else if gated {
                         for head in 0..c.n_head {
                             let first = q_first + 2 * d * head;
                             gpu.finish(
@@ -2188,7 +2311,40 @@ impl Model {
                             let caches = (&kv.k[source], &kv.v[source]);
                             let (hb, qb, sizes) = (h.buffer(), q.buffer(), (il, n, cached));
                             let (a, rope4) = (a.buffer_mut(), &rope4[skip..skip + n]);
-                            self.qsa_attention_gpu(gpu, indexer, hb, qb, caches, a, sizes, rope4, state, kq_scale)?
+                            let norms = g.hyper.as_ref().and_then(|gh| gh.indexers[il].as_ref());
+                            match (&mut qsa_pass, norms) {
+                                (Some(pass), Some(norms)) => {
+                                    let (indexer, at) = ((indexer, norms), (il, start + skip));
+                                    let tables = (cs.buffer(), cs_at, bounds_at);
+                                    self.qsa_on_gpu(
+                                        gpu,
+                                        pass,
+                                        indexer,
+                                        hb,
+                                        qb,
+                                        caches,
+                                        a,
+                                        at,
+                                        block_ranges,
+                                        tables,
+                                        state,
+                                        kq_scale,
+                                    )?
+                                }
+                                _ => self.qsa_attention_gpu(
+                                    gpu,
+                                    indexer,
+                                    hb,
+                                    qb,
+                                    caches,
+                                    a,
+                                    sizes,
+                                    rope4,
+                                    state,
+                                    kq_scale,
+                                    &mut qsa_later,
+                                )?,
+                            }
                         }
                         None => false,
                     };
@@ -2239,12 +2395,31 @@ impl Model {
                         gpu.scale(o.buffer_mut(), 0, n * embd, c.residual_scale)?;
                     }
                     if let Some(inj) = inject_attn.take() {
+                        if halves {
+                            gpu.hc_combine(x_gpu.buffer_mut(), o.buffer(), inj.buffer(), n, streams, embd)?;
+                            break 'part;
+                        }
                         let bufs = (&mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o);
-                        self.hyper_feed_forward_gpu(gpu, g, block, gb, bufs, n, il, inj)?;
+                        self.hyper_feed_forward_gpu(gpu, g, block, gb, bufs, n, il, Some(inj))?;
+                        break 'part;
+                    }
+                    if halves {
+                        gpu.add(x_gpu.buffer_mut(), 0, o.buffer(), 0, n * embd)?;
                         break 'part;
                     }
                     self.feed_forward_on_gpu(
-                        gpu, block, gb, &mut x_gpu, &mut h, &mut by, &mut gt, &mut up, &mut o, n, il, false,
+                        gpu,
+                        block,
+                        gb,
+                        &mut x_gpu,
+                        &mut h,
+                        &mut by,
+                        &mut gt,
+                        &mut up,
+                        &mut o,
+                        n,
+                        il,
+                        Begun::No,
                     )?;
                     if c.residual_scale != 0.0 {
                         gpu.scale(o.buffer_mut(), 0, n * embd, c.residual_scale)?;
@@ -2291,6 +2466,12 @@ impl Model {
                     }
                     std::mem::swap(&mut x_gpu, &mut xs[part]);
                 }
+            }
+        }
+        if let Some(state) = hyper_state {
+            match &qsa_pass {
+                Some(pass) => self.qsa_pass_done(gpu, pass, state)?,
+                None => self.qsa_later_done(gpu, &qsa_later, state)?,
             }
         }
         if let Some(mut last) = xs.pop() {
