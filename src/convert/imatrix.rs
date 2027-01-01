@@ -16,6 +16,14 @@
 //!   ne0 weights for each matrix (expert) of W, or none
 //! ```
 //!
+//! ## Directions
+//!
+//! A GGUF matrix may also hold, for a weight matrix W, `W.in_directions` [ne0, 1 + k] in F16: this library's own addition, which llama-quantize passes
+//! over. It says how W's inputs move together: for each column, the share of its size that is its own, then its `k` values of the directions
+//! (tensmath's `quant::correct`, whose sizes are the roots of the weights above). IQ4_NL and Q2_0 tensors are then written with each
+//! value corrected for the errors already made in its row. Matrices that multiply the same inputs (a block's queries, keys and values) have the same
+//! sums, and one of them holding the directions serves them all.
+//!
 //! ## Not done here
 //!
 //! - Computing a matrix from a model's own pass (llama-imatrix's work).
@@ -32,12 +40,15 @@ use crate::canonical::TypedValue;
 use crate::dtype::DTypeId;
 use crate::error::{Error, Result};
 use crate::formats::policy::ReadOptions;
+use crate::quant::correct::InputDirections;
 
 /// An importance matrix: for each weight tensor it covers, the weights of its columns, `ne0` for each of its matrices
 /// (experts) in order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportanceMatrix {
     values: BTreeMap<String, Vec<f32>>,
+    /// By weight tensor: `1 + k` values a column, its own share and its directions.
+    directions: BTreeMap<String, Vec<f32>>,
     /// The texts it was computed from (the GGUF form's `imatrix.datasets`; the `.dat` form's one name, if any).
     pub datasets: Vec<String>,
     /// The number of chunks of text it was computed from, where the file says.
@@ -59,7 +70,7 @@ impl ImportanceMatrix {
     /// [`Error::Io`] if it cannot be read; [`Error::Malformed`] where llama-quantize refuses the file: a GGUF matrix
     /// without its `imatrix.datasets`, `imatrix.chunk_count` and `imatrix.chunk_size` keys, an entry without both sums
     /// and counts in F32, sums of another size than `in_sum2`'s, a `.dat` file that ends early or holds no entry, or a
-    /// value that is not finite.
+    /// value that is not finite; and directions that are not F16, not of their entry's columns, or of an entry of several matrices.
     pub fn read(path: &Path) -> Result<ImportanceMatrix> {
         let bytes = std::fs::read(path).map_err(|source| Error::Io { path: path.to_path_buf(), source })?;
         let m = if bytes.starts_with(b"GGUF") { Self::read_gguf(path)? } else { Self::read_dat(path, &bytes)? };
@@ -78,7 +89,24 @@ impl ImportanceMatrix {
         }
         // name -> (in_sum, in_sum2, counts), each (type, values); a tensor name's suffix tested in the reader's order.
         let mut groups: BTreeMap<String, [Option<Part>; 3]> = BTreeMap::new();
+        let mut directions = BTreeMap::new();
         for t in &file.tensors {
+            if let Some(base) = t.name.strip_suffix(".in_directions").filter(|b| !b.is_empty()) {
+                let mut values = Vec::new();
+                match (t.dtype, t.shape.as_slice()) {
+                    (DTypeId::Float16, &[_, n]) if n >= 2 => {
+                        crate::dtype::to_f32(t.dtype, t.data.bytes()?, &mut values)?
+                    }
+                    _ => {
+                        return Err(malformed(
+                            path,
+                            format!("the directions for {base} must be F16, two values a column or more"),
+                        ));
+                    }
+                }
+                directions.insert(base.to_string(), (t.shape[0] as usize, values));
+                continue;
+            }
             let slot = [".in_sum", ".in_sum2", ".counts", ".stats"]
                 .iter()
                 .position(|s| t.name.ends_with(s) && t.name.len() > s.len())
@@ -122,12 +150,23 @@ impl ImportanceMatrix {
             }
             values.insert(name, v);
         }
+        let mut kept = BTreeMap::new();
+        for (name, (columns, v)) in directions {
+            if values.get(&name).is_none_or(|w| w.len() != columns) {
+                return Err(malformed(path, format!("the directions for {name} are not of its entry's columns")));
+            }
+            // The own shares and the directions, checked as they will be used.
+            if v.iter().any(|x| !x.is_finite()) || v.iter().step_by(v.len() / columns).any(|&own| own < 0.0) {
+                return Err(malformed(path, format!("the directions for {name} hold a value that cannot be")));
+            }
+            kept.insert(name, v);
+        }
         let datasets = match file.metadata.get("imatrix.datasets") {
             Some(TypedValue::Array(crate::canonical::ArrayValue::String(d))) => d.clone(),
             _ => Vec::new(),
         };
         let chunks = file.metadata.get("imatrix.chunk_count").and_then(TypedValue::as_u64);
-        Ok(ImportanceMatrix { values, datasets, chunks })
+        Ok(ImportanceMatrix { values, directions: kept, datasets, chunks })
     }
 
     fn read_dat(path: &Path, b: &[u8]) -> Result<ImportanceMatrix> {
@@ -171,7 +210,7 @@ impl ImportanceMatrix {
                 datasets.push(String::from_utf8_lossy(raw).into_owned());
             }
         }
-        Ok(ImportanceMatrix { values, datasets, chunks })
+        Ok(ImportanceMatrix { values, directions: BTreeMap::new(), datasets, chunks })
     }
 
     /// The number of tensors it covers.
@@ -182,6 +221,31 @@ impl ImportanceMatrix {
     /// Whether it covers no tensor.
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// The number of tensors it holds directions of their own for.
+    pub fn directions_len(&self) -> usize {
+        self.directions.len()
+    }
+
+    /// How the inputs of the tensor `name` of `shape` (outermost first) move together, for tensmath's `quantize_corrected_into`: its own directions, or those of another
+    /// tensor with the same weights, which multiplies the same inputs; `None` where there are none, or the tensor is not one matrix.
+    ///
+    /// # Errors
+    ///
+    /// As for [`ImportanceMatrix::weights_for`].
+    pub fn directions_for(&self, name: &str, shape: &[u64]) -> Result<Option<InputDirections>> {
+        if self.directions.is_empty() || shape.len() != 2 {
+            return Ok(None);
+        }
+        let Some(weights) = self.weights_for(name, shape)? else { return Ok(None) };
+        let same = || self.directions.iter().find(|(other, _)| self.values.get(*other).is_some_and(|w| w == weights));
+        let Some(v) = self.directions.get(name).or_else(|| same().map(|(_, v)| v)) else { return Ok(None) };
+        let per_column = v.len() / weights.len();
+        let sizes: Vec<f32> = weights.iter().map(|w| w.max(0.0).sqrt()).collect();
+        let own: Vec<f32> = v.iter().step_by(per_column).copied().collect();
+        let directions: Vec<f32> = v.chunks_exact(per_column).flat_map(|c| &c[1..]).copied().collect();
+        Ok(Some(InputDirections::new(&sizes, &own, &directions)?))
     }
 
     /// The weights for the tensor `name` of `shape` (outermost first: rows last but one): its entry, which must hold
@@ -267,6 +331,64 @@ mod tests {
         let path = temp("nokeys");
         gguf(&path, false);
         assert!(matches!(ImportanceMatrix::read(&path), Err(Error::Malformed { .. })));
+    }
+
+    /// Directions are read with their entry, serve another tensor with the same sums, and are refused where they do not fit.
+    #[test]
+    fn directions_go_to_every_matrix_of_the_same_inputs() {
+        let write = |name: &str, columns: u64, dtype: DTypeId, own: f32| {
+            let path = temp(name);
+            let mut m = Metadata::new();
+            m.insert("imatrix.datasets".into(), TypedValue::Array(ArrayValue::String(vec!["t".into()])));
+            m.insert("imatrix.chunk_count".into(), TypedValue::U32(1));
+            m.insert("imatrix.chunk_size".into(), TypedValue::U32(512));
+            let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+            let f16s =
+                |v: &[f32]| v.iter().flat_map(|&x| crate::dtype::f32_to_f16_bits(x).to_le_bytes()).collect::<Vec<u8>>();
+            let column = [own, 0.5, -0.25];
+            let directions: Vec<f32> = (0..columns).flat_map(|_| column).collect();
+            let bytes = if dtype == DTypeId::Float16 { f16s(&directions) } else { f32s(&directions) };
+            let tensors: Vec<(&str, DTypeId, Vec<u64>, Vec<u8>)> = vec![
+                ("blk.0.attn_k.weight.in_sum2", DTypeId::Float32, vec![1, 4], f32s(&[2.0, 4.0, 6.0, 8.0])),
+                ("blk.0.attn_k.weight.counts", DTypeId::Float32, vec![1, 1], f32s(&[2.0])),
+                ("blk.0.attn_q.weight.in_sum2", DTypeId::Float32, vec![1, 4], f32s(&[2.0, 4.0, 6.0, 8.0])),
+                ("blk.0.attn_q.weight.counts", DTypeId::Float32, vec![1, 1], f32s(&[2.0])),
+                ("blk.0.attn_q.weight.in_directions", dtype, vec![columns, 3], bytes),
+                ("blk.0.ffn_up.weight.in_sum2", DTypeId::Float32, vec![1, 4], f32s(&[2.0, 4.0, 6.0, 9.0])),
+                ("blk.0.ffn_up.weight.counts", DTypeId::Float32, vec![1, 1], f32s(&[2.0])),
+            ];
+            let entries: Vec<TensorEntry> = tensors
+                .iter()
+                .map(|(n, d, s, _)| TensorEntry { name: n.to_string(), dtype: *d, shape: s.clone() })
+                .collect();
+            let w = GgufWriter::create(&path, Layout::new(&m, &entries).unwrap()).unwrap();
+            for (i, (.., v)) in tensors.iter().enumerate() {
+                w.write_tensor(i, v).unwrap();
+            }
+            w.finish().unwrap();
+            path
+        };
+        let m = ImportanceMatrix::read(&write("directions", 4, DTypeId::Float16, 0.5)).unwrap();
+        assert_eq!((m.len(), m.directions_len()), (3, 1));
+        let q = m.directions_for("blk.0.attn_q.weight", &[8, 4]).unwrap().unwrap();
+        let by_hand =
+            InputDirections::new(&[1.0, 2.0f32.sqrt(), 3.0f32.sqrt(), 2.0], &[0.5; 4], &[0.5, -0.25].repeat(4))
+                .unwrap();
+        assert_eq!(q, by_hand);
+        assert_eq!(m.directions_for("blk.0.attn_k.weight", &[2, 4]).unwrap(), Some(q));
+        assert_eq!(m.directions_for("blk.0.ffn_up.weight", &[8, 4]).unwrap(), None);
+        assert_eq!(m.directions_for("output.weight", &[8, 4]).unwrap(), None);
+        for (name, columns, dtype, own) in [
+            ("columns", 5, DTypeId::Float16, 0.5),
+            ("f32", 4, DTypeId::Float32, 0.5),
+            ("negative", 4, DTypeId::Float16, -0.5),
+            ("nan", 4, DTypeId::Float16, f32::NAN),
+        ] {
+            assert!(
+                matches!(ImportanceMatrix::read(&write(name, columns, dtype, own)), Err(Error::Malformed { .. })),
+                "{name}"
+            );
+        }
     }
 
     #[test]

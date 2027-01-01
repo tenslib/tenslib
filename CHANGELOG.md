@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.7
+
+- **Converting: an importance matrix can say how a matrix's inputs move together** (`<name>.in_directions`, beside llama-imatrix's sums; llama-quantize passes over them).
+  IQ4_NL and Q2_0 tensors are then written so that their errors cancel in the products (tensmath 0.2.2's `quant::correct`). Llama-3.2-1B-Instruct in IQ4_NL, with 64
+  directions: a mean KL divergence from the original of 0.031 in place of 0.046, and the file is made faster (9 seconds in place of 17 on a Core i7-10700K).
+  `ImportanceMatrix::directions_for`, `directions_len`.
+- **Fixed: Nemotron-H models whose config lists its blocks as letters** (`hybrid_override_pattern`: Nemotron Cascade 3) were converted, and read from their
+  folder, as if they had 4 blocks. A converted file could not be loaded.
+- Converting: Q2_0 with an importance matrix uses it. Before, such a file was the same as without one, as llama-quantize's is.
+
 ## 0.6.6
 
 - **2-bit (Q2_0) weights are much faster in the fast mode**, on NVIDIA GPUs, Macs and processors: their products are whole-number products now, like

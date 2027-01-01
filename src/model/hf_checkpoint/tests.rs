@@ -83,6 +83,30 @@ fn the_v_head_permutation_tiles_the_value_heads() {
     assert_eq!(v_head_perm(2, 2, 2), [0, 1, 4, 5, 2, 3, 6, 7]);
 }
 
+/// Nemotron-H's blocks given as a letter each (Cascade 3) or as a list: as many as there are, not the four of the class's default list.
+#[test]
+fn nemotron_h_counts_the_blocks_of_either_form() {
+    use crate::canonical::ArrayValue;
+    let config = |blocks: (&str, Value)| {
+        let mut c = json!({
+            "architectures": ["NemotronHForCausalLM"], "model_type": "nemotron_h", "hidden_size": 2688, "head_dim": 128, "intermediate_size": 1856,
+            "num_attention_heads": 32, "num_key_value_heads": 2, "num_hidden_layers": 6, "vocab_size": 131072, "max_position_embeddings": 4096,
+            "conv_kernel": 4, "ssm_state_size": 128, "mamba_num_heads": 64, "mamba_head_dim": 64, "n_groups": 8, "chunk_size": 128, "expand": 2,
+            "moe_intermediate_size": 1856, "moe_shared_expert_intermediate_size": 3712, "n_routed_experts": 128, "n_shared_experts": 1,
+            "num_experts_per_tok": 6, "n_group": 1, "topk_group": 1, "norm_topk_prob": true, "routed_scaling_factor": 2.5,
+            "layer_norm_epsilon": 1e-5, "norm_eps": 1e-5, "rope_theta": 10000
+        });
+        c[blocks.0] = blocks.1;
+        metadata(c)
+    };
+    let list = json!(["mamba", "moe", "mamba", "moe", "mamba", "attention"]);
+    for m in [config(("hybrid_override_pattern", json!("MEMEM*"))), config(("layers_block_type", list))] {
+        assert_eq!(u32_of(&m, "nemotron_h_moe.block_count"), Some(6));
+        let kv = ArrayValue::I32(vec![0, 0, 0, 0, 0, 2]);
+        assert_eq!(m.get("nemotron_h_moe.attention.head_count_kv"), Some(&TypedValue::Array(kv)));
+    }
+}
+
 #[test]
 fn qwen35_composite_config_and_keys() {
     use crate::canonical::ArrayValue;

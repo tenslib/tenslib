@@ -921,13 +921,18 @@ pub fn config_dict(config: &Value, path: &Path) -> Result<(Map<String, Value>, C
     }
 
     // NemotronHModel counts the blocks from layers_block_type where the config has it (num_hidden_layers is not a key
-    // of NemotronHConfig's).
+    // of NemotronHConfig's). A config with the older hybrid_override_pattern (a letter a block) has its list made from that by transformers; here
+    // the list beside it is the class's default of four blocks, so the pattern is what counts.
     // UPSTREAM llama.cpp a9d9b7e28652 conversion/nemotron.py NemotronHModel.__init__
-    if converter.class == "NemotronHModel"
-        && let Some(Value::Array(types)) = dict.get("layers_block_type")
-    {
-        let count = Value::from(types.len());
-        dict.insert("num_hidden_layers".into(), count);
+    if converter.class == "NemotronHModel" {
+        let count = match (dict.get("hybrid_override_pattern"), dict.get("layers_block_type")) {
+            (Some(Value::String(pattern)), _) => Some(pattern.chars().count()),
+            (_, Some(Value::Array(types))) => Some(types.len()),
+            _ => None,
+        };
+        if let Some(count) = count {
+            dict.insert("num_hidden_layers".into(), Value::from(count));
+        }
     }
 
     // Without transformers itself, one warning says that keys depending on its defaults may differ from what

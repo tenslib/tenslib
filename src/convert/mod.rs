@@ -90,6 +90,9 @@ pub struct Converted {
     pub bytes: u64,
     /// How many tensors went to each format, by GGUF name of the format, sorted by name.
     pub formats: Vec<(&'static str, usize)>,
+    /// How many tensors were written with each value corrected for the errors already made in its row, by the importance matrix's directions
+    /// ([`imatrix::ImportanceMatrix::directions_for`]).
+    pub corrected: usize,
 }
 
 /// Converts the Hugging Face directory `dir` into the GGUF file `out` (replacing a file there once the new one is
@@ -462,6 +465,7 @@ fn write_file(
     let bytes = layout.file_size();
     let writer = GgufWriter::create(out, layout)?;
     let mut encoded = Vec::new();
+    let corrected = std::cell::Cell::new(0);
     let mut write = |i: usize, t: &CanonicalTensor| -> Result<()> {
         let target = targets[i];
         let source = t.data.bytes()?;
@@ -475,7 +479,14 @@ fn write_file(
             Some((m, _)) if crate::quant::can_quantize_weighted(target) => m.weights_for(&t.name, &t.shape)?,
             _ => None,
         };
-        convert_rows(t, source, target, weights, &mut encoded)?;
+        let directions = match matrix {
+            Some((m, _)) if crate::quant::correct::can_quantize_corrected(target) => {
+                m.directions_for(&t.name, &t.shape)?
+            }
+            _ => None,
+        };
+        corrected.set(corrected.get() + usize::from(directions.is_some()));
+        convert_rows(t, source, target, weights, directions.as_ref(), &mut encoded)?;
         writer.write_tensor(i, &encoded)?;
         Ok(())
     };
@@ -515,7 +526,7 @@ fn write_file(
         }
     }
     formats.sort();
-    Ok(Converted { tensors: tensors.len(), bytes, formats })
+    Ok(Converted { tensors: tensors.len(), bytes, formats, corrected: corrected.get() })
 }
 
 /// What a conversion writes, worked out before anything is written: the tensors in the file's order, each one's
@@ -621,12 +632,14 @@ pub struct PlannedFile {
 ///
 /// With `weights` (an importance matrix's, `ne0` for each of the tensor's matrices), each row is quantised with its
 /// matrix's weights (`quantize_weighted_into`): row `r` belongs to matrix `r / ne1`, so a task is cut at the matrices'
-/// edges.
+/// edges. With `directions` (how the inputs of the tensor's one matrix move together) each value is corrected for the errors already made in its row
+/// (`quantize_corrected_into`), rows being independent.
 fn convert_rows(
     t: &CanonicalTensor,
     source: &[u8],
     target: DTypeId,
     weights: Option<&[f32]>,
+    directions: Option<&crate::quant::correct::InputDirections>,
     out: &mut [u8],
 ) -> Result<()> {
     let row = t.shape.last().copied().unwrap_or(1).max(1) as usize;
@@ -639,7 +652,8 @@ fn convert_rows(
     let (in_row, out_row) = (bytes_of(t.dtype)?, bytes_of(target)?);
     // About 64K values a task: enough tasks for every thread even on a small model's matrices (the pool runs the
     // encoders' own splitting inline inside a task, so a task is all one thread gets).
-    let rows_per_task = ((1 << 16) / row).max(1);
+    // In eights, as rows are corrected (a matter of speed: their bytes do not depend on it).
+    let rows_per_task = ((1 << 16) / row).next_multiple_of(8);
     let failure = std::sync::Mutex::new(None);
     crate::kernels::pool::global().for_each_chunk_mut(out, rows_per_task * out_row, |c, chunk| {
         let rows = chunk.len() / out_row;
@@ -647,9 +661,10 @@ fn convert_rows(
         let input = &source[first * in_row..(first + rows) * in_row];
         let mut values = Vec::with_capacity(rows * row);
         let mut encoded = Vec::with_capacity(chunk.len());
-        let done = crate::dtype::to_f32(t.dtype, input, &mut values).and_then(|()| match weights {
-            None => crate::dtype::from_f32(target, &values, &mut encoded),
-            Some(w) => {
+        let done = crate::dtype::to_f32(t.dtype, input, &mut values).and_then(|()| match (directions, weights) {
+            (Some(d), _) => crate::quant::correct::quantize_corrected_into(target, &values, d, &mut encoded),
+            (None, None) => crate::dtype::from_f32(target, &values, &mut encoded),
+            (None, Some(w)) => {
                 // The rows of each matrix of the tensor with that matrix's weights.
                 let per_matrix = t.shape.len().checked_sub(2).map_or(1, |i| t.shape[i].max(1) as usize);
                 let mut r = first;
@@ -1222,6 +1237,75 @@ mod tests {
         let refuse = |_: &str| Err(Error::Unsupported { path: Default::default(), detail: "not this one".into() });
         let (error, left) = file(Some(&refuse), "e.gguf").unwrap_err();
         assert!(error.contains("not this one") && !left, "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A matrix with directions for the queries: the queries and the keys, whose inputs are the same, are written as tensmath's corrected rows, and a
+    /// tensor of other inputs by the importance alone.
+    #[test]
+    fn directions_correct_the_tensors_of_their_inputs() {
+        let dir = small_llama("directions");
+        let weights: Vec<f32> = (0..64).map(|i| 0.5 + i as f32 / 16.0).collect();
+        let column = |i: usize| [0.25f32, if i.is_multiple_of(2) { 0.75 } else { -0.5 }, 0.25];
+        let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let halves: Vec<u8> =
+            (0..64).flat_map(column).flat_map(|x| crate::dtype::f32_to_f16_bits(x).to_le_bytes()).collect();
+        let doubled: Vec<f32> = weights.iter().map(|w| 2.0 * w).collect();
+        let mut tensors: Vec<(String, DTypeId, Vec<u64>, Vec<u8>)> = Vec::new();
+        for (name, sums) in [("attn_q", &weights), ("attn_k", &weights), ("ffn_up", &doubled)] {
+            tensors.push((format!("blk.0.{name}.weight.in_sum2"), DTypeId::Float32, vec![1, 64], f32s(sums)));
+            tensors.push((format!("blk.0.{name}.weight.counts"), DTypeId::Float32, vec![1, 1], f32s(&[1.0])));
+        }
+        tensors.push(("blk.0.attn_q.weight.in_directions".into(), DTypeId::Float16, vec![64, 3], halves));
+        let mut keys = Metadata::new();
+        keys.insert(
+            "imatrix.datasets".into(),
+            TypedValue::Array(crate::canonical::ArrayValue::String(vec!["t".into()])),
+        );
+        keys.insert("imatrix.chunk_count".into(), TypedValue::U32(1));
+        keys.insert("imatrix.chunk_size".into(), TypedValue::U32(64));
+        let entries: Vec<TensorEntry> = tensors
+            .iter()
+            .map(|(name, dtype, shape, _)| TensorEntry { name: name.clone(), dtype: *dtype, shape: shape.clone() })
+            .collect();
+        let path = dir.join("imatrix.gguf");
+        let writer = GgufWriter::create(&path, Layout::new(&keys, &entries).unwrap()).unwrap();
+        for (i, (.., bytes)) in tensors.iter().enumerate() {
+            writer.write_tensor(i, bytes).unwrap();
+        }
+        writer.finish().unwrap();
+        let matrix = imatrix::ImportanceMatrix::read(&path).unwrap();
+        let recipe = Recipe::parse("default = IQ4_NL\nattn_k = Q2_0\nffn_up = Q2_0").unwrap();
+        let choose = |name: &str, shape: &[u64], _: DTypeId| recipe.format_for(name, shape);
+        let plan = TypePlan::Each { choose: &choose, file_type: None };
+        let source = Source::open(&dir).unwrap();
+        let out = dir.join("out.gguf");
+        let done = source.convert(&out, &plan, Some((&matrix, &path)), &[], None).unwrap();
+        assert_eq!(done.corrected, 2);
+        // The values as the converter takes them (the rows of Q and K reordered), from a file of them all in F32.
+        let whole = TypePlan::Each { choose: &|_, _, _| DTypeId::Float32, file_type: None };
+        let plain = dir.join("plain.gguf");
+        source.convert(&plain, &whole, None, &[], None).unwrap();
+        let [got, values] =
+            [&out, &plain].map(|p| crate::formats::gguf::read_file(p, &ReadOptions::default()).unwrap());
+        let directions = matrix.directions_for("blk.0.attn_q.weight", &[64, 64]).unwrap().unwrap();
+        for (name, dtype, corrected) in [
+            ("blk.0.attn_q.weight", DTypeId::GgmlIq4Nl, true),
+            ("blk.0.attn_k.weight", DTypeId::GgmlQ2_0, true),
+            ("blk.0.ffn_up.weight", DTypeId::GgmlQ2_0, false),
+        ] {
+            let of = |file: &crate::canonical::CanonicalFile| {
+                file.tensors.iter().find(|t| t.name == name).unwrap().data.bytes().unwrap().to_vec()
+            };
+            let x: Vec<f32> = of(&values).as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
+            let mut want = Vec::new();
+            if corrected {
+                crate::quant::correct::quantize_corrected_into(dtype, &x, &directions, &mut want).unwrap();
+            } else {
+                crate::quant::quantize_weighted_into(dtype, &x, 64, &doubled, &mut want).unwrap();
+            }
+            assert_eq!(of(&got), want, "{name}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
